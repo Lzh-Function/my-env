@@ -16,6 +16,7 @@ import termios
 import time
 import traceback
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 CAPSULE = Path("/shared/capsule")
@@ -692,6 +693,37 @@ class ClusterTests(unittest.TestCase):
                 run = self.batch(repo, agent=agent, env=dict(os.environ, AGENTRUN_EXTENSIONS_FILE=str(registry)))
                 self.assertEqual(json.loads((run / "extensions.json").read_text())["extensions"][0]["name"], "fixture-ext")
         self.assertFalse((folder / "written.txt").exists())
+
+    def test_overseer_reads_other_projects_through_its_service_on_the_compute_node(self):
+        # The shared folder is in the work area; parent's home (the setting) is not seen by the node.
+        shared = Path(tempfile.mkdtemp(prefix="shared ", dir="/shared/work"))
+        env = dict(os.environ, AGENTRUN_SHARED_DIR=str(shared))
+        watched = self.repo("watched")
+        run = self.batch(watched, env=env)
+        self.assertEqual(len(list((shared / "projects").glob("*.json"))), 1)
+        stamp = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M")
+        (run / "live/session_log.md").write_text(f"- {stamp} FIXTURE SESSION LOG LINE\n")
+        workspace = shared / "overseer"
+        workspace.mkdir()
+        self.options(workspace, overseer=run.name, shared=str(shared), watched_repo=str(watched))
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                session = self.session(workspace, ["overseer", "--agent", agent, "--mem", "512M", "--cpus", "1",
+                                                   "--time", "00:03:00", "--no-gh-broker"], env=env)
+                overseer = session.until(("AGENT_READY:" + agent + ":").encode())
+                self.assertEqual(session.finish(), 0, session.output)
+                self.assertEqual(overseer.parent, workspace / ".agent-runs")
+                text = (overseer / "artifacts/overseer.txt").read_text()
+                for expected in ("watched", "FIXTURE SESSION LOG LINE", "capsule persisted conversation",
+                                 "Completed fixture work", "report: yes"):
+                    self.assertIn(expected, text)
+                self.assertIn("serving", (overseer / "live/overseer_reader.log").read_text())
+        # The service ended with each session and left nothing in the node's /tmp.
+        left = command(["srun", "--mem=128M", "--time=00:01:00", "bash", "-c",
+                        "pgrep -f '[o]verseer.py serve' || true; ls -d /tmp/agentrun-overseer.* 2>/dev/null || true"])
+        self.assertEqual(left.stdout.strip(), "", left.stdout + left.stderr)
+        # The overseer's own runs never join the list of watched projects.
+        self.assertEqual(len(list((shared / "projects").glob("*.json"))), 1)
 
     def test_absent_node_local_ssd_is_not_created_and_run_still_starts(self):
         self.addCleanup(

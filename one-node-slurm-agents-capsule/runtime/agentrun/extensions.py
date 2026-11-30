@@ -220,6 +220,8 @@ def grouped_hooks(settings: dict, extensions: list[dict], timeout: int | None) -
     return cleaned
 
 
+OVERSEER_MARKER = "overseer.json"
+OVERSEER_GUIDE = "runtime/agentrun/overseer_guide.md"
 RULES_COPY = "container_config/rules.md"
 RULES = {"claude": "agents/claude/CLAUDE.md", "codex": "agents/codex/AGENTS.md",
          "antigravity": "agents/antigravity/GEMINI.md"}
@@ -234,12 +236,18 @@ def write_rules(run_dir: Path, agent: str, extensions: list[dict], root_dir: Pat
             text = (Path(extension["source"]) / extension["rules"]).read_text(encoding="utf-8").strip()
             if text:
                 parts.append(text)
-    if not parts:
+    # An overseer session (agentrun overseer) gets its role and its reading command here too.
+    overseer = (run_dir / OVERSEER_MARKER).is_file()
+    if not parts and not overseer:
         path.unlink(missing_ok=True)
         return
-    base = (root_dir / RULES[agent]).read_text(encoding="utf-8").rstrip()
+    text = (root_dir / RULES[agent]).read_text(encoding="utf-8").rstrip()
+    if overseer:
+        text += "\n\n# OVERSEER\n\n" + (root_dir / OVERSEER_GUIDE).read_text(encoding="utf-8").strip()
+    if parts:
+        text += "\n\n# EXTENSIONS\n\n" + "\n\n".join(parts)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(base + "\n\n# EXTENSIONS\n\n" + "\n\n".join(parts) + "\n", encoding="utf-8")
+    path.write_text(text + "\n", encoding="utf-8")
 
 
 def apply(run_dir: Path, agent: str, root_dir: Path) -> None:

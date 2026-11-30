@@ -40,6 +40,8 @@
 
 ほかに、実機での確認がまだ少ない機能があります。
 
+- 監督セッション（`agentrun overseer`）。疑似クラスタでは、parent のホームが計算ノードから見えない構成で、別プロジェクトの一括実行のセッションログ・会話・報告書を、3 種のエージェントのセッションから `agentrun-sessions` で読めること、セッションの終了でサービスが止まることを確かめました（エージェントは固定のテストデータ）。実際のクラスタでは、ユーザーに `agentrun shared set <作業領域の中のフォルダ>` を実行してもらい、いくつかのプロジェクトでセッションを使ったあと、`agentrun overseer` で「今週の進捗は？」と尋ねて、答えの出どころが正しいかを確かめてください。計算ノードの `python3` で `overseer.py` が動くこと（3.9 以上）も前提です。
+
 - `/clear` のあとの会話を別ノートに分ける処理（`history_index.py`）。
 - 3 つのエージェントによる相互監査（cross-review）。
 - セッションログの返答の途中の行（`common/hooks/session_log.py`）。Claude Code は実際に起動して確かめました。Codex（PostToolUse の `additionalContext`）と Antigravity（PreInvocation の `injectSteps`）は、単体テストと CLI の仕様の確認だけです。`AGENTRUN_SESSION_LOG_INTERVAL=1`（1 分）で起動し、数分かかる作業を頼んで、`/runs/live/session_log.md` に「（途中）」の行が増えるかを確かめてください。開発担当が Codex か Antigravity なら、自分のセッションのログでも確かめられます。
@@ -130,6 +132,8 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
+| `ca11f3c` の次 | **監督セッション**（`agentrun overseer`、`runtime/agentrun/overseer.py`）。全プロジェクトのセッションの記録を読んで「今週の進捗は？」などに答える対話セッション。共有フォルダ（`agentrun shared set DIR`、parent と計算ノードで同じパスに見える場所）にプロジェクトの一覧を置き、起動のたびに足す。記録は写さず、計算ノード上・コンテナの外の読み出しサービスが、聞かれたときに元の記録（セッションログ、CLI の会話記録、報告書）を読んで文字で返す。コンテナには `agentrun-sessions` コマンドとソケットだけを渡す。共有フォルダを設定しなければ何も変わらない。[USER_MANUAL.md の監督セッションの節](USER_MANUAL.md#overseer) |
+| `ca11f3c` | 対話セッションの step に `agentrun-<run 名>` の名前を付け、確保ジョブのコメント欄に載っているセッションの一覧を書く（30 秒ごと）。 |
 | `de3ffe2` の次 | **拡張**（`agentrun extension list/add/remove`、`runtime/agentrun/extensions.py`）。agentrun の外のツールを、フォルダの `agentrun-extension.json`（PATH・環境変数・フック・共通ルールに足す文）に従ってセッションに組み込む。最初の拡張は `my-env/agent-procwatch`（長時間のプロセスを `procwatch start` で起動・記録し、一括実行では終わるまで待たせる）。[USER_MANUAL.md の拡張の節](USER_MANUAL.md#拡張) |
 | `3a8058d`、`de3ffe2` | agentrun のノートに `host` と `host/<ID>` のタグを書く（FORMAT=8）。名前は `agentrun history host set david02`（ウィザードの会話履歴メニューからも可）で登録したものだけを使い、登録がなければ何も書かない。 |
 | `6c67f75` の次 | 共通ルール（`common/AGENTS.md`）とスキル `agentrun-contract` を整理。`/runs/live` は agentrun とフックが書くのでエージェントは書かない。必須の出力は一括実行だけで、対話セッションでは頼まれたときだけ書く。対話の開始プロンプトにもその旨を 1 文足し、最初の指示待ちの返答にはセッションログを書かせない。 |
@@ -149,6 +153,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `runtime/agentrun/overlap.py` | 実行中のジョブに重ねて起動する `--overlap` |
 | `runtime/agentrun/extensions.py` | 拡張の登録・解除と、run ごとの組み込み（マウント、PATH、環境変数、各 CLI のフック設定、共通ルールの写し） |
 | `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ） |
+| `runtime/agentrun/overseer.py`、`overseer-client`、`overseer_guide.md` | 共有フォルダの設定とプロジェクトの一覧、監督セッションの読み出しサービス、コンテナの中の `agentrun-sessions`、監督セッションの指示 |
 | `runtime/agentrun/active.py` | `agentrun ps` |
 | `runtime/agentrun/history*.py`、`sessions.py`、`obsidian_note.py` | 会話履歴の回収、保存、一覧、書き出し |
 | `runtime/agentrun/review*.py`、`agent-review` | 相互監査（設計は [CROSS_AGENT_REVIEW_DESIGN.md](CROSS_AGENT_REVIEW_DESIGN.md)） |

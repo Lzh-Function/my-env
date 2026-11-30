@@ -3,6 +3,7 @@
 # Ctrl+C はそのコマンドだけを止めてメニューに戻る。
 WIZARD_TOP_LAUNCH='agentrun を起動する（新規・会話の再開）'
 WIZARD_TOP_TOOLS='その他の機能（実行中の一覧、ログ、会話履歴、テンプレート、認証、点検など）'
+WIZARD_TOP_OVERSEER='監督セッションを起動・再開する（全プロジェクトのセッションを読んで、進捗などの質問に答える）'
 WIZARD_DRY_RUN=0 WIZARD_FROM_MENU=0 WIZARD_DONE=0
 WIZARD_EXPORT_DIR_FILE="$HOME/.agentrun/wizard-export-dir"
 
@@ -57,7 +58,7 @@ command_wizard() {
     local choice rc
     while :; do
         WIZARD_DRY_RUN=0 WIZARD_FROM_MENU=1 WIZARD_DONE=0 rc=0
-        choice="$(wizard_select 'agentrun wizard — 何をしますか？' "$WIZARD_TOP_LAUNCH" "$WIZARD_TOP_TOOLS")" || rc=$?
+        choice="$(wizard_select 'agentrun wizard — 何をしますか？' "$WIZARD_TOP_LAUNCH" "$WIZARD_TOP_TOOLS" "$WIZARD_TOP_OVERSEER")" || rc=$?
         case "$rc" in
             0) ;;
             10) trap - INT TERM; printf 'wizard を終了しました\n' >&2; return 0 ;;
@@ -66,6 +67,7 @@ command_wizard() {
         rc=0
         case "$choice" in
             "$WIZARD_TOP_LAUNCH") wizard_launch || rc=$? ;;
+            "$WIZARD_TOP_OVERSEER") wizard_overseer || rc=$? ;;
             *) wizard_tools || rc=$? ;;
         esac
         case "$rc" in
@@ -428,10 +430,11 @@ wizard_checks() {
     local validate='このリポジトリの設定ファイルを検証する（validate）'
     local smoke='Slurm で最小のテストジョブを動かす（smoke-test）'
     local sync='フックとスキルの設定を同期し直す（sync-claude / sync-codex / sync-antigravity）'
+    local shared='共有フォルダを設定する（監督セッション用。parent と計算ノードで同じパスに見える場所）'
     local choice rc which
     while :; do
         rc=0
-        choice="$(wizard_select '環境の点検と設定' "$doctor" "$agents" "$validate" "$smoke" "$sync")" || rc=$?
+        choice="$(wizard_select '環境の点検と設定' "$doctor" "$agents" "$validate" "$smoke" "$sync" "$shared")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$doctor")
@@ -441,6 +444,7 @@ wizard_checks() {
                         *) wizard_exec "doctor（$which）" wizard_cli doctor --agent "$which" || rc=$? ;; esac
                 fi ;;
             "$agents") wizard_exec 'エージェント CLI' wizard_cli agents || rc=$? ;;
+            "$shared") wizard_shared || rc=$? ;;
             "$validate") wizard_exec 'validate' wizard_cli validate || rc=$? ;;
             "$smoke")
                 which="$(wizard_select 'どのエージェントで試しますか？' claude codex antigravity)" || rc=$?
@@ -533,4 +537,54 @@ wizard_extend() {
         esac
         wizard_menu_rc "$rc" || return $?
     done
+}
+
+# ---------------------------------------------------------------------------
+# The shared folder and the overseer session
+# ---------------------------------------------------------------------------
+
+wizard_shared() {
+    local current folder rc=0
+    current="$(wizard_python overseer.py shared get 2>/dev/null || true)"
+    folder="$(wizard_path_input '共有フォルダ（parent と計算ノードの両方から同じパスで見えるフォルダ。プロジェクトの一覧と監督セッションの作業場所を置きます。空にすると設定を外します）' "$current")" || rc=$?
+    [ "$rc" -ne 10 ] || return 0
+    [ "$rc" -eq 0 ] || return "$rc"
+    folder="$(wizard_expand_tilde "$folder")"
+    if [ -n "${folder//[[:space:]]/}" ]; then
+        wizard_exec '共有フォルダの設定' wizard_cli shared set "$folder"
+    elif [ -n "$current" ]; then
+        if wizard_confirm '共有フォルダの設定を外しますか？（フォルダの中身はそのままです。監督セッションは使えなくなります）' 0; then
+            wizard_exec '共有フォルダの設定を外す' wizard_cli shared unset
+        else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; fi
+    else
+        wizard_banner '共有フォルダは設定されていません。'
+    fi
+}
+
+wizard_overseer() {
+    local shared choice agent rc=0
+    local new='新しく起動する' resume='前の会話を再開する（監督セッションの作業フォルダの run から選ぶ）'
+    shared="$(wizard_python overseer.py shared get 2>/dev/null || true)"
+    if [ -z "$shared" ]; then
+        wizard_banner '監督セッションには共有フォルダが必要です。先に設定します。' || return $?
+        wizard_shared || return $?
+        shared="$(wizard_python overseer.py shared get 2>/dev/null || true)"
+        [ -n "$shared" ] || return 10
+    fi
+    choice="$(wizard_select "監督セッション — 全プロジェクトのセッションの記録を読んで答えます（共有フォルダ: $shared）" "$new" "$resume")" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    if [ "$choice" = "$new" ]; then
+        agent="$(wizard_select 'エージェントを選んでください' claude codex antigravity)" || return $?
+        wizard_confirm "$agent で監督セッションを起動しますか？（対話セッションです。作業フォルダ: $shared/overseer）" 1 || {
+            rc=$?; [ "$rc" -eq 1 ] && return 10; return "$rc"; }
+        trap - INT TERM
+        WIZARD_DONE=1
+        printf '\nwizard を使わずに同じ起動をするコマンド:\n  agentrun overseer --agent %s\n\n' "$agent"
+        command_overseer --agent "$agent"
+    else
+        trap - INT TERM
+        WIZARD_DONE=1
+        printf '\nwizard を使わずに同じ再開をするコマンド:\n  agentrun overseer resume\n\n'
+        command_overseer resume
+    fi
 }

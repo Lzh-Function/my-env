@@ -1,0 +1,419 @@
+"""The overseer session: the shared folder, the project list and the reader service."""
+
+import contextlib
+import io
+import json
+import os
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "runtime/agentrun"))
+import overseer
+import sessions
+from obsidian_note import zone
+
+LAUNCHER = ROOT / "runtime/agentrun/agentrun"
+CLIENT = ROOT / "runtime/agentrun/overseer-client"
+SERVICE = ROOT / "runtime/agentrun/overseer.py"
+ID = "12345678-1234-1234-1234-123456789abc"
+CAPSULE = ("You are running inside an HPC agent capsule.\n\nThis is an interactive session. "
+           "Wait for the user's first instruction. Do not read files.")
+
+
+def write_jsonl(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+
+
+def iso(moment):
+    return moment.astimezone().isoformat()
+
+
+class OverseerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="overseer tests ")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.shared = self.root / "shared area"
+        self.env = {key: value for key, value in os.environ.items()
+                    if key not in ("AGENTRUN_SHARED_DIR", "AGENTRUN_SHARED_FILE", "AGENTRUN_SECRETS_FILE",
+                                   "AGENTRUN_EXTENSIONS_FILE", "AGENTRUN_HISTORY_DIR")}
+        self.env.update(HOME=str(self.home), AGENTRUN_TIMEZONE="Asia/Tokyo")
+        environment = patch.dict(os.environ, self.env, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.now = datetime.now(zone()).replace(second=0, microsecond=0)
+
+    # -- fixtures ---------------------------------------------------------------
+
+    def project(self, name):
+        repo = self.root / name
+        (repo / ".agent-runs").mkdir(parents=True, exist_ok=True)
+        return repo
+
+    def make_run(self, repo, name, agent, prompt=CAPSULE, log=(), report=None, title=None):
+        run = repo / ".agent-runs" / name
+        run.mkdir(parents=True)
+        sessions.init(run, agent, str(repo), "assist")
+        (run / "home").mkdir(exist_ok=True)
+        (run / "live").mkdir(exist_ok=True)
+        (run / "artifacts").mkdir(exist_ok=True)
+        (run / "prompt.txt").write_text(prompt)
+        if log:
+            (run / "live/session_log.md").write_text("".join(f"- {time} {text}\n" for time, text in log))
+        if report is not None:
+            (run / "artifacts/report.md").write_text(report)
+        if title:
+            (run / "artifacts/run_title.txt").write_text(title + "\n")
+        return run
+
+    def store(self, run):
+        return sessions.state_dir(run, sessions.manifest(run))
+
+    def claude_conversation(self, run, turns, subagent=None):
+        base = {"sessionId": ID, "version": "2.fixture", "cwd": "/workspace"}
+        project = self.store(run) / ".claude/projects/-workspace"
+        records = []
+        for index, (moment, role, text) in enumerate(turns):
+            records.append({**base, "type": role, "uuid": f"u{index}", "timestamp": iso(moment),
+                            "message": {"role": role, "content": [{"type": "text", "text": text}]}})
+        records.append({**base, "type": "assistant", "uuid": "tool", "timestamp": iso(turns[-1][0]),
+                        "message": {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}}]}})
+        write_jsonl(project / f"{ID}.jsonl", records)
+        if subagent:
+            write_jsonl(project / ID / "subagents/agent-child.jsonl", [
+                {**base, "type": "assistant", "agentId": "child", "isSidechain": True, "timestamp": iso(turns[0][0]),
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": subagent}]}}])
+
+    def codex_conversation(self, run, turns):
+        records = [{"type": "session_meta", "payload": {"id": ID, "cli_version": "fixture", "source": "cli"}}]
+        for moment, role, text in turns:
+            records.append({"type": "response_item", "timestamp": iso(moment), "payload": {
+                "type": "message", "role": role,
+                "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": text}]}})
+        write_jsonl(self.store(run) / ".codex/sessions/2026/11/30/rollout.jsonl", records)
+
+    def agy_conversation(self, run, turns):
+        steps = []
+        for index, (moment, role, text) in enumerate(turns):
+            if role == "user":
+                steps.append({"type": "USER_INPUT", "step_index": index, "created_at": iso(moment), "source": "USER_EXPLICIT",
+                              "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"})
+            else:
+                steps.append({"type": "PLANNER_RESPONSE", "step_index": index, "created_at": iso(moment), "content": text})
+        logs = self.store(run) / ".gemini/antigravity-cli/brain" / ID / ".system_generated/logs"
+        write_jsonl(logs / "transcript_full.jsonl", steps)
+
+    def set_shared(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(overseer.shared_command(["set", str(self.shared)]), 0)
+
+    def ask(self, command, **args):
+        return overseer.answer(self.shared, overseer.workspace(self.shared) / ".agent-runs",
+                               {"command": command, "args": args})
+
+    def stamp(self, days=0, hours=0):
+        return (self.now - timedelta(days=days, hours=hours)).strftime("%Y-%m-%d %H:%M")
+
+    # -- the shared folder ------------------------------------------------------
+
+    def test_without_the_shared_folder_launches_change_nothing(self):
+        repo = self.project("alpha")
+        run = self.make_run(repo, "20261130_100000_assist_claude", "claude")
+        self.assertIsNone(overseer.shared_dir())
+        self.assertEqual(overseer.register(run), 0)
+        self.assertFalse((self.home / ".agentrun").exists())
+        self.assertEqual(overseer.prepare(), 2)
+
+    def test_shared_folder_setting_seeds_known_projects_and_launches_add_new_ones(self):
+        known = self.project("known")
+        self.make_run(known, "20261120_100000_assist_codex", "codex")
+        # A project this parent archived before the setting existed.
+        history = self.home / ".agentrun/history"
+        history.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(history / "index.sqlite3")) as db, db:
+            db.execute("CREATE TABLE conversations (archive_id TEXT, run_parent TEXT)")
+            db.execute("INSERT INTO conversations VALUES ('a', ?)", (str(known / ".agent-runs"),))
+        self.set_shared()
+        self.assertEqual(json.loads((self.home / ".agentrun/shared.json").read_text()), {"dir": str(self.shared)})
+        self.assertEqual(overseer.shared_dir(), self.shared)
+        entries = [json.loads(p.read_text())["runs"] for p in (self.shared / "projects").glob("*.json")]
+        self.assertEqual(entries, [str((known / ".agent-runs").resolve())])
+        later = self.project("later")
+        run = self.make_run(later, "20261130_100000_assist_claude", "claude")
+        overseer.register(run)
+        overseer.register(run)  # once per project
+        self.assertEqual(len(list((self.shared / "projects").glob("*.json"))), 2)
+        # The overseer's own runs are not a project it watches.
+        workspace = Path(subprocess.run([sys.executable, str(SERVICE), "prepare"], text=True, capture_output=True,
+                                        check=True).stdout.strip())
+        self.assertEqual(workspace, self.shared / "overseer")
+        own = self.make_run(workspace, "20261130_110000_assist_claude", "claude")
+        overseer.register(own)
+        self.assertEqual(len(list((self.shared / "projects").glob("*.json"))), 2)
+        # The environment variable wins; unset removes only the setting.
+        with patch.dict(os.environ, AGENTRUN_SHARED_DIR=str(self.root / "other")):
+            self.assertEqual(overseer.shared_dir(), self.root / "other")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(overseer.shared_command(["unset"]), 0)
+        self.assertIsNone(overseer.shared_dir())
+        self.assertTrue((self.shared / "projects").is_dir())
+
+    # -- reading ----------------------------------------------------------------
+
+    def three_projects(self):
+        self.set_shared()
+        alpha, beta, gamma = self.project("alpha"), self.project("beta"), self.project("gamma")
+        early = self.now - timedelta(days=2)
+        claude = self.make_run(alpha, "20261128_100000_assist_claude", "claude", title="Tokenizer fix",
+                               log=[(self.stamp(days=2), "トークナイザのバグを直した"), (self.stamp(days=20), "古い作業")])
+        self.claude_conversation(claude, [(early - timedelta(minutes=5), "user", CAPSULE),
+                                          (early, "user", "トークナイザを直して"),
+                                          (early + timedelta(minutes=3), "assistant", "直しました。テストも通りました。")],
+                                 subagent="SUBAGENT TEXT")
+        codex = self.make_run(beta, "20261129_090000_experiment_codex", "codex",
+                              prompt="You are running inside an HPC agent capsule.\n\nUser goal:\ntrain the baseline\n\nRequired outputs: ...",
+                              log=[(self.stamp(hours=5), "ベースラインの学習を回した")], report="# Report\n\nloss 0.12\n")
+        self.codex_conversation(codex, [(self.now - timedelta(hours=6), "user", "train the baseline"),
+                                        (self.now - timedelta(hours=5), "assistant", "学習が終わりました")])
+        agy = self.make_run(gamma, "20261130_080000_assist_antigravity", "antigravity",
+                            log=[(self.stamp(hours=1), "論文の図を作った")])
+        self.agy_conversation(agy, [(self.now - timedelta(hours=2), "user", "図を作って"),
+                                    (self.now - timedelta(hours=1), "assistant", "図を作りました")])
+        for run in (claude, codex, agy):
+            overseer.register(run)
+        shutil.rmtree(codex / "home")  # a finished batch run
+        (codex / "live/session_finished.txt").write_text("0\n")
+        return claude, codex, agy
+
+    def test_list_and_log_cover_every_project_in_a_period(self):
+        claude, codex, agy = self.three_projects()
+        listing = self.ask("list")["text"]
+        self.assertIn("3 sessions in 3 projects", listing)
+        self.assertIn("alpha/20261128_100000_assist_claude  running  interactive claude", listing)
+        self.assertIn("beta/20261129_090000_experiment_codex  ended  batch codex", listing)
+        self.assertIn("goal: train the baseline", listing)
+        self.assertIn("title: Tokenizer fix", listing)
+        self.assertIn("report: yes", listing)
+        self.assertIn("last: " + self.stamp(hours=1) + " 論文の図を作った", listing)
+        self.assertIn("gamma", self.ask("list", project="gam")["text"])
+        self.assertNotIn("alpha", self.ask("list", project="gam")["text"])
+        log = self.ask("log", since="week" if self.now.weekday() >= 2 else "3d")["text"]
+        for line in ("トークナイザのバグを直した", "ベースラインの学習を回した", "論文の図を作った"):
+            self.assertIn(line, log)
+        self.assertNotIn("古い作業", log)
+        self.assertIn("古い作業", self.ask("log", runs=["alpha/20261128_100000_assist_claude"], since="30d")["text"])
+        only = self.ask("log", runs=["20261130_080000_assist_antigravity"], since="today")["text"]
+        self.assertIn("論文の図を作った", only)
+        self.assertNotIn("トークナイザ", only)
+        self.assertIn("No session log lines", self.ask("log", since="2020-01-01", until="2020-01-02")["text"])
+        self.assertIn("unknown time", self.ask("log", since="last tuesday")["error"])
+
+    def test_read_shows_the_conversation_of_each_agent_without_subagents_or_start_prompts(self):
+        self.three_projects()
+        text = self.ask("read", run="20261128_100000_assist_claude")["text"]
+        self.assertIn("User:\nトークナイザを直して", text)
+        self.assertIn("Assistant:\n直しました。テストも通りました。", text)
+        self.assertNotIn("HPC agent capsule", text)
+        self.assertNotIn("SUBAGENT TEXT", text)
+        self.assertNotIn("pytest -q", text)
+        self.assertIn("tool: Bash", self.ask("read", run="20261128_100000_assist_claude", tools=True)["text"])
+        self.assertIn("Showing 1 of 2", self.ask("read", run="20261128_100000_assist_claude", last=1)["text"])
+        self.assertIn("学習が終わりました", self.ask("read", run="beta/20261129_090000_experiment_codex")["text"])
+        agy = self.ask("read", run="20261130_080000_assist_antigravity", since="today")["text"]
+        self.assertIn("User:\n図を作って", agy)
+        self.assertIn("図を作りました", agy)
+        self.assertIn("Showing 0 of 0", self.ask("read", run="20261130_080000_assist_antigravity",
+                                                 since="2020-01-01", until="2020-01-02")["text"])
+        self.assertIn("no run named", self.ask("read", run="nothing")["error"])
+
+    def test_a_new_turn_is_read_at_once_and_reports_come_from_batch_runs(self):
+        claude, codex, _ = self.three_projects()
+        self.assertNotIn("さらに直した", self.ask("read", run=claude.name)["text"])
+        path = next(self.store(claude).glob(".claude/projects/*/*.jsonl"))
+        with path.open("a") as stream:
+            stream.write(json.dumps({"sessionId": ID, "type": "assistant", "uuid": "new", "timestamp": iso(self.now),
+                                     "message": {"role": "assistant", "content": [{"type": "text", "text": "さらに直した"}]}}) + "\n")
+        self.assertIn("さらに直した", self.ask("read", run=claude.name)["text"])
+        self.assertIn("loss 0.12", self.ask("report", run=codex.name)["text"])
+        self.assertIn("has no report", self.ask("report", run=claude.name)["text"])
+
+    def test_files_planted_as_symlinks_are_never_read(self):
+        claude, codex, _ = self.three_projects()
+        secret = self.root / "secret.txt"
+        secret.write_text("- 2026-11-30 10:00 TOP SECRET\n")
+        (codex / "artifacts/report.md").unlink()
+        (codex / "artifacts/report.md").symlink_to(secret)
+        (claude / "live/session_log.md").unlink()
+        (claude / "live/session_log.md").symlink_to(secret)
+        store = self.store(claude) / ".claude/projects/-workspace"
+        (store / "planted.jsonl").symlink_to(secret)
+        for reply in (self.ask("report", run=codex.name), self.ask("log", since="30d"), self.ask("read", run=claude.name),
+                      self.ask("list")):
+            self.assertNotIn("TOP SECRET", json.dumps(reply, ensure_ascii=False))
+
+    def test_same_run_name_in_two_projects_needs_the_project(self):
+        self.set_shared()
+        for name in ("alpha", "beta"):
+            run = self.make_run(self.project(name), "20261130_100000_assist_claude", "claude")
+            overseer.register(run)
+        self.assertIn("alpha/20261130_100000_assist_claude", self.ask("read", run="20261130_100000_assist_claude")["error"])
+        self.assertIn("beta/20261130_100000_assist_claude", self.ask("read", run="beta/20261130_100000_assist_claude")["text"])
+
+    def test_time_words(self):
+        monday = overseer.parse_when("week")
+        self.assertEqual((monday.weekday(), monday.hour, monday.minute), (0, 0, 0))
+        self.assertEqual(overseer.parse_when("2026-11-23", end=True) - overseer.parse_when("2026-11-23"), timedelta(days=1))
+        self.assertEqual(overseer.parse_when("2026-11-23 14:00").hour, 14)
+        self.assertLess(abs((overseer.now() - overseer.parse_when("12h")) - timedelta(hours=12)), timedelta(seconds=5))
+        self.assertEqual(overseer.parse_when("last-week", end=True), monday)
+
+    # -- the service and its command ----------------------------------------------
+
+    def test_the_command_reaches_the_service_over_its_socket_and_the_service_ends_with_its_launcher(self):
+        self.three_projects()
+        folder = Path(tempfile.mkdtemp(prefix="agentrun-overseer.", dir="/tmp"))
+        socket_path = folder / "sessions.sock"
+        # The launch script starts the service in the background; it ends when that script ends.
+        launcher = subprocess.Popen(["bash", "-c", f'{shlex.quote(sys.executable)} {shlex.quote(str(SERVICE))} serve '
+                                     f'{shlex.quote(str(socket_path))} --shared {shlex.quote(str(self.shared))} 2>/dev/null & '
+                                     'echo $!; read -r _'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        service = int(launcher.stdout.readline())
+        try:
+            for _ in range(100):
+                if socket_path.exists():
+                    break
+                time.sleep(0.1)
+            env = dict(os.environ, AGENTRUN_OVERSEER_SOCKET=str(socket_path))
+            result = subprocess.run([sys.executable, str(CLIENT), "log", "--since", "30d"], env=env,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("ベースラインの学習を回した", result.stdout)
+            result = subprocess.run([sys.executable, str(CLIENT), "read", "missing"], env=env,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("no run named", result.stderr)
+        finally:
+            launcher.stdin.close()
+            launcher.wait(timeout=10)
+            launcher.stdout.close()
+        for _ in range(50):
+            if not folder.exists():
+                break
+            time.sleep(0.2)
+        self.assertFalse(folder.exists())
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(50):
+                os.kill(service, 0)
+                time.sleep(0.2)
+            raise AssertionError("the service is still running")
+        result = subprocess.run([sys.executable, str(CLIENT), "list"], env=dict(os.environ, AGENTRUN_OVERSEER_SOCKET=str(socket_path)),
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("not reachable", result.stderr)
+        # Stopped by a signal (the end of the Slurm step), it still removes its socket folder.
+        folder = Path(tempfile.mkdtemp(prefix="agentrun-overseer.", dir="/tmp"))
+        service = subprocess.Popen([sys.executable, str(SERVICE), "serve", str(folder / "sessions.sock"),
+                                    "--shared", str(self.shared)], stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if (folder / "sessions.sock").exists():
+                break
+            time.sleep(0.1)
+        service.terminate()
+        self.assertEqual(service.wait(timeout=10), 143)
+        self.assertFalse(folder.exists())
+
+    # -- launching --------------------------------------------------------------
+
+    def source(self, script, *args, cwd=None):
+        return subprocess.run(["bash", "-c", 'source "$1"; shift; ' + script, "bash", str(LAUNCHER), *map(str, args)],
+                              cwd=cwd or self.root, env=os.environ.copy(), text=True, capture_output=True, timeout=20)
+
+    def test_overseer_runs_start_the_service_and_mount_only_its_socket_and_command(self):
+        self.set_shared()
+        workspace = Path(self.source("overseer_tool prepare").stdout.strip())
+        for agent in ("claude", "codex", "antigravity"):
+            with self.subTest(agent=agent):
+                run = workspace / ".agent-runs" / f"over_{agent}"
+                result = self.source('parse_run_args --no-secrets; OVERSEER=1; write_plan assist "$1" "$PWD" "" 0 00:10:00 "" "$2" "" interactive',
+                                     agent, run, cwd=workspace)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                script = (run / "apptainer_exec.sh").read_text()
+                serve = next(shlex.split(line) for line in script.splitlines() if "overseer.py serve" in line)
+                self.assertEqual(serve[2:7], ["serve", "$OVERSEER_DIR/sessions.sock", "--shared", str(self.shared), "--skip"])
+                words = shlex.split(script.splitlines()[-1].replace('"$OVERSEER_DIR"', "OVERSEER_DIR"))
+                self.assertIn("OVERSEER_DIR:/opt/agentrun-overseer:ro", words)
+                self.assertIn(f"{ROOT}/runtime/agentrun/overseer-client:/usr/local/bin/agentrun-sessions:ro", words)
+                # Only its own workspace from the shared folder: not the project list, not other projects.
+                sources = [word.split(":")[0] for word in words if word.startswith("/")]
+                self.assertEqual([p for p in sources if p.startswith(str(self.shared)) and not p.startswith(str(workspace))], [])
+                rules = (run / "container_config/rules.md").read_text()
+                self.assertIn("# OVERSEER\n\n## Overseer session", rules)
+                self.assertIn("overseer: true", (run / "capsule.yaml").read_text())
+                self.assertEqual(json.loads((run / "overseer.json").read_text())["shared"], str(self.shared))
+        self.assertEqual(list((self.shared / "projects").glob("*.json")), [])
+        # Ordinary runs: no service, no rules copy, and their project joins the list.
+        repo = self.project("plain")
+        run = repo / ".agent-runs/plain_run"
+        result = self.source('parse_run_args --no-secrets; write_plan assist claude "$PWD" "" 0 00:10:00 task "$1" "" batch', run, cwd=repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("overseer.py", (run / "apptainer_exec.sh").read_text())
+        self.assertNotIn("agentrun-overseer", (run / "apptainer_exec.sh").read_text())
+        self.assertFalse((run / "container_config/rules.md").exists())
+        self.assertIn("overseer: false", (run / "capsule.yaml").read_text())
+        self.assertEqual(len(list((self.shared / "projects").glob("*.json"))), 1)
+
+    def test_the_launch_script_stops_the_service_and_removes_its_socket_folder_when_it_ends(self):
+        self.set_shared()
+        workspace = Path(self.source("overseer_tool prepare").stdout.strip())
+        run = workspace / ".agent-runs/over_claude"
+        result = self.source('parse_run_args --no-secrets; OVERSEER=1; write_plan assist claude "$PWD" "" 0 00:10:00 "" "$1" "" interactive',
+                             run, cwd=workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = (run / "apptainer_exec.sh").read_text().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("OVERSEER_DIR="))
+        end = next(i for i, line in enumerate(lines) if line.startswith("[ -S"))
+        # The session itself is replaced by a check that the service answers, and a failure exit.
+        script = "\n".join(["set -euo pipefail", *lines[start:end + 1],
+                            'echo "$OVERSEER_DIR"', f'AGENTRUN_OVERSEER_SOCKET="$OVERSEER_DIR/sessions.sock" {shlex.quote(sys.executable)} '
+                            f'{shlex.quote(str(CLIENT))} list --all', "exit 3"])
+        result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("No sessions", result.stdout)
+        folder = Path(result.stdout.splitlines()[0])
+        self.assertTrue(folder.name.startswith("agentrun-overseer."))
+        self.assertFalse(folder.exists())
+
+    def test_overseer_command_needs_the_shared_folder_and_refuses_batch_options(self):
+        result = subprocess.run([str(LAUNCHER), "overseer"], cwd=self.root, env=os.environ.copy(), text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("agentrun shared set DIR", result.stderr)
+        result = subprocess.run([str(LAUNCHER), "overseer", "--submit"], cwd=self.root, env=os.environ.copy(), text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("対話でだけ", result.stderr)
+        result = subprocess.run([str(LAUNCHER), "shared", "set", str(self.shared)], cwd=self.root, env=os.environ.copy(),
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("共有フォルダを設定しました", result.stdout)
+        result = subprocess.run([str(LAUNCHER), "shared"], cwd=self.root, env=os.environ.copy(), text=True,
+                                capture_output=True, timeout=20)
+        self.assertIn(f"共有フォルダ: {self.shared}", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

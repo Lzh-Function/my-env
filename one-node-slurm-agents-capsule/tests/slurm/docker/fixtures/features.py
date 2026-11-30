@@ -71,6 +71,18 @@ def check_features(agent, options):
             pass
         else:
             raise AssertionError("extension folder is writable")
+    if options.get("overseer"):
+        # An overseer session reads other projects only through its reader service.
+        watched = options["overseer"]
+        assert Path("/opt/agentrun-overseer/sessions.sock").is_socket()
+        assert shutil.which("agentrun-sessions") == "/usr/local/bin/agentrun-sessions"
+        assert not Path(options["shared"], "projects").exists()
+        assert not Path(options["watched_repo"]).exists()
+        rules = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md"}[agent]
+        assert "## Overseer session" in (Path.home() / rules).read_text()
+        replies = [execute(["agentrun-sessions", *words]).stdout for words in (
+            ["list", "--since", "30d"], ["log", "--since", "30d"], ["read", watched], ["report", watched])]
+        Path("/runs/artifacts/overseer.txt").write_text("\n".join(replies))
     if options.get("secrets"):
         assert os.environ["HF_TOKEN"] == "CAPSULE_SYNTHETIC_HF_TOKEN"
     if options.get("hooks"):

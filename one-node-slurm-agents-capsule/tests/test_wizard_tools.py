@@ -30,6 +30,8 @@ class WizardToolTests(unittest.TestCase):
         home = self.root / "host-home"
         home.mkdir()
         os.environ.pop("AGENTRUN_EXTENSIONS_FILE", None)
+        os.environ.pop("AGENTRUN_SHARED_DIR", None)
+        os.environ.pop("AGENTRUN_SHARED_FILE", None)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(home),
                         AGENTRUN_HISTORY_DIR=str(self.root / "central-history"),
                         WIZARD_UI="plain", TERM="dumb", INPUTRC="/dev/null")
@@ -215,6 +217,19 @@ class WizardToolTests(unittest.TestCase):
         self.assertIn("拡張 my-ext を外しました", output)
         registry = json.loads((self.root / "host-home/.agentrun/extensions.json").read_text())
         self.assertEqual(registry, {"extensions": []})
+
+    def test_shared_folder_is_set_from_the_wizard_and_the_overseer_needs_it(self):
+        shared = self.root / "shared area"
+        # overseer without the folder → asked for it → back; tools → checks → shared folder → path → Enter
+        # → back → back; overseer → new → claude → decline → cancel.
+        output = self.wizard(["3", ":back", "2", "7", "6", str(shared), "", ":back", ":back",
+                              "3", "1", "1", "n", ":cancel"], expected=130)
+        self.assertIn("監督セッションには共有フォルダが必要です。先に設定します。", output)
+        self.assertIn("共有フォルダを設定しました: " + str(shared), output)
+        self.assertIn("監督セッション — 全プロジェクトのセッションの記録を読んで答えます（共有フォルダ: " + str(shared), output)
+        self.assertIn("claude で監督セッションを起動しますか？", output)
+        self.assertEqual(json.loads((self.root / "host-home/.agentrun/shared.json").read_text()), {"dir": str(shared)})
+        self.assertFalse((shared / "overseer").exists())  # nothing was launched
 
     def test_dry_run_previews_without_creating_a_run(self):
         # tools → dry-run → assist / claude / interactive → where: a job of its own → repo and resources

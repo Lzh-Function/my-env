@@ -37,6 +37,9 @@ Usage:
   agentrun history host [set NAME | unset]  # machine name for exported notes (host, host/NAME tag)
   agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]  # read cross-review dialogues
   agentrun extension list | add FOLDER | remove NAME  # tools outside agentrun that new sessions use (agentrun-extension.json)
+  agentrun shared [set DIR | unset | scan | add FOLDER]  # folder parent and compute nodes see at one path (project list, overseer)
+  agentrun overseer [--agent A] [run options]  # interactive session that reads the sessions of every project
+  agentrun overseer resume [RUN_ID] [run options]  # continue an earlier overseer conversation
   agentrun wizard [options] [PROMPT]         # menus for launching and for every other feature; options skip to launching
   agentrun template list|show NAME|delete NAME [--yes]
   agentrun template save NAME [--mode MODE] [--force] [run options]   # save run options under a name
@@ -657,6 +660,8 @@ _cleanup_gh_broker() {
         _agentrun_stop_process "\$GH_BROKER_PID" 'GitHub broker process' || true
     fi
     timeout --kill-after=2s 5s rm -rf "\$GH_BROKER_DIR" || true
+    # An overseer session's reader service (overseer_launch_lines) is stopped here too.
+    ! declare -F _agentrun_stop_overseer >/dev/null || _agentrun_stop_overseer
     exit "\$rc"
 } >>$(printf '%q' "$run_dir/live/gh_broker.log") 2>&1
 trap _cleanup_gh_broker EXIT
@@ -691,6 +696,68 @@ session_tool() {
 
 history_tool() {
     python3 "$ROOT_DIR/runtime/agentrun/history.py" "$@"
+}
+
+overseer_tool() {
+    python3 "$ROOT_DIR/runtime/agentrun/overseer.py" "$@"
+}
+
+# The overseer's reader service: started on the node before the session's container, outside it.
+# It reads the records of every project's runs when asked (overseer.py serve); the container gets
+# only its socket and the agentrun-sessions command. This script stops it and removes the socket
+# folder when it ends (Slurm kills what is left of a step without a signal it could handle); with
+# the GitHub broker, whose EXIT trap replaces this one, the broker's cleanup calls the same function.
+# The service also ends by itself when this script is gone.
+overseer_launch_lines() {
+    local run_dir="$1" shared
+    shared="$(overseer_tool shared-of "$run_dir")" || return $?
+    cat <<EOF
+OVERSEER_DIR="\$(mktemp -d /tmp/agentrun-overseer.XXXXXX)"
+_agentrun_stop_overseer() {
+    [ -z "\${OVERSEER_PID:-}" ] || kill -TERM "\$OVERSEER_PID" 2>/dev/null || true
+    rm -rf "\$OVERSEER_DIR" 2>/dev/null || true
+}
+_agentrun_overseer_exit() {
+    local rc=\$?
+    trap - EXIT
+    _agentrun_stop_overseer
+    exit "\$rc"
+}
+trap _agentrun_overseer_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+python3 $(printf '%q' "$ROOT_DIR/runtime/agentrun/overseer.py") serve "\$OVERSEER_DIR/sessions.sock" --shared $(printf '%q' "$shared") --skip $(printf '%q' "$(dirname "$run_dir")") </dev/null >>$(printf '%q' "$run_dir/live/overseer_reader.log") 2>&1 &
+OVERSEER_PID=\$!
+for _ in \$(seq 150); do
+    [ -S "\$OVERSEER_DIR/sessions.sock" ] && break
+    kill -0 "\$OVERSEER_PID" 2>/dev/null || break
+    sleep 0.2
+done
+[ -S "\$OVERSEER_DIR/sessions.sock" ] || { printf 'The overseer reader service did not start; see %s\\n' $(printf '%q' "$run_dir/live/overseer_reader.log") >&2; exit 1; }
+EOF
+}
+
+command_overseer() {
+    local workspace action="${1:-}"
+    case "$action" in
+        -h|--help) usage; return 0 ;;
+    esac
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --submit|--repo|--goal) printf '監督セッションは対話でだけ使います（%s は指定できません）\n' "$arg" >&2; return 2 ;;
+        esac
+    done
+    workspace="$(overseer_tool prepare)" || return $?
+    cd "$workspace" || return $?
+    OVERSEER=1
+    if [ "$action" = resume ]; then
+        shift
+        command_resume "$@"
+    else
+        command_prepare assist --repo "$workspace" "$@"
+    fi
 }
 
 overlap_tool() {
@@ -993,6 +1060,10 @@ apptainer_command() {
     printf 'printf "%%s\\n" "${SLURM_JOB_ID:-}" > %q\n' "$run_dir/live/slurm_job_id.txt"
     # A session that is a step of a shared (hold or overlapped) job is stopped by its step ID.
     printf 'printf "%%s\\n" "${SLURM_STEP_ID:-}" > %q\n' "$run_dir/live/slurm_step_id.txt"
+    # The overseer's service first: the broker's EXIT trap replaces its trap and stops it too.
+    if [ -f "$run_dir/overseer.json" ]; then
+        overseer_launch_lines "$run_dir" || return $?
+    fi
     if gh_broker_enabled; then
         gh_broker_launch_lines "$run_dir" "$image"
     fi
@@ -1029,6 +1100,10 @@ apptainer_command() {
             "$GH_BROKER_SRC" "$GH_BROKER_SRC/git-remote-agentrun"
     fi
     printf ' --bind %q:/opt/agentrun:ro' "$ROOT_DIR/runtime/agentrun"
+    if [ -f "$run_dir/overseer.json" ]; then
+        printf ' --bind "$OVERSEER_DIR":/opt/agentrun-overseer:ro --bind %q:/usr/local/bin/agentrun-sessions:ro' \
+            "$ROOT_DIR/runtime/agentrun/overseer-client"
+    fi
     local review_key
     for review_key in AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT \
         AGENT_REVIEW_CLAUDE_MODEL AGENT_REVIEW_CLAUDE_EFFORT AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT AGENT_REVIEW_ACTIVE_TIMEOUT \
@@ -1098,6 +1173,13 @@ write_plan() {
     if [ -n "${RESUME_SOURCE:-}" ] && [ "${RESUME_FRESH_CONFIG:-0}" -ne 1 ]; then
         settings_tool restore "$RESUME_SOURCE" "$run_dir" || return $?
     fi
+    if [ "${OVERSEER:-0}" -eq 1 ]; then
+        # Before extension_tool apply, which adds the overseer's rules to the run's rules copy.
+        overseer_tool mark "$run_dir" || return $?
+    else
+        # The project joins the overseer's list in the shared folder (agentrun shared); no-op without it.
+        overseer_tool register "$run_dir" || true
+    fi
     # Registered extensions (agentrun extension add): recorded in the run, hooks into its settings.
     extension_tool apply "$run_dir" "$agent" "$ROOT_DIR" || return $?
     if gh_broker_enabled; then
@@ -1127,6 +1209,7 @@ secret_keys: $(secrets_enabled && secret_keys_csv "$SECRETS_FILE")
 gh_broker: $(gh_broker_enabled && printf 'true' || printf 'false')
 overlap_job: ${OVERLAP_JOB:-}
 hold_job: ${HOLD_JOB:-}
+overseer: $([ "${OVERSEER:-0}" -eq 1 ] && printf 'true' || printf 'false')
 EOF
     apptainer_command "$mode" "$agent" "$run_dir" "$gpus" "$repo" "$launch" > "$run_dir/apptainer_exec.sh" || return $?
     sed -i '1i#!/usr/bin/env bash\nset -euo pipefail' "$run_dir/apptainer_exec.sh"
@@ -2759,6 +2842,8 @@ command_resume() {
     if [ -n "$target" ]; then source="$(session_tool resolve "$PWD/.agent-runs" "$target")" || return $?
     else source="$(session_tool pick "$PWD/.agent-runs")" || return $?; fi
     if [ "$preview" -eq 1 ]; then session_tool preview "$source"; return $?; fi
+    # An overseer conversation resumes as one (with its reader service), from wherever it is resumed.
+    if overseer_tool is-overseer "$source"; then OVERSEER=1; fi
     fields="$(session_tool fields "$source")" || return $?
     local -a values
     mapfile -t values <<< "$fields"
@@ -3126,6 +3211,8 @@ main() {
         hold) command_hold "$@" ;;
         history) command_history "$@" ;;
         extension) python3 "$ROOT_DIR/runtime/agentrun/extensions.py" "$@" ;;
+        shared) overseer_tool shared "$@" ;;
+        overseer) command_overseer "$@" ;;
         ps) python3 "$ROOT_DIR/runtime/agentrun/active.py" "$@" ;;
         reviews) command_reviews "$@" ;;
         wizard) command_wizard "$@" ;;
