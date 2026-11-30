@@ -36,6 +36,7 @@ Usage:
   agentrun history rename RUN_ID NEW NAME | RUN_ID --clear  # name a conversation (ID from history list)
   agentrun history host [set NAME | unset]  # machine name for exported notes (host, host/NAME tag)
   agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]  # read cross-review dialogues
+  agentrun extension list | add FOLDER | remove NAME  # tools outside agentrun that new sessions use (agentrun-extension.json)
   agentrun wizard [options] [PROMPT]         # menus for launching and for every other feature; options skip to launching
   agentrun template list|show NAME|delete NAME [--yes]
   agentrun template save NAME [--mode MODE] [--force] [run options]   # save run options under a name
@@ -429,23 +430,30 @@ link_codex_shared_assets() {
 
 home_config_mounts() {
     local agent="$1" run_dir="${2:-}" mode="${3:-}"
+    # Rules: the agent's own file, or the run's copy with its extensions' rules (extensions.py apply).
+    local rules=""
+    [ -z "$run_dir" ] || [ ! -f "$run_dir/container_config/rules.md" ] || rules="$run_dir/container_config/rules.md"
     case "$agent" in
         claude)
-            printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/claude/CLAUDE.md" "/home/sandbox/.claude/CLAUDE.md"
+            printf ' --bind %q:%q:ro' "${rules:-$ROOT_DIR/agents/claude/CLAUDE.md}" "/home/sandbox/.claude/CLAUDE.md"
             printf ' --bind %q:%q:ro' "$ROOT_DIR/common/hooks" "/home/sandbox/.claude/hooks"
             printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/claude/skills" "/home/sandbox/.claude/skills"
             printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/claude/statusline.sh" "/home/sandbox/.claude/statusline.sh"
             ;;
         codex)
             printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/codex/requirements.toml" "/etc/codex/requirements.toml"
-            printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/codex/AGENTS.md" "/home/sandbox/.codex/AGENTS.md"
+            printf ' --bind %q:%q:ro' "${rules:-$ROOT_DIR/agents/codex/AGENTS.md}" "/home/sandbox/.codex/AGENTS.md"
             printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/codex/rules" "/home/sandbox/.codex/rules"
             ;;
         antigravity)
             # Global rules, skills and hooks; the hooks run from the shared common/hooks mount.
-            printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/antigravity/GEMINI.md" "/home/sandbox/.gemini/GEMINI.md"
+            printf ' --bind %q:%q:ro' "${rules:-$ROOT_DIR/agents/antigravity/GEMINI.md}" "/home/sandbox/.gemini/GEMINI.md"
             printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/antigravity/skills" "/home/sandbox/.gemini/config/skills"
-            printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/antigravity/hooks.json" "/home/sandbox/.gemini/config/hooks.json"
+            local agy_hooks="$ROOT_DIR/agents/antigravity/hooks.json"
+            # A run whose extensions add hooks has its own copy (extensions.py apply).
+            [ -z "$run_dir" ] || [ ! -f "$run_dir/container_config/antigravity-hooks.json" ] || \
+                agy_hooks="$run_dir/container_config/antigravity-hooks.json"
+            printf ' --bind %q:%q:ro' "$agy_hooks" "/home/sandbox/.gemini/config/hooks.json"
             printf ' --bind %q:%q:ro' "$ROOT_DIR/agents/antigravity/statusline.sh" "/home/sandbox/.gemini/antigravity-cli/statusline.sh"
             ;;
     esac
@@ -512,6 +520,10 @@ EOF
         printf '\nGoal file: /runs/goal.yaml\n' >> "$path"
     fi
     append_gh_broker_note "$path"
+}
+
+extension_tool() {
+    python3 "$ROOT_DIR/runtime/agentrun/extensions.py" "$@"
 }
 
 append_gh_broker_note() {
@@ -937,7 +949,8 @@ apptainer_command() {
     local mode="$1" agent="$2" run_dir="$3" gpus="$4" repo="${5:-$PWD}" launch="${6:-batch}"
     local nv="" image="$ROOT_DIR/runtime/apptainer/base-system.sif"
     [ "$gpus" -gt 0 ] && nv=" --nv"
-    local cmd runtime_setup=""
+    local cmd runtime_setup="" extension_path
+    extension_path="$(extension_tool path "$run_dir")" || return $?
     cmd="$(agent_command "$agent" "$mode" "$launch")"
     if [ -f "$run_dir/session.json" ] && [ -n "${RESUME_SOURCE:-}" ]; then
         cmd="$(session_tool command "$run_dir")" || return $?
@@ -957,7 +970,7 @@ apptainer_command() {
     fi
     local worker_command
     worker_command="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "$cmd")"
-    cmd="${runtime_setup}AGENTRUN_AGENT_BIN=\$(bash /opt/agentrun/install-agent.sh $(printf '%q' "$agent")) || exit \$?; export PATH=\"\$AGENTRUN_AGENT_BIN:\$PATH\"; hash -r; unset -f claude codex agy; python3 /opt/agentrun/review_launch.py --agent $(printf '%q' "$agent") -- bash -c ${worker_command}"
+    cmd="${runtime_setup}AGENTRUN_AGENT_BIN=\$(bash /opt/agentrun/install-agent.sh $(printf '%q' "$agent")) || exit \$?; export PATH=\"\$AGENTRUN_AGENT_BIN${extension_path:+:$extension_path}:\$PATH\"; hash -r; unset -f claude codex agy; python3 /opt/agentrun/review_launch.py --agent $(printf '%q' "$agent") -- bash -c ${worker_command}"
     # Do not inherit implicit host mounts or inject GitHub broker credentials.
     printf '%s\n' 'unset APPTAINER_BIND APPTAINER_BINDPATH APPTAINER_MOUNT SINGULARITY_BIND SINGULARITY_BINDPATH SINGULARITY_MOUNT'
     printf '%s\n' 'unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN APPTAINERENV_GH_TOKEN APPTAINERENV_GITHUB_TOKEN APPTAINERENV_GH_ENTERPRISE_TOKEN APPTAINERENV_GITHUB_ENTERPRISE_TOKEN SINGULARITYENV_GH_TOKEN SINGULARITYENV_GITHUB_TOKEN SINGULARITYENV_GH_ENTERPRISE_TOKEN SINGULARITYENV_GITHUB_ENTERPRISE_TOKEN'
@@ -1017,6 +1030,13 @@ apptainer_command() {
     if [ "$agent" = "claude" ]; then
         printf ' --env CLAUDE_CODE_TMPDIR=/scratch/claude'
     fi
+    local extension_line
+    while IFS= read -r extension_line; do
+        [ -z "$extension_line" ] || printf ' --bind %q' "$extension_line"
+    done < <(extension_tool binds "$run_dir")
+    while IFS= read -r extension_line; do
+        [ -z "$extension_line" ] || printf ' --env %q' "$extension_line"
+    done < <(extension_tool env "$run_dir" "$launch")
     home_config_mounts "$agent" "$run_dir" "$mode"
     local session_mounts session_src session_dst
     session_mounts="$(session_tool mounts "$run_dir" "$agent")" || return $?
@@ -1068,6 +1088,8 @@ write_plan() {
     if [ -n "${RESUME_SOURCE:-}" ] && [ "${RESUME_FRESH_CONFIG:-0}" -ne 1 ]; then
         settings_tool restore "$RESUME_SOURCE" "$run_dir" || return $?
     fi
+    # Registered extensions (agentrun extension add): recorded in the run, hooks into its settings.
+    extension_tool apply "$run_dir" "$agent" "$ROOT_DIR" || return $?
     if gh_broker_enabled; then
         cat > "$run_dir/home/.gitconfig" <<'GITCONFIG'
 [url "agentrun://github.com/"]
@@ -2317,6 +2339,7 @@ command_dry_run() {
     printf '  /scratch/%s:/node-scratch:rw (if directory exists on compute node)\n' "$(id -un)"
     shared_config_bind_specs | sed 's/^/  /'
     printf '  %s:/opt/agentrun:ro\n' "$ROOT_DIR/runtime/agentrun"
+    extension_tool binds - | sed '/^$/d; s/^/  /'
     local session_mounts session_src session_dst
     session_mounts="$(session_tool mounts "$run_dir" "$AGENT")" || return $?
     while IFS=$'\t' read -r session_src session_dst; do
@@ -3090,6 +3113,7 @@ main() {
         resume) command_resume "$@" ;;
         hold) command_hold "$@" ;;
         history) command_history "$@" ;;
+        extension) python3 "$ROOT_DIR/runtime/agentrun/extensions.py" "$@" ;;
         ps) python3 "$ROOT_DIR/runtime/agentrun/active.py" "$@" ;;
         reviews) command_reviews "$@" ;;
         wizard) command_wizard "$@" ;;

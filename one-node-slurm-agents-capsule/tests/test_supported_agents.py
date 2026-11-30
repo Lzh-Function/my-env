@@ -28,6 +28,7 @@ class SupportedAgentTests(unittest.TestCase):
         self.home.mkdir()
         self.env = dict(os.environ, HOME=str(self.home))
         self.env.pop("AGENTRUN_SECRETS_FILE", None)
+        self.env.pop("AGENTRUN_EXTENSIONS_FILE", None)
 
     def run_cli(self, *args, launcher=LAUNCHER):
         return subprocess.run([str(launcher), *map(str, args)], cwd=self.root, env=self.env,
@@ -70,6 +71,99 @@ class SupportedAgentTests(unittest.TestCase):
                 self.assertEqual(".session_log_waiting" in command, marked)
                 prompt = (run / "prompt.txt").read_text()
                 self.assertEqual("This is an interactive session" in prompt, marked)
+
+    def make_extension(self, name="watcher"):
+        folder = self.root / f"ext {name}"
+        (folder / "bin").mkdir(parents=True)
+        (folder / "bin/tool").write_text("#!/bin/sh\nexit 0\n")
+        (folder / "GUIDE.md").write_text(f"Use {name} for long processes.\n")
+        (folder / "agentrun-extension.json").write_text(json.dumps({
+            "name": name, "description": "test", "path": ["bin"],
+            "env": {"WATCH_DIR": "/runs/live/w"}, "env_batch": {"WATCH_HOLD": "block"},
+            "hooks": [{"event": "Stop", "command": "bin/tool hook stop"},
+                      {"event": "PostToolUse", "matcher": "Bash", "command": "bin/tool seen"}],
+            "rules": "GUIDE.md"}))
+        return folder
+
+    def test_registered_extensions_reach_every_agent_and_leave_no_trace_when_removed(self):
+        folder = self.make_extension()
+        self.assertIn("登録しました", self.run_cli("extension", "add", folder).stdout)
+        self.assertIn("watcher: test", self.run_cli("extension", "list").stdout)
+        mount = "/opt/agentrun-extensions/watcher"
+        for agent in AGENTS:
+            for launch in ("batch", "interactive"):
+                with self.subTest(agent=agent, launch=launch):
+                    run = self.root / f"ext_{agent}_{launch}"
+                    result = self.source('parse_run_args --no-secrets; write_plan assist "$1" "$PWD" "" 0 00:10:00 task "$2" "" "$3"',
+                                         agent, run, launch)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    words = shlex.split((run / "apptainer_exec.sh").read_text().splitlines()[-1])
+                    self.assertIn(f"{folder}:{mount}:ro", words)
+                    self.assertIn("WATCH_DIR=/runs/live/w", words)
+                    self.assertEqual("WATCH_HOLD=block" in words, launch == "batch")
+                    self.assertIn(f":{mount}/bin:", words[-1])  # on the agent's PATH
+                    # The rules join the agent's own rules file in a per-run copy mounted in its place.
+                    rules = run / "container_config/rules.md"
+                    own = {"claude": "agents/claude/CLAUDE.md", "codex": "agents/codex/AGENTS.md",
+                           "antigravity": "agents/antigravity/GEMINI.md"}[agent]
+                    self.assertTrue(rules.read_text().startswith((ROOT / own).read_text().rstrip()))
+                    self.assertTrue(rules.read_text().endswith("# EXTENSIONS\n\nUse watcher for long processes.\n"))
+                    target = {"claude": "/home/sandbox/.claude/CLAUDE.md", "codex": "/home/sandbox/.codex/AGENTS.md",
+                              "antigravity": "/home/sandbox/.gemini/GEMINI.md"}[agent]
+                    self.assertIn(f"{rules}:{target}:ro", words)
+                    self.assertNotIn("watcher", (run / "prompt.txt").read_text())
+                    stop = f"{mount}/bin/tool hook stop"
+                    if agent == "claude":
+                        hooks = json.loads((run / "home/.claude/settings.json").read_text())["hooks"]
+                        self.assertIn(stop, [h["command"] for g in hooks["Stop"] for h in g["hooks"]])
+                        self.assertIn("session_log.py", json.dumps(hooks["Stop"]))  # agentrun's own stay
+                        self.assertIn({"matcher": "Bash", "hooks": [{"type": "command", "command": f"{mount}/bin/tool seen"}]},
+                                      hooks["PostToolUse"])
+                    elif agent == "codex":
+                        hooks = json.loads((run / "home/.codex/hooks.json").read_text())["hooks"]
+                        self.assertEqual(hooks["Stop"], [{"hooks": [{"type": "command", "command": stop, "timeout": 30}]}])
+                    else:
+                        copy = run / "container_config/antigravity-hooks.json"
+                        document = json.loads(copy.read_text())
+                        self.assertIn("agentrun", document)  # agentrun's own hooks are kept
+                        self.assertEqual(document["agentrun-extension-watcher"]["Stop"][0]["command"], stop)
+                        self.assertIn(f"{copy}:/home/sandbox/.gemini/config/hooks.json:ro", words)
+        # Removed: the next run has nothing of it, and a resumed settings file loses its hooks.
+        self.assertIn("外しました", self.run_cli("extension", "remove", "watcher").stdout)
+        self.assertEqual(self.run_cli("extension", "remove", "watcher").returncode, 2)
+        for agent in AGENTS:
+            run = self.root / f"ext_{agent}_batch"
+            result = self.source('parse_run_args --no-secrets; extension_tool apply "$1" "$2" "$3"', run, agent, ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("agentrun-extensions", "".join(p.read_text() for p in (run / "home").rglob("*.json")))
+            self.assertFalse((run / "container_config/antigravity-hooks.json").exists())
+            self.assertFalse((run / "container_config/rules.md").exists())
+        run = self.root / "plain"
+        result = self.source('parse_run_args --no-secrets; write_plan assist codex "$PWD" "" 0 00:10:00 task "$1" "" batch', run)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("agentrun-extensions", (run / "apptainer_exec.sh").read_text())
+        self.assertIn(f"{ROOT}/agents/codex/AGENTS.md:/home/sandbox/.codex/AGENTS.md:ro",
+                      shlex.split((run / "apptainer_exec.sh").read_text().splitlines()[-1]))
+        self.assertFalse((run / "home/.codex/hooks.json").exists())
+
+    def test_a_broken_or_missing_extension_is_refused_or_left_out_loudly(self):
+        folder = self.make_extension("broken")
+        manifest = json.loads((folder / "agentrun-extension.json").read_text())
+        for bad in ({"path": ["../outside"]}, {"env": {"PATH": "/x"}}, {"hooks": [{"event": "Nope", "command": "bin/tool"}]},
+                    {"hooks": [{"event": "Stop", "command": "bin/missing"}]}, {"name": "Bad Name"},
+                    {"prompt": "GUIDE.md"}):
+            (folder / "agentrun-extension.json").write_text(json.dumps({**manifest, **bad}))
+            result = self.run_cli("extension", "add", folder)
+            self.assertEqual(result.returncode, 2, bad)
+        (folder / "agentrun-extension.json").write_text(json.dumps(manifest))
+        self.assertEqual(self.run_cli("extension", "add", folder).returncode, 0)
+        shutil.rmtree(folder)  # moved or deleted after it was registered
+        self.assertIn("[使えません]", self.run_cli("extension", "list").stdout)
+        run = self.root / "without"
+        result = self.source('parse_run_args --no-secrets; write_plan assist claude "$PWD" "" 0 00:10:00 task "$1" "" batch', run)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("拡張を使えないので、今回は外して起動します", result.stderr)
+        self.assertNotIn("agentrun-extensions", (run / "apptainer_exec.sh").read_text())
 
     def test_every_agent_prepares_every_profile_with_shared_assets(self):
         for agent in AGENTS:

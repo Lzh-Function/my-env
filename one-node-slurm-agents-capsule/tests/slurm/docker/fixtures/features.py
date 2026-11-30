@@ -56,6 +56,21 @@ def check_features(agent, options):
             assert not mount["writable"]
         else:
             assert mount["writable"]
+    if options.get("extension"):
+        tool = "/opt/agentrun-extensions/fixture-ext/bin/fixture-ext-tool"
+        assert shutil.which("fixture-ext-tool") == tool, os.environ.get("PATH")
+        assert execute([tool]).stdout == "extension-ok\n"
+        assert os.environ["FIXTURE_EXT"] == "on"
+        assert os.environ["FIXTURE_EXT_LAUNCH"] == "batch"
+        rules = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md"}[agent]
+        text = (Path.home() / rules).read_text()
+        assert "# Shared AI Agent Rules" in text and text.endswith("FIXTURE EXTENSION RULE\n"), text[-200:]
+        try:
+            Path("/opt/agentrun-extensions/fixture-ext/written.txt").write_text("x")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("extension folder is writable")
     if options.get("secrets"):
         assert os.environ["HF_TOKEN"] == "CAPSULE_SYNTHETIC_HF_TOKEN"
     if options.get("hooks"):

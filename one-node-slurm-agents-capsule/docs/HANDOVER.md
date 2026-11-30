@@ -9,6 +9,7 @@
 - [agentrun のセッションの中で開発するときの注意](#agentrun-のセッションの中で開発するときの注意)
 - [テストの回し方](#テストの回し方)
 - [Obsidian の Vault との取り決め](#obsidian-の-vault-との取り決め)
+- [引き継ぐ作業：プロセスの終了でエージェントを起こす](#引き継ぐ作業プロセスの終了でエージェントを起こす)
 - [最近の大きな変更](#最近の大きな変更)
 - [主なファイル](#主なファイル)
 
@@ -43,6 +44,7 @@
 - 3 つのエージェントによる相互監査（cross-review）。
 - セッションログの返答の途中の行（`common/hooks/session_log.py`）。Claude Code は実際に起動して確かめました。Codex（PostToolUse の `additionalContext`）と Antigravity（PreInvocation の `injectSteps`）は、単体テストと CLI の仕様の確認だけです。`AGENTRUN_SESSION_LOG_INTERVAL=1`（1 分）で起動し、数分かかる作業を頼んで、`/runs/live/session_log.md` に「（途中）」の行が増えるかを確かめてください。開発担当が Codex か Antigravity なら、自分のセッションのログでも確かめられます。
 - 対話セッションの最初の返答（指示待ちの返事）にログの行を書かせない処理（`live/.session_log_waiting`）。単体テストだけです。3 種のエージェントで対話セッションを起動し、最初の返事のあとに `session_log.md` が空のままで、次の依頼から行が書かれるかを確かめてください。
+- 拡張 agent-procwatch のフック。手元では 3 種のエージェントを実際に起動し（agentrun の外で、各 CLI の設定にフックを書いて）、PreToolUse のフックが `nohup … &` を拒むとエージェントが `procwatch start` に切り替えること、Stop フックが実行中のプロセスの終了までエージェントを待たせ、記録された終了コードを報告させることを確かめました。使い方の文をプロンプトに入れた Claude Code では、3 回とも最初から`procwatch start` を使い、拒否は起きませんでした。agentrun のコンテナの中での組み込み（Codex は run の `~/.codex/hooks.json` が `/etc/codex/requirements.toml` の管理フックと並んで読まれるか、Antigravity は run 用の `hooks.json` の写しが読まれるか）は、単体テストだけです。`agentrun extension add ~/workspace/my-env/agent-procwatch` で登録し、各エージェントで「`sleep 120` を `nohup … &` で起動したらすぐ終われ」という一括実行を投入して、拒否されて `procwatch start` に切り替わり、終わるまで待ってから終わるか（`live/processes/*.json` に終了コードがあるか）を確かめてください。
 
 ## agentrun のセッションの中で開発するときの注意
 
@@ -108,13 +110,28 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 - agentrun のノートに `archive_host` を出すときは、先に Vault 側に知らせる。
 - 書き出したノートは、内容で照合して更新する（agent-history は `session_id` と `agent`、agentrun は `archive_id`、`/clear` で分けたノートは加えて `conversation_id`）。Obsidian 側で名前を変えたり移動したりしたノートも、そのまま更新される。
 
+## 引き継ぐ作業：プロセスの終了でエージェントを起こす
+
+エージェントが長時間のプロセスを見守る仕組みのうち、次の部分は設計だけで、まだ作っていません。ユーザーと合意した設計は次のとおりです（用語：**ジョブ**はエージェントのセッション、**プロセス**はその中でエージェントが実行したもの）。
+
+- **目的**：対話セッションで、エージェントが返答を終えて待機している間にプロセスが終わったら、エージェントを起こして結果を見させる。今は、誰かが話しかけるまでエージェントは気づかない。
+- **作り**：agent-procwatch の側に作り（agentrun に直接書かない）、拡張の定義から使えるようにする。
+  - エージェントの CLI を PTY の中継で包んで起動するコマンド（例：`procwatch-term -- claude …`）。キー入力と画面出力を受け渡し、画面サイズの変更・raw モード・Ctrl+C・Ctrl+Z を正しく通す。今の `runtime/agentrun/terminal-session.py` は端末を素通しにしていて、横から文字を入れる口がない。
+  - 記録フォルダ（`/runs/live/processes`）を見張り、終わったプロセスがあれば「プロセス NAME が終了（exit N）。ログ: …」の 1 行と Enter を PTY に書き込む。
+  - 送るのは、エージェントが待機中（セッションログ用の `live/.session_log_clock.json` の `idle` が true）で、人が数秒以上キーを打っていないときだけ。1 プロセスにつき 1 回。
+  - 送り込んだ文は履歴では「ユーザーの依頼」に数えない（決まった前置きを付け、`history_index.py` の `spoken()` で除く）。
+  - tmux や zellij の中で使う場合に備えて、送り込む部分は差し替えられるようにする（`tmux send-keys`、`zellij action write-chars`）。
+- **agentrun 側**：拡張の定義に「対話セッションのエージェントの起動コマンドを包むコマンド」の項目を足し、`agent_command` の対話の分岐で使う。外せば今の起動のまま。
+- **確かめ方**：3 種のエージェントそれぞれで、入力欄に文字と Enter を送ったときの扱い（貼り付けとみなされるか、Enter で送信されるか）を実際の画面で確かめる。
+
 ## 最近の大きな変更
 
 新しいものから順に並べます。詳しくは `git log` を見てください。
 
 | コミット | 内容 |
 | --- | --- |
-| `976ee62` の次 | agentrun のノートに `host` と `host/<ID>` のタグを書く（FORMAT=8）。名前は `agentrun history host set david02` で登録したものだけを使い、登録がなければ何も書かない。 |
+| `de3ffe2` の次 | **拡張**（`agentrun extension list/add/remove`、`runtime/agentrun/extensions.py`）。agentrun の外のツールを、フォルダの `agentrun-extension.json`（PATH・環境変数・フック・共通ルールに足す文）に従ってセッションに組み込む。最初の拡張は `my-env/agent-procwatch`（長時間のプロセスを `procwatch start` で起動・記録し、一括実行では終わるまで待たせる）。[USER_MANUAL.md の拡張の節](USER_MANUAL.md#拡張) |
+| `3a8058d`、`de3ffe2` | agentrun のノートに `host` と `host/<ID>` のタグを書く（FORMAT=8）。名前は `agentrun history host set david02`（ウィザードの会話履歴メニューからも可）で登録したものだけを使い、登録がなければ何も書かない。 |
 | `6c67f75` の次 | 共通ルール（`common/AGENTS.md`）とスキル `agentrun-contract` を整理。`/runs/live` は agentrun とフックが書くのでエージェントは書かない。必須の出力は一括実行だけで、対話セッションでは頼まれたときだけ書く。対話の開始プロンプトにもその旨を 1 文足し、最初の指示待ちの返答にはセッションログを書かせない。 |
 | `6c67f75` | **セッションログ**：返答の終わりに加え、長い返答の途中でも 20 分ごとに「（途中）」の行を書かせる（`AGENTRUN_SESSION_LOG_INTERVAL`）。履歴に取り込み、一覧・検索・ノート（「## セッションログ」節、FORMAT=7）で使う。[USER_MANUAL.md のセッションログの節](USER_MANUAL.md#セッションログ) |
 | `9f51bc0`、`a9477fa` | **確保ジョブ**（`agentrun hold start/status/cancel/stop`）。`sbatch` でノード全体を確保し、対話のセッションは `--overlap` のステップとして、バッチは確保ジョブのキュー（`queue/*.json`）からステップとして起動する。確保ジョブがなければ今までどおり専用のジョブで動く（`--no-hold` を付けると、確保ジョブがあっても専用のジョブ）。ウィザードの「どこで起動しますか？」と、その他の機能の「確保ジョブ」から使える。[USER_MANUAL.md の確保ジョブの節](USER_MANUAL.md#hold) |
@@ -130,6 +147,8 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `runtime/agentrun/agentrun` | 本体（bash）。引数の解釈、srun や sbatch での起動、各コマンドの入口 |
 | `runtime/agentrun/hold.py` | 確保ジョブ（作成、選択、キュー、ディスパッチャ、状態の表示、停止） |
 | `runtime/agentrun/overlap.py` | 実行中のジョブに重ねて起動する `--overlap` |
+| `runtime/agentrun/extensions.py` | 拡張の登録・解除と、run ごとの組み込み（マウント、PATH、環境変数、各 CLI のフック設定、共通ルールの写し） |
+| `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ） |
 | `runtime/agentrun/active.py` | `agentrun ps` |
 | `runtime/agentrun/history*.py`、`sessions.py`、`obsidian_note.py` | 会話履歴の回収、保存、一覧、書き出し |
 | `runtime/agentrun/review*.py`、`agent-review` | 相互監査（設計は [CROSS_AGENT_REVIEW_DESIGN.md](CROSS_AGENT_REVIEW_DESIGN.md)） |

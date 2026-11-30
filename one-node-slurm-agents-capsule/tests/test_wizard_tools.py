@@ -29,6 +29,7 @@ class WizardToolTests(unittest.TestCase):
         (self.bin / "squeue").chmod(0o755)
         home = self.root / "host-home"
         home.mkdir()
+        os.environ.pop("AGENTRUN_EXTENSIONS_FILE", None)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(home),
                         AGENTRUN_HISTORY_DIR=str(self.root / "central-history"),
                         WIZARD_UI="plain", TERM="dumb", INPUTRC="/dev/null")
@@ -127,7 +128,7 @@ class WizardToolTests(unittest.TestCase):
         # skill-install with a missing source exits with an error inside its subshell.
         output = self.wizard(["2", "8", "1", str(self.root / "missing"), "", "n", "", ":cancel"], expected=130)
         self.assertIn("終了コード", output)
-        self.assertIn("スキルの追加と目標ファイル", output.split("終了コード", 1)[1])
+        self.assertIn("スキル・拡張の追加と目標ファイル", output.split("終了コード", 1)[1])
 
     def test_every_other_menu_reaches_its_command(self):
         export = self.root / "vault/agent history"
@@ -201,6 +202,19 @@ class WizardToolTests(unittest.TestCase):
         self.assertIn("このマシンの名前を david02 にしました", output)
         self.assertIn("登録した名前を消しました", output)
         self.assertNotIn("host", json.loads(config.read_text()))
+
+    def test_extension_is_added_listed_and_removed_from_the_wizard(self):
+        folder = self.root / "my ext"
+        (folder / "bin").mkdir(parents=True)
+        (folder / "agentrun-extension.json").write_text(json.dumps({"name": "my-ext", "description": "テスト用", "path": ["bin"]}))
+        # tools → skills/extensions → extension → add → folder → back; → extension → list → back;
+        # → extension → remove → the only one → back → cancel.
+        output = self.wizard(["2", "8", "3", "2", str(folder), "", "3", "1", "", "3", "3", "1", "", ":cancel"], expected=130)
+        self.assertIn("拡張 my-ext を登録しました", output)
+        self.assertIn("my-ext: テスト用", output)
+        self.assertIn("拡張 my-ext を外しました", output)
+        registry = json.loads((self.root / "host-home/.agentrun/extensions.json").read_text())
+        self.assertEqual(registry, {"extensions": []})
 
     def test_dry_run_previews_without_creating_a_run(self):
         # tools → dry-run → assist / claude / interactive → where: a job of its own → repo and resources

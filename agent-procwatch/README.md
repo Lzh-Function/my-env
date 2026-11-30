@@ -1,0 +1,119 @@
+# agent-procwatch
+
+コーディングエージェント（Claude Code・Codex・Antigravity）や人が、学習・評価・ビルドのような長時間のプロセスを起動して見守るための小さなツールです。コマンド名は `procwatch` です。
+
+エージェントに長時間のプロセスを任せると、次のことが起きがちです。
+
+- `nohup … &` で起動したあと、どのログや pid を見ればよいかを推測で決め、古いログや別のプロセスを見てしまう。
+- 終わったかどうかをログの見た目で判断し、異常終了を見落とす。
+- `sleep` と `tail` を繰り返して待つうちに、ツールの時間制限で打ち切られる。
+- 人が見ていない実行では、プロセスが動いている最中にエージェントが作業を終えてしまう。
+
+procwatch は、起動したプロセスの pid・ログ・開始時刻・終了コードを記録します。エージェントは推測せずに、記録から状態と結果を読めます。フックを入れれば、記録の残らないバックグラウンド起動を拒み、procwatch を使うよう案内できます。
+
+## 導入
+
+```bash
+./install.sh            # uv tool で procwatch コマンドを入れる（編集はそのまま反映）
+./install.sh --remove   # 外す
+```
+
+入れなくても `bin/procwatch` をそのまま実行できます。Python 3.10 以上の標準ライブラリだけで動きます。
+
+## 使い方
+
+```bash
+procwatch start train -- python train.py --epochs 50   # 切り離して起動し、記録する
+procwatch run -- pytest -q         # 前面で実行。100 秒を過ぎても動いていたら、止めずに記録へ引き継ぐ
+procwatch list                     # 記録したプロセスの一覧（実行中・終了・行方不明）
+procwatch status train             # 詳しい状態とログの最後の 10 行
+procwatch tail train -n 50         # ログの最後
+procwatch wait train --timeout 540 # 終わるまで待つ（時間切れなら終了コード 124。もう一度実行して待ち続ける）
+procwatch stop train               # プロセスグループごと止める（10 秒で終わらなければ SIGKILL）
+```
+
+- `run` は、どのくらいかかるか分からないコマンド向けです。出力をそのまま表示し、終われば元のコマンドの終了コードで戻ります。`--detach-after`（既定 100 秒、`PROCWATCH_DETACH_AFTER`）を過ぎても動いていれば、プロセスは止めずに記録に引き継ぎ、名前を表示して終了コード 124 で戻ります。名前は `--name` で付けるか、コマンドから自動で作ります（`eval-153012` など）。ツールの時間制限で打ち切られる前に手を離せます。
+- 名前（`train` など）は自分で付けます。英数字と `.` `_` `-` の 64 文字までです。
+- コマンドは、起動したときのフォルダで動きます。パイプや `&&` を使うときは `bash -c '…'` で包みます。
+- 出力は記録フォルダの `NAME.log` に書きます。`--log FILE` で変えられます。
+- 実行中の名前は使えません。終わった名前を使い直すと、前の記録とログは `old/` に移します。
+- 状態は次のどれかです。
+  - **実行中**
+  - **終了（exit N）**
+  - **シグナル N で停止**
+  - **行方不明**：終了の記録がないまま、プロセスが見つかりません。ノードごと止まった場合などです。
+  - **別のマシンで開始**：記録フォルダを共有していて、別のマシンで起動したものです。
+
+### 記録の場所
+
+`PROCWATCH_DIR` があればそこを、なければ `~/.local/state/agent-procwatch`（`XDG_STATE_HOME` に従います）を使います。1 プロセス 1 ファイルの JSON です。
+
+### 仕組み
+
+- `start` は小さな監督プロセスを切り離して起動し、監督プロセスがコマンドを子として動かします。子が終わると、監督プロセスが終了コード（またはシグナル）と終了時刻を書き込みます。エージェントのツール呼び出しが終わっても、プロセスは止まりません。
+- 動いているかどうかは `/proc` の pid と開始時刻で確かめます。pid が別のプロセスに再利用されても、取り違えません。
+- `stop` や監督プロセスへの SIGTERM は、子のプロセスグループ全体に送ります。
+
+## エージェントに使わせる
+
+```bash
+procwatch prompt
+```
+
+エージェント向けの使い方（英語、4 項目）を表示します。`AGENTS.md`・`CLAUDE.md`・`GEMINI.md` などの共通ルールに貼ってください。ルールファイルに書いておけば、`/clear` や会話の要約のあとも効き続けます。対話セッションでは、プロセスを起動したら名前を伝えて会話を返し、頼まれたときに確認するよう書いてあります。
+
+### バックグラウンド起動を拒む（PreToolUse フック）
+
+`procwatch hook pretool` は、エージェントがコマンドを実行する前に呼ばれ、記録の残らないバックグラウンド起動を拒みます。
+
+- 拒むもの：`nohup`、`setsid`、`disown`、末尾の `&`、`tmux new -d`、`screen -dm`、Claude Code の `run_in_background`。
+- 拒まないもの：`2>&1`、`&>`、`&&`、引用符の中の `&`、同じコマンドの中で `wait` する `&`、procwatch 自身のコマンド。
+- 拒むときは、`procwatch start` と `procwatch run` を案内します。
+- `PROCWATCH_GUARD=off` で無効になります。対話セッションでも入れて構いません。
+- 前面で長く走るコマンド（`python train.py` を普通に実行するなど）は、実行前には見分けられないので拒みません。そのためにエージェント向けの使い方で `procwatch run` を勧めています。
+
+### 人が見ていない実行では、終わるまで待たせる（Stop フック）
+
+`claude -p` や `codex exec` のように人が見ていない実行では、プロセスが動いている間にエージェントが作業を終えてしまうことがあります。Stop フックを入れると、それを防げます。
+
+```bash
+procwatch hooks show            # 3 種の CLI それぞれの設定例
+procwatch hooks show claude     # 1 つだけ
+```
+
+- フックは `procwatch hook stop --on-stop block` です。`--on-stop` を省くと、環境変数 `PROCWATCH_ON_STOP`（`block` か `off`）に従います。どちらもなければ何もしません。
+- **実行中のプロセスがある**と、エージェントの終了を止めて「`procwatch wait NAME --timeout 540` で待ってから続けよ」と返します。
+- **終わったのに結果を見ていない**プロセス（`wait`・`status`・`tail` で見ていないもの）があると、1 回だけ確認を促します。
+- 対象は、エージェントの作業フォルダの中で起動したプロセスです。`PROCWATCH_SCOPE=all` にすると、記録フォルダのすべてが対象になります。
+- 対話で使うセッションには入れないでください。プロセスが終わるまで返答が返ってこなくなります。
+- 入力も出力も、各 CLI の形式（Claude Code と Codex は `{"decision": "block"}`、Antigravity は `{"decision": "continue"}`）で扱います。フックが壊れた記録などで失敗しても、エージェントは止めません。
+
+## agentrun で使う
+
+agentrun の拡張として登録できます（定義は `agentrun-extension.json`）。
+
+```bash
+agentrun extension add ~/workspace/my-env/agent-procwatch
+agentrun extension remove agent-procwatch   # 外す
+```
+
+登録すると、次に起動するセッションから、次のようになります。
+
+- コンテナに `/opt/agentrun-extensions/agent-procwatch` として読み取り専用でマウントし、`procwatch` を `PATH` に足します。
+- 記録フォルダは run の `live/processes` です（`PROCWATCH_DIR=/runs/live/processes`、`PROCWATCH_SCOPE=all`）。
+- エージェントの共通ルール（`~/.claude/CLAUDE.md` など）の run 用の写しに、エージェント向けの使い方を足します。
+- 3 種のエージェントに PreToolUse フック（バックグラウンド起動を拒む）と Stop フックを入れます。Stop フックで待たせるのは一括実行だけです（`PROCWATCH_ON_STOP=block`）。対話セッションでは待たせません。
+
+## テスト
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## これから（設計のみ）
+
+対話セッションで、プロセスが終わったときに、待機中のエージェントへ「プロセス NAME が終了（exit 0）。ログ: …」と 1 行送り込んで起こす仕組みを予定しています。
+
+- エージェントの CLI を PTY の中継で包んで起動し（`procwatch-term claude …` のような形）、記録フォルダを見張ります。終わったプロセスがあり、エージェントが待機中で、人がしばらく入力していないときにだけ、文字列と Enter を書き込みます。
+- tmux や zellij の中で動かしている場合は、中継の代わりに `tmux send-keys` や `zellij action write-chars` でも送り込めます。送り込む部分を差し替えられる形にします。
+- 3 種の CLI で入力欄の扱いが違うため、実際の画面で確かめながら作ります。

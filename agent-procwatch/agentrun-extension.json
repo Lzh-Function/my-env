@@ -1,0 +1,26 @@
+{
+  "name": "agent-procwatch",
+  "description": "長時間のプロセスを procwatch で起動・記録する。バックグラウンド起動を拒み、一括実行では実行中のプロセスが終わるまでエージェントを終わらせない",
+  "path": [
+    "bin"
+  ],
+  "env": {
+    "PROCWATCH_DIR": "/runs/live/processes",
+    "PROCWATCH_SCOPE": "all"
+  },
+  "env_batch": {
+    "PROCWATCH_ON_STOP": "block"
+  },
+  "hooks": [
+    {
+      "event": "PreToolUse",
+      "matcher": "Bash|run_command",
+      "command": "bin/procwatch hook pretool"
+    },
+    {
+      "event": "Stop",
+      "command": "bin/procwatch hook stop"
+    }
+  ],
+  "rules": "agent_procwatch/AGENT_GUIDE.md"
+}

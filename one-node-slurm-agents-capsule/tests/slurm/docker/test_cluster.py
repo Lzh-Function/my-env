@@ -674,6 +674,25 @@ class ClusterTests(unittest.TestCase):
             (run / "artifacts/environment.txt").read_text(),
         )
 
+    def test_registered_extension_is_mounted_read_only_on_path_with_its_environment(self):
+        folder = Path(tempfile.mkdtemp(prefix="extension ", dir="/shared/work"))
+        (folder / "bin").mkdir()
+        (folder / "bin/fixture-ext-tool").write_text("#!/bin/sh\necho extension-ok\n")
+        (folder / "bin/fixture-ext-tool").chmod(0o755)
+        (folder / "RULES.md").write_text("FIXTURE EXTENSION RULE\n")
+        (folder / "agentrun-extension.json").write_text(json.dumps({
+            "name": "fixture-ext", "path": ["bin"], "env": {"FIXTURE_EXT": "on"}, "rules": "RULES.md",
+            "env_batch": {"FIXTURE_EXT_LAUNCH": "batch"}, "env_interactive": {"FIXTURE_EXT_LAUNCH": "interactive"}}))
+        registry = folder.parent / (folder.name + ".json")
+        registry.write_text(json.dumps({"extensions": [str(folder)]}))
+        for agent in ("codex", "claude", "antigravity"):
+            with self.subTest(agent=agent):
+                repo = self.repo(f"extension-{agent}")
+                self.options(repo, extension=True)
+                run = self.batch(repo, agent=agent, env=dict(os.environ, AGENTRUN_EXTENSIONS_FILE=str(registry)))
+                self.assertEqual(json.loads((run / "extensions.json").read_text())["extensions"][0]["name"], "fixture-ext")
+        self.assertFalse((folder / "written.txt").exists())
+
     def test_absent_node_local_ssd_is_not_created_and_run_still_starts(self):
         self.addCleanup(
             command,

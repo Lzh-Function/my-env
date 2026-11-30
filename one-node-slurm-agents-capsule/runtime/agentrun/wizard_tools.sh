@@ -87,7 +87,7 @@ wizard_tools() {
     local auth='認証（状態の確認・ログイン・取り込み・リセット）'
     local dry='起動せずに、起動内容だけ確認する（dry-run）'
     local check='環境の点検と設定（doctor・validate・smoke-test など）'
-    local extend='スキルの追加と目標ファイルの作成'
+    local extend='スキル・拡張の追加と目標ファイルの作成'
     local choice rc
     while :; do
         rc=0
@@ -471,12 +471,42 @@ wizard_checks() {
 # Skills and goal files
 # ---------------------------------------------------------------------------
 
+wizard_extension() {
+    local list='一覧を見る' add='登録する（agentrun-extension.json のあるフォルダ）' remove='外す'
+    local choice rc=0 folder name
+    local -a names=()
+    choice="$(wizard_select '拡張 — 登録した拡張は、次に起動するセッションから使われます' "$list" "$add" "$remove")" || rc=$?
+    [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+    case "$choice" in
+        "$list") wizard_exec '拡張の一覧' wizard_python extensions.py list ;;
+        "$add")
+            folder="$(wizard_path_input '拡張のフォルダ（例: ~/workspace/my-env/agent-procwatch）' '')" || rc=$?
+            [ "$rc" -ne 10 ] || return 0
+            [ "$rc" -eq 0 ] || return "$rc"
+            folder="$(wizard_expand_tilde "$folder")"
+            [ -n "$folder" ] || { wizard_banner 'フォルダを入力してください。'; return; }
+            wizard_exec '拡張の登録' wizard_python extensions.py add "$folder" ;;
+        "$remove")
+            while IFS= read -r name; do
+                [ -z "$name" ] || names+=("$name")
+            done < <(wizard_python extensions.py names 2>/dev/null)
+            if [ "${#names[@]}" -eq 0 ]; then
+                wizard_banner '使える拡張は登録されていません（使えなくなった拡張は agentrun extension remove で外せます）。'
+                return
+            fi
+            name="$(wizard_select '外す拡張を選んでください' "${names[@]}")" || rc=$?
+            [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+            wizard_exec '拡張を外す' wizard_python extensions.py remove "$name" ;;
+    esac
+}
+
 wizard_extend() {
     local skill='スキルを追加する（フォルダか Git の URL から）' goal='目標ファイル goal.yaml の雛形を作る'
+    local extension='拡張（agentrun の外のツール）を登録する・外す・一覧を見る'
     local choice rc source names
     while :; do
         rc=0
-        choice="$(wizard_select 'スキルの追加と目標ファイル' "$skill" "$goal")" || rc=$?
+        choice="$(wizard_select 'スキル・拡張の追加と目標ファイル' "$skill" "$goal" "$extension")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$skill")
@@ -493,6 +523,7 @@ wizard_extend() {
                 if wizard_confirm '同じ名前のスキルが既にあれば上書きしますか？' 0; then force=(--force)
                 else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; rc=0; fi
                 wizard_exec 'スキルの追加' wizard_cli skill-install "$source" "${wanted[@]+"${wanted[@]}"}" "${force[@]+"${force[@]}"}" || rc=$? ;;
+            "$extension") wizard_extension || rc=$? ;;
             "$goal")
                 if [ -e "$PWD/goal.yaml" ]; then
                     wizard_banner "$PWD/goal.yaml は既にあります。そのまま編集して、起動時の目標ファイルに指定してください。" || rc=$?

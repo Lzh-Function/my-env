@@ -1,0 +1,19 @@
+[project]
+name = "agent-procwatch"
+version = "0.1.0"
+description = "Start long-running processes detached and record exactly when and how they ended, for coding agents and people"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+procwatch = "agent_procwatch.cli:entry"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["agent_procwatch"]
+
+[tool.setuptools.package-data]
+agent_procwatch = ["AGENT_GUIDE.md"]

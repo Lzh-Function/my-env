@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run procwatch from this checkout without installing it (agentrun mounts the folder read-only).
+here="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_procwatch "$@"

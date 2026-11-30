@@ -56,6 +56,7 @@
   - [共通の指示の変更](#共通の指示の変更)
   - [スキルの管理](#スキルの管理)
   - [フックの管理](#フックの管理)
+  - [拡張（agentrun の外のツール）](#拡張)
 - [コマンドの登録と削除](#コマンドの登録と削除)
 - [実装範囲と終了処理](#実装範囲と終了処理)
   - [現在の実装範囲](#現在の実装範囲)
@@ -605,7 +606,7 @@ agentrun wizard --agent codex    # 起動用のオプションを付けると、
 | 認証 | 状態の確認、ログイン、取り込み、保存した認証の削除（確認あり） | `auth status`・`auth login`・`auth import`・`auth reset` |
 | 起動内容だけ確認する | 起動と同じ質問に答えたあと、何も起動せずにマウントやコマンドを表示します。結果を見てから「この設定で実際に起動する」「設定を変更する」「wizard を終了する」を選べます。会話の再開は対象外です | `dry-run --show-mounts` |
 | 環境の点検と設定 | 起動に必要なものの点検（エージェントを選択）、エージェント CLI の確認、設定ファイルの検証、テストジョブ（投入か準備のみかを選択）、フックとスキルの設定の同期（確認あり） | `doctor`・`agents`・`validate`・`smoke-test`・`sync-claude`・`sync-codex`・`sync-antigravity` |
-| スキルの追加と目標ファイル | フォルダか Git の URL からのスキル追加（入れる名前と上書きを選択）、今いるディレクトリへの `goal.yaml` の作成 | `skill-install`・`init-goal` |
+| スキル・拡張の追加と目標ファイル | フォルダか Git の URL からのスキル追加（入れる名前と上書きを選択）、今いるディレクトリへの `goal.yaml` の作成、[拡張](#拡張)の一覧・登録・解除 | `skill-install`・`init-goal`・`extension` |
 
 各機能が表示する結果（`doctor` の `[OK]` 行など）は、サブコマンドの出力そのものです。
 
@@ -1957,6 +1958,50 @@ agentrun validate
 | ---- | ---- |
 | `stop_notify.py` | Slack Incoming Webhook で完了通知を送ります。スクリプト内の `SLACK_WEBHOOK_URL` に実際の URL を設定してください。未設定のままでもフックは失敗せず、通知をスキップします。エージェント種別（Claude / Codex / Antigravity）を受信データから自動検出し、最後の応答の冒頭を要約として載せます。1 回の返答につき、最初に止まったときだけ送ります。 |
 | `session_log.py` | 作業の要約を `live/session_log.md` に 1 行ずつ残させます（行は会話履歴にも取り込みます。「[セッションログ](#セッションログ)」を参照）。止まるたびに一度だけ止まるのを保留し、「`- 2026-11-20 16:40 <この返答でしたこと（日本語で 40 字以内）>` を 1 行追記し、そのあとの返答は `.` の 1 文字だけにする」ようエージェントに短く指示します（「返答しない」と指示しても、モデルは書き込んだことを報告したり答えを繰り返したりするため、返答の中身を決めています）。時刻はフックが日本時間（`AGENTRUN_TIMEZONE` で変更可）で埋めるため、エージェントは時刻を調べずに済み、使うのは短い書き込み 1 回分です。書き込んで再び止まったときは保留しません（Claude Code / Codex の `stop_hook_active`、Antigravity の `continuationActive`）。Antigravity では、中断・エラー・上限で止まったときも保留しません。Antigravity では、返答の途中の確認（次の行）のため、モデルを呼ぶ前（`PreInvocation`）にも動きます。 |
+
+<a id="拡張"></a>
+
+### 拡張（agentrun の外のツール）
+
+agentrun とは別に作ったツールを、セッションで使えるように登録できます。登録した拡張は、次に起動するセッションから使われます。外せば、次のセッションからは何も残りません。実行中のセッションは変わりません。
+
+```bash
+agentrun extension add ~/workspace/my-env/agent-procwatch   # 登録（同じ名前なら登録し直し）
+agentrun extension list                                     # 一覧（使えなくなったものは「使えません」と表示）
+agentrun extension remove agent-procwatch                   # 外す
+```
+
+ウィザードでは「その他の機能」→「スキル・拡張の追加と目標ファイル」→「拡張」から同じ操作ができます。登録先は `~/.agentrun/extensions.json`（`AGENTRUN_EXTENSIONS_FILE` で変更可）です。
+
+拡張は、フォルダの直下に `agentrun-extension.json` を置いたものです。セッションに必要なものを、拡張の側が書きます。
+
+```json
+{
+  "name": "agent-procwatch",
+  "description": "一覧に表示する説明",
+  "path": ["bin"],
+  "env": {"PROCWATCH_DIR": "/runs/live/processes"},
+  "env_batch": {"PROCWATCH_ON_STOP": "block"},
+  "env_interactive": {},
+  "hooks": [{"event": "Stop", "command": "bin/procwatch hook stop"}],
+  "rules": "agent_procwatch/AGENT_GUIDE.md"
+}
+```
+
+| 項目 | セッションでの扱い |
+| --- | --- |
+| フォルダ | コンテナの `/opt/agentrun-extensions/<name>` に読み取り専用でマウントします。 |
+| `path` | フォルダの中の指定したフォルダを、エージェントの `PATH` に足します。 |
+| `env`・`env_batch`・`env_interactive` | 環境変数を渡します。`env_batch` は一括実行だけ、`env_interactive` は対話セッションだけです。`PATH`・`HOME`・`AGENTRUN_*` の一部は変えられません。 |
+| `hooks` | フックを、その run のエージェントの設定に agentrun のフックと並べて足します。Claude Code は `~/.claude/settings.json`、Codex は `~/.codex/hooks.json`、Antigravity は `~/.gemini/config/hooks.json` の run 用の写しです。使えるイベントは `PreToolUse`・`PostToolUse`（`matcher` を指定できます）・`Stop` です。フックには各 CLI の入力がそのまま渡り、答えも各 CLI の形式で返します（agentrun の `worker_hook.py` は通りません）。 |
+| `rules` | 指定したファイルの中身を、エージェントの共通ルールに足します。その run 用に、エージェントのルールファイル（`agents/claude/CLAUDE.md`・`agents/codex/AGENTS.md`・`agents/antigravity/GEMINI.md`）の後ろに足した写しを作り、元のファイルの代わりにマウントします。共通ルールなので、`/clear` や会話の要約のあとも効き続けます。開始プロンプトには足しません。 |
+
+- 相互監査のレビュー担当には、拡張は届きません。レビュー担当は別の home と、絞った環境変数で動くためです。
+- run が使った拡張は `RUN/extensions.json` に記録します。起動スクリプトはこの記録に従います。resume したときは、そのときに登録されている拡張を使います。
+- 登録した拡張のフォルダが消えたり定義が壊れたりしていると、起動時に「拡張を使えないので、今回は外して起動します」と表示して、その拡張なしで起動します。登録時の `add` は、定義を確かめて誤りがあれば登録しません。
+- 拡張のフォルダは、計算ノードからも同じパスで読める場所に置いてください（`ROOT_DIR` と同じ扱いです）。
+
+今ある拡張は [agent-procwatch](../../agent-procwatch/README.md) です。エージェントが長時間のプロセスを `procwatch start NAME -- COMMAND`（長さが分からないものは `procwatch run -- COMMAND`）で起動し、記録された終了コードで結果を判断するようにします。`nohup` や末尾の `&` などのバックグラウンド起動は拒みます。一括実行では、実行中のプロセスが終わるまでエージェントを終わらせません。
 
 <a id="install--uninstall"></a>
 

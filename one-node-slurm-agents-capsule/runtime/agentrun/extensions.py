@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Extensions: tools kept outside agentrun that sessions can use, added and removed by the user.
+
+An extension is a folder with an `agentrun-extension.json` that says what a session needs:
+
+  {
+    "name": "agent-procwatch",
+    "description": "...",                          shown by `agentrun extension list`
+    "path": ["bin"],                               folders put on the agent's PATH
+    "env": {"KEY": "value"},                       for every session
+    "env_batch": {...}, "env_interactive": {...},  only for batch runs / interactive sessions
+    "hooks": [{"event": "Stop", "command": "bin/tool hook stop", "matcher": "..."}],
+    "rules": "RULES.md"                            appended to the agent's global rules file
+  }
+
+agentrun mounts the folder read-only at /opt/agentrun-extensions/NAME; relative paths in the
+manifest (the first word of a hook command too) are inside it. Hooks are added to the run's own
+hook settings of each agent CLI, next to agentrun's: Claude Code ~/.claude/settings.json,
+Codex ~/.codex/hooks.json, Antigravity a per-run copy of ~/.gemini/config/hooks.json. Extension
+hooks get each CLI's own payload and answer in its own format. Rules go into a per-run copy of the
+agent's rules file (agents/claude/CLAUDE.md, agents/codex/AGENTS.md, agents/antigravity/GEMINI.md)
+that is mounted in its place, so they stay in force after /clear and compaction. Cross-review reviewers use other
+homes and a filtered environment, so extensions never reach them.
+
+The list lives in ~/.agentrun/extensions.json (AGENTRUN_EXTENSIONS_FILE). Each run keeps what it
+used in RUN/extensions.json, so the launch script and a later resume see the same set.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+MANIFEST = "agentrun-extension.json"
+MOUNT = "/opt/agentrun-extensions"
+SNAPSHOT = "extensions.json"
+NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+EVENTS = {"PreToolUse", "PostToolUse", "Stop"}
+TOOL_EVENTS = {"PreToolUse", "PostToolUse"}
+RESERVED_ENV = {"PATH", "HOME", "AGENTRUN_DIR", "AGENTRUN_ROLE", "AGENTRUN_AGENT"}
+
+
+def registry_path() -> Path:
+    configured = os.environ.get("AGENTRUN_EXTENSIONS_FILE")
+    return Path(configured).expanduser() if configured else Path.home() / ".agentrun/extensions.json"
+
+
+def inside(root: Path, relative, what: str) -> str:
+    if not isinstance(relative, str) or not relative or relative.startswith("/") or ".." in Path(relative).parts:
+        raise ValueError(f"{what} は拡張のフォルダの中の相対パスにしてください: {relative!r}")
+    if not (root / relative).exists():
+        raise ValueError(f"{what} が見つかりません: {root / relative}")
+    return relative
+
+
+def strings(value, what: str) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(isinstance(k, str) and KEY.fullmatch(k) and isinstance(v, str)
+                                              for k, v in value.items()):
+        raise ValueError(f"{what} は {{\"名前\": \"値\"}} の形にしてください")
+    reserved = RESERVED_ENV & set(value)
+    if reserved:
+        raise ValueError(f"{what} では次の変数は変えられません: {', '.join(sorted(reserved))}")
+    return dict(value)
+
+
+def load_manifest(folder) -> dict:
+    """The checked manifest of an extension folder, with its absolute path added."""
+    root = Path(folder).expanduser().resolve()
+    file = root / MANIFEST
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"{root} に {MANIFEST} がありません（拡張のフォルダを指定してください）") from None
+    except ValueError as error:
+        raise ValueError(f"{file} を JSON として読めません: {error}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{file} は JSON オブジェクトにしてください")
+    name = data.get("name")
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        raise ValueError(f"{file} の name は英小文字・数字・. _ - の 64 文字までにしてください: {name!r}")
+    hooks = data.get("hooks") or []
+    if not isinstance(hooks, list):
+        raise ValueError(f"{file} の hooks は配列にしてください")
+    checked_hooks = []
+    for hook in hooks:
+        if not isinstance(hook, dict) or hook.get("event") not in EVENTS or not isinstance(hook.get("command"), str):
+            raise ValueError(f"{file} の hooks の各項目には event（{', '.join(sorted(EVENTS))}）と command が必要です")
+        words = shlex.split(hook["command"])
+        if not words:
+            raise ValueError(f"{file} の hook の command が空です")
+        inside(root, words[0], "hook のコマンド")
+        matcher = hook.get("matcher")
+        if matcher is not None and (not isinstance(matcher, str) or hook["event"] not in TOOL_EVENTS):
+            raise ValueError(f"{file} の matcher は PreToolUse / PostToolUse の文字列だけに使えます")
+        checked_hooks.append({"event": hook["event"], "command": hook["command"], **({"matcher": matcher} if matcher else {})})
+    paths = data.get("path") or []
+    if not isinstance(paths, list):
+        raise ValueError(f"{file} の path は配列にしてください")
+    if "prompt" in data:
+        raise ValueError(f"{file} の prompt は rules に変わりました（共通ルールに足す文のファイル）")
+    rules = data.get("rules")
+    return {
+        "name": name,
+        "description": str(data.get("description") or ""),
+        "source": str(root),
+        "path": [inside(root, p, "path") for p in paths],
+        "env": strings(data.get("env"), "env"),
+        "env_batch": strings(data.get("env_batch"), "env_batch"),
+        "env_interactive": strings(data.get("env_interactive"), "env_interactive"),
+        "hooks": checked_hooks,
+        "rules": inside(root, rules, "rules") if rules is not None else None,
+    }
+
+
+def read_registry() -> list[str]:
+    try:
+        data = json.loads(registry_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except ValueError as error:
+        raise ValueError(f"{registry_path()} を読めません: {error}") from None
+    folders = data.get("extensions") if isinstance(data, dict) else None
+    if not isinstance(folders, list) or not all(isinstance(f, str) for f in folders):
+        raise ValueError(f"{registry_path()} の形が正しくありません（{{\"extensions\": [フォルダ, ...]}}）")
+    return folders
+
+
+def write_registry(folders: list[str]) -> None:
+    path = registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name("." + path.name + ".tmp")
+    temporary.write_text(json.dumps({"extensions": folders}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def registered(warn=True) -> list[dict]:
+    """Every registered extension that can be used now; the others are named on stderr."""
+    found = []
+    for folder in read_registry():
+        try:
+            found.append(load_manifest(folder))
+        except ValueError as error:
+            if warn:
+                print(f"拡張を使えないので、今回は外して起動します: {error}", file=sys.stderr)
+    return found
+
+
+def snapshot(run_dir) -> list[dict]:
+    try:
+        data = json.loads((Path(run_dir) / SNAPSHOT).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    return data.get("extensions", []) if isinstance(data, dict) else []
+
+
+def mount(extension: dict) -> str:
+    return f"{MOUNT}/{extension['name']}"
+
+
+def container_command(extension: dict, command: str) -> str:
+    words = shlex.split(command)
+    words[0] = f"{mount(extension)}/{words[0]}"
+    return shlex.join(words)
+
+
+def ours(command) -> bool:
+    return isinstance(command, str) and command.startswith(MOUNT + "/")
+
+
+# ---------------------------------------------------------------------------
+# per-run hook settings
+# ---------------------------------------------------------------------------
+
+def read_json(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} が JSON オブジェクトではありません")
+    return value
+
+
+def write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def grouped_hooks(settings: dict, extensions: list[dict], timeout: int | None) -> dict:
+    """Claude Code / Codex "hooks" with earlier extension entries replaced by the current ones."""
+    hooks = settings.get("hooks") if isinstance(settings.get("hooks"), dict) else {}
+    cleaned = {}
+    for event, groups in hooks.items():
+        kept = []
+        for group in groups if isinstance(groups, list) else []:
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                handlers = [h for h in group["hooks"] if not (isinstance(h, dict) and ours(h.get("command")))]
+                if handlers:
+                    kept.append(dict(group, hooks=handlers))
+            else:
+                kept.append(group)
+        if kept:
+            cleaned[event] = kept
+    for extension in extensions:
+        for hook in extension["hooks"]:
+            handler = {"type": "command", "command": container_command(extension, hook["command"])}
+            if timeout:
+                handler["timeout"] = timeout
+            group = {"hooks": [handler]}
+            if hook.get("matcher"):
+                group["matcher"] = hook["matcher"]
+            cleaned.setdefault(hook["event"], []).append(group)
+    return cleaned
+
+
+RULES_COPY = "container_config/rules.md"
+RULES = {"claude": "agents/claude/CLAUDE.md", "codex": "agents/codex/AGENTS.md",
+         "antigravity": "agents/antigravity/GEMINI.md"}
+
+
+def write_rules(run_dir: Path, agent: str, extensions: list[dict], root_dir: Path) -> None:
+    """The run's copy of the agent's rules file with the extensions' rules, or none when they add nothing."""
+    path = run_dir / RULES_COPY
+    parts = []
+    for extension in extensions:
+        if extension.get("rules"):
+            text = (Path(extension["source"]) / extension["rules"]).read_text(encoding="utf-8").strip()
+            if text:
+                parts.append(text)
+    if not parts:
+        path.unlink(missing_ok=True)
+        return
+    base = (root_dir / RULES[agent]).read_text(encoding="utf-8").rstrip()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(base + "\n\n# EXTENSIONS\n\n" + "\n\n".join(parts) + "\n", encoding="utf-8")
+
+
+def apply(run_dir: Path, agent: str, root_dir: Path) -> None:
+    """Record this run's extensions and put their hooks and rules into its agent's settings."""
+    extensions = registered()
+    write_json(run_dir / SNAPSHOT, {"extensions": extensions})
+    if agent in RULES:
+        write_rules(run_dir, agent, extensions, root_dir)
+    home = run_dir / "home"
+    if agent == "claude":
+        path = home / ".claude/settings.json"
+        settings = read_json(path)
+        settings["hooks"] = grouped_hooks(settings, extensions, None)
+        write_json(path, settings)
+    elif agent == "codex":
+        # Codex runs ~/.codex/hooks.json next to the managed hooks of /etc/codex/requirements.toml.
+        path = home / ".codex/hooks.json"
+        settings = grouped_hooks(read_json(path), extensions, 30)
+        if settings:
+            write_json(path, {"hooks": settings})
+        else:
+            path.unlink(missing_ok=True)
+    elif agent == "antigravity":
+        # agy's hooks.json is mounted read-only from agents/antigravity; a run with extensions
+        # mounts this copy instead, with one named hook per extension next to agentrun's own.
+        path = run_dir / "container_config/antigravity-hooks.json"
+        if not any(e["hooks"] for e in extensions):
+            path.unlink(missing_ok=True)
+            return
+        document = read_json(root_dir / "agents/antigravity/hooks.json")
+        for extension in extensions:
+            events = {}
+            for hook in extension["hooks"]:
+                handler = {"type": "command", "command": container_command(extension, hook["command"]), "timeout": 30}
+                if hook["event"] in TOOL_EVENTS:
+                    events.setdefault(hook["event"], []).append({"matcher": hook.get("matcher", ""), "hooks": [handler]})
+                else:
+                    events.setdefault(hook["event"], []).append(handler)
+            document[f"agentrun-extension-{extension['name']}"] = events
+        write_json(path, document)
+
+
+# ---------------------------------------------------------------------------
+# what the launch script and the start prompt need
+# ---------------------------------------------------------------------------
+
+def binds(extensions) -> list[str]:
+    return [f"{e['source']}:{mount(e)}:ro" for e in extensions]
+
+
+def environment(extensions, launch: str) -> list[str]:
+    values = {}
+    for extension in extensions:
+        values.update(extension["env"])
+        values.update(extension["env_interactive"] if launch == "interactive" else extension["env_batch"])
+    return [f"{k}={v}" for k, v in values.items()]
+
+
+def path(extensions) -> str:
+    return ":".join(f"{mount(e)}/{p}" for e in extensions for p in e["path"])
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+def show() -> int:
+    folders = read_registry()
+    if not folders:
+        print("登録された拡張はありません。agentrun extension add FOLDER で登録します。")
+        return 0
+    for folder in folders:
+        try:
+            extension = load_manifest(folder)
+        except ValueError as error:
+            print(f"[使えません] {folder}\n    {error}")
+            continue
+        print(f"{extension['name']}: {extension['description']}\n    {extension['source']}")
+    print("\n登録した拡張は、次に起動するセッションから使われます（実行中のセッションは変わりません）。")
+    return 0
+
+
+def add(folder: str) -> int:
+    extension = load_manifest(folder)
+    folders = []
+    replaced = False
+    for existing in read_registry():
+        try:
+            same = load_manifest(existing)["name"] == extension["name"]
+        except ValueError:
+            same = Path(existing).expanduser().resolve() == Path(extension["source"])
+        if same:
+            replaced = True
+            continue
+        folders.append(existing)
+    folders.append(extension["source"])
+    write_registry(folders)
+    print(f"拡張 {extension['name']} を{'登録し直しました' if replaced else '登録しました'}: {extension['source']}")
+    print("次に起動するセッションから使われます。外すときは: agentrun extension remove " + extension["name"])
+    return 0
+
+
+def remove(name: str) -> int:
+    kept, removed = [], None
+    for folder in read_registry():
+        try:
+            current = load_manifest(folder)["name"]
+        except ValueError:
+            current = None
+        if name in (current, folder) or (current is None and Path(folder).name == name):
+            removed = folder
+            continue
+        kept.append(folder)
+    if removed is None:
+        raise ValueError(f"{name} という拡張は登録されていません（agentrun extension list で確認できます）")
+    write_registry(kept)
+    print(f"拡張 {name} を外しました。次に起動するセッションから使われません。")
+    return 0
+
+
+def main(argv) -> int:
+    if not argv:
+        raise ValueError("使い方: agentrun extension list | add FOLDER | remove NAME")
+    action, rest = argv[0], argv[1:]
+    if action == "list" and not rest:
+        return show()
+    if action == "add" and len(rest) == 1:
+        return add(rest[0])
+    if action == "remove" and len(rest) == 1:
+        return remove(rest[0])
+    if action == "names" and not rest:  # for the wizard
+        for extension in registered(warn=False):
+            print(extension["name"])
+        return 0
+    # Internal: the launcher's view of one run (RUN/extensions.json), or of the registry (dry-run).
+    if action == "apply" and len(rest) == 3:
+        apply(Path(rest[0]), rest[1], Path(rest[2]))
+        return 0
+    if action in ("binds", "env", "path") and rest:
+        extensions = snapshot(rest[0]) if rest[0] != "-" else registered(warn=False)
+        if action == "binds":
+            print("\n".join(binds(extensions)))
+        elif action == "env":
+            print("\n".join(environment(extensions, rest[1] if len(rest) > 1 else "batch")))
+        else:
+            print(path(extensions))
+        return 0
+    raise ValueError("使い方: agentrun extension list | add FOLDER | remove NAME")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError) as error:
+        print(f"extension: {error}", file=sys.stderr)
+        sys.exit(2)
