@@ -207,6 +207,7 @@ class OverlapLaunchTests(OverlapBase):
         self.assertEqual(json.loads((run / "srun-args.json").read_text())[:6],
                          [f"--jobid={JOB}", "--overlap", "--nodes=1", "--ntasks=1", "--cpus-per-task=8", "--pty"])
         srun = " ".join(json.loads((run / "srun-args.json").read_text()))
+        self.assertIn(f"--job-name=agentrun-{run.name}", srun)  # squeue --steps and sacct name the session
         for option in ("--time", "--mem", "--partition", "--gres"):
             self.assertNotIn(option, srun)
         command = shlex.split((run / "apptainer_exec.sh").read_text().splitlines()[-1])

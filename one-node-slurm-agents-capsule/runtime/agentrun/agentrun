@@ -842,6 +842,13 @@ choose_holder() {
     case "$rc" in 0|3) return 0 ;; *) return 2 ;; esac
 }
 
+# An interactive session in a hold job is noted in the hold job's folder, so the dispatcher on
+# the node can list it in the job's comment. Only a convenience: never stop the launch over it.
+note_hold_member() {
+    [ -n "$OVERLAP_JOB" ] || return 0
+    hold_tool join "$OVERLAP_JOB" "$1" 2>/dev/null || true
+}
+
 # A batch run in a hold job shares the hold job's resources, like an overlapping session.
 apply_hold_job() {
     local fields
@@ -868,14 +875,17 @@ require_overlap_repo() {
     fi
 }
 
-# Fills SRUN_ARGS for an interactive launch in a new or an existing allocation.
+# Fills SRUN_ARGS for an interactive launch in a new or an existing allocation. With a run
+# name, the job or step is named after it (squeue --steps and sacct show which session it is).
 interactive_srun_args() {
-    local mode="$1"
+    local mode="$1" name="${2:+agentrun-$2}"
     if [ -n "$OVERLAP_JOB" ]; then
         SRUN_ARGS=("--jobid=$OVERLAP_JOB" "--overlap" "--nodes=1" "--ntasks=1" "--cpus-per-task=$CPUS" "--pty")
+        [ -z "$name" ] || SRUN_ARGS+=("--job-name=${name:0:120}")
         return 0
     fi
     SRUN_ARGS=("--nodes=1" "--ntasks=1" "--time=$TIME_LIMIT" "--mem=${MEM:-$(profile_mem "$mode")}" "--cpus-per-task=${CPUS:-$(profile_cpus "$mode")}" "--pty")
+    [ -z "$name" ] || SRUN_ARGS+=("--job-name=${name:0:120}")
     [ -z "$PARTITION" ] || SRUN_ARGS+=("--partition=$PARTITION")
     SRUN_ARGS+=("--gres=gpu:$GPUS")
 }
@@ -2542,7 +2552,8 @@ command_prepare() {
         local repo_abs
         repo_abs="$(cd "$REPO" && pwd)"
         local -a SRUN_ARGS
-        interactive_srun_args "$mode"
+        interactive_srun_args "$mode" "$(basename "$run_dir")"
+        note_hold_member "$run_dir"
         run_interactive_session "$run_dir" "$repo_abs" "${SRUN_ARGS[@]}"
         return $?
     fi
@@ -2779,7 +2790,8 @@ command_resume() {
     write_plan "$mode" "$AGENT" "$REPO" "$GOAL" "$GPUS" "$TIME_LIMIT" "" "$run_dir" "$PARTITION" interactive || return $?
     printf 'resume: %s → %s\n' "$(basename "$source")" "$(basename "$run_dir")"
     local -a SRUN_ARGS
-    interactive_srun_args "$mode"
+    interactive_srun_args "$mode" "$(basename "$run_dir")"
+    note_hold_member "$run_dir"
     run_interactive_session "$run_dir" "$REPO" "${SRUN_ARGS[@]}"
 }
 

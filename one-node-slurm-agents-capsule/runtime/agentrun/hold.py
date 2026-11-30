@@ -262,6 +262,7 @@ def dispatch(folder):
         stopping = True
 
     signal.signal(signal.SIGTERM, stop)
+    shown, next_comment = None, 0.0
     cpus = os.environ.get("SLURM_CPUS_PER_TASK") or os.environ.get("SLURM_CPUS_ON_NODE") or "1"
     print(f"{datetime.now().isoformat(timespec='seconds')} 確保ジョブ {os.environ.get('SLURM_JOB_ID', '')} を開始しました"
           f"（{os.environ.get('SLURMD_NODENAME', '')}、CPU {cpus}）", flush=True)
@@ -286,9 +287,78 @@ def dispatch(folder):
             if process.poll() is not None:
                 children.remove((process, name))
                 print(f"{datetime.now().isoformat(timespec='seconds')} 終了: {name}（exit={process.returncode}）", flush=True)
+        if time.monotonic() >= next_comment:
+            shown = show_sessions(os.environ.get("SLURM_JOB_ID", ""), shown, folder)
+            next_comment = time.monotonic() + COMMENT_EVERY
         time.sleep(2)
     for process, _ in children:
         process.terminate()
+
+
+COMMENT_EVERY = 30  # seconds between refreshes of the hold job's comment
+COMMENT_LIMIT = 250
+
+
+def comment_text(runs):
+    """ASCII, one item per session: dashboards and `squeue -O comment` show it as is."""
+    items = []
+    for run in runs:
+        try:
+            manifest = sessions.manifest(run)
+            kind = "batch" if read(run / "live/hold_job.txt") else "interactive"
+            repo = Path(manifest["repo"]).name or manifest["repo"]
+            items.append(f"{repo}({manifest['agent']},{kind})")
+        except (OSError, ValueError, KeyError):
+            items.append(run.name)
+    body = " ".join(re.sub(r"[^A-Za-z0-9._,()/-]+", "_", item) for item in items) or "none"
+    text = f"agentrun sessions {len(items)}: {body}"
+    return text if len(text) <= COMMENT_LIMIT else text[:COMMENT_LIMIT - 3] + "..."
+
+
+def join(job, run):
+    """Note an interactive session in its hold job's folder, which the dispatcher on the node can read."""
+    record = holder(job)
+    if record is None:
+        return  # an ordinary job given with --overlap: nothing to note
+    members = Path(record["workdir"]) / "members"
+    members.mkdir(parents=True, exist_ok=True)
+    (members / run.name).write_text(str(run.resolve()) + "\n")
+
+
+def members_of(folder):
+    """The live sessions of a hold job, from its own folder: interactive ones that joined, batch ones it started.
+
+    The launch registry in the user's home is not used here: a compute node may not share that home.
+    """
+    found = {}
+    paths = [read(f) for f in sorted((folder / "members").glob("*"))]
+    for item in sorted((folder / "started").glob("*.json")):
+        try:
+            paths.append(json.loads(item.read_text())["run"])
+        except (OSError, ValueError, KeyError):
+            continue
+    for path in filter(None, paths):
+        run = Path(path)
+        if live(run) and run.resolve() not in found:
+            found[run.resolve()] = run
+    return list(found.values())
+
+
+def show_sessions(job, shown, folder):
+    """Keep the hold job's comment listing its sessions; returns what is shown now."""
+    if not job:
+        return shown
+    try:
+        wanted = comment_text(members_of(folder))
+    except OSError:
+        return shown
+    if wanted != shown:
+        result = subprocess.run(["scontrol", "update", f"JobId={job}", f"Comment={wanted}"],
+                                capture_output=True, text=True, timeout=10, check=False)
+        if result.returncode != 0:
+            print(f"確保ジョブのコメントを更新できませんでした: {result.stderr.strip()}", flush=True)
+            return shown
+    return wanted
 
 
 def runs_on(job):
@@ -430,6 +500,9 @@ def main():
     p.add_argument("run", type=Path)
     p = sub.add_parser("wait")
     p.add_argument("job")
+    p = sub.add_parser("join")
+    p.add_argument("job")
+    p.add_argument("run", type=Path)
     p = sub.add_parser("dispatch")
     p.add_argument("folder", type=Path)
     p = sub.add_parser("partition")
@@ -460,6 +533,8 @@ def main():
         enqueue(args.job, args.run)
     elif args.action == "wait":
         return 0 if wait_running(args.job) else 1
+    elif args.action == "join":
+        join(args.job, args.run)
     elif args.action == "dispatch":
         dispatch(args.folder)
     elif args.action == "partition":

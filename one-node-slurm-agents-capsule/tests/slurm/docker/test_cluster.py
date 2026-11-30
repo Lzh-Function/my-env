@@ -1179,6 +1179,12 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertIn(f"確保ジョブ {hold} に載せます".encode(), first.output)
         self.assertEqual((first_run / "live/slurm_job_id.txt").read_text().strip(), hold)
         self.assertTrue((first_run / "live/slurm_step_id.txt").read_text().strip().isdigit())
+        # The step is named after the run, and the hold job's comment lists its sessions.
+        steps = command(["squeue", "-h", "--steps", "-j", hold, "-o", "%j"]).stdout
+        self.assertIn(f"agentrun-{first_run.name}"[:120], steps)
+        comment = self.wait(lambda: (lambda c: c if "(codex,interactive)" in c else None)(
+            command(["scontrol", "show", "job", hold]).stdout), 60)
+        self.assertIn("Comment=agentrun sessions 1:", comment)
         second_repo = self.repo("hold-second")
         self.options(second_repo, cpus=4)
         second = self.session(second_repo, ["assist", "--agent", "claude", "--repo", str(second_repo), "--no-gh-broker"])

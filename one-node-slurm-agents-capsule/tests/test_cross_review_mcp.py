@@ -58,7 +58,8 @@ class MCPReviewTests(unittest.TestCase):
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=8,
+            # Generous: inside the Docker cluster this runs right after the heavy cluster tests.
+            timeout=30,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

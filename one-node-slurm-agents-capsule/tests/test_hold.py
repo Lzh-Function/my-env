@@ -190,6 +190,9 @@ class HoldDispatchTests(HoldBase):
     def test_the_hold_job_starts_each_queued_run_as_a_step(self):
         steps = self.root / "steps.log"
         (self.bin / "srun").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{steps}'\n")
+        updates = self.root / "scontrol.log"
+        (self.bin / "scontrol").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{updates}'\n")
+        (self.bin / "scontrol").chmod(0o755)
         run = self.root / "run"
         (run / "live").mkdir(parents=True)
         (run / "submit.sbatch").write_text("#!/bin/sh\n")
@@ -211,6 +214,23 @@ class HoldDispatchTests(HoldBase):
             self.assertIn(part, line)
         self.assertTrue((self.folder / "started/run.json").is_file())
         self.assertIn("開始: run", output)
+        # The dispatcher also keeps the hold job's comment listing its sessions.
+        self.assertIn(f"JobId={HOLD} Comment=agentrun sessions 0: none", updates.read_text())
+
+    def test_the_comment_names_each_session_in_ascii_and_stays_short(self):
+        import hold
+        interactive = self.make_run("20261130_100000_assist_codex", agent="codex")
+        batch = self.make_run("20261130_100100_experiment_claude", agent="claude")
+        (batch / "live/hold_job.txt").write_text(HOLD + "\n")
+        repo = Path(sessions.manifest(interactive)["repo"]).name
+        text = hold.comment_text([interactive, batch])
+        self.assertTrue(text.startswith("agentrun sessions 2: "), text)
+        self.assertIn("(codex,interactive)", text)
+        self.assertIn("(claude,batch)", text)
+        self.assertTrue(text.isascii(), text)
+        self.assertNotIn(" ", text.split(": ", 1)[1].split(" ")[0], text)  # names with spaces are one item
+        self.assertIn(repo.replace(" ", "_").split("_")[0], text)
+        self.assertLessEqual(len(hold.comment_text([interactive] * 40)), hold.COMMENT_LIMIT)
 
     def test_history_of_a_run_in_a_hold_job_is_saved_when_its_step_ends(self):
         run = self.make_run("held-run")
