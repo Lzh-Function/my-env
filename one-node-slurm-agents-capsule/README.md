@@ -93,12 +93,20 @@ agentrun hold start --partition <partition> --time 3-00:00:00   # ノードを�
 agentrun assist --agent codex --repo .                          # 確保ジョブの中で起動
 agentrun hold status                                            # 載っているセッションと残り時間
 agentrun hold stop                                              # 解放
+agentrun hold resume                                            # 時間切れなどで終わったあと、切れた対話セッションを新しい確保ジョブでまとめて再開（tmux）
 ```
 
 実行中の自分のジョブに重ねて、別設定のエージェントコンテナをもう一つ起動することもできます。新しいジョブは作りません。資源は共有し、リポジトリや追加マウントなどは別に指定します。この場合は、元のジョブが終わると重ねたコンテナも終わります。詳細は[マニュアル](docs/USER_MANUAL.md#実行中のジョブに重ねて起動する)を参照してください。
 
 ```bash
 agentrun assist --overlap <JOBID> --agent codex --repo ../worktree --bind ~/data:/data:ro
+```
+
+全プロジェクトのセッションの記録を読んで「今週の進捗は？」などに答える監督セッションもあります。parent と計算ノードの両方から同じパスで見える共有フォルダを先に設定します（設定しなければ何も変わりません）。wizard の最初のメニューからも起動できます。詳細は[マニュアル](docs/USER_MANUAL.md#overseer)を参照してください。
+
+```bash
+agentrun shared set /path/to/shared   # 共有フォルダ（これまで使ったプロジェクトを一覧に入れる）
+agentrun overseer --agent claude      # 監督セッションを起動（再開は agentrun overseer resume）
 ```
 
 ## Conversation archives

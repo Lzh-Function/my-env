@@ -28,7 +28,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     "slurmctld=${SLURM_PACKAGE_VERSION}" "slurmd=${SLURM_PACKAGE_VERSION}" \
     "slurm-client=${SLURM_PACKAGE_VERSION}" munge bash ca-certificates coreutils \
-    curl git jq python3 squashfs-tools tini uidmap && \
+    curl git jq python3 squashfs-tools tini tmux uidmap && \
     curl -fLSs --retry 2 --max-time 180 \
         "https://github.com/apptainer/apptainer/releases/download/v${APPTAINER_VERSION}/apptainer_${APPTAINER_VERSION}_amd64.deb" \
         -o /tmp/apptainer.deb && \

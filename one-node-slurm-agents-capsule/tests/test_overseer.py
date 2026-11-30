@@ -172,6 +172,25 @@ class OverseerTests(unittest.TestCase):
         self.assertIsNone(overseer.shared_dir())
         self.assertTrue((self.shared / "projects").is_dir())
 
+    def test_a_broken_or_unwritable_shared_folder_only_warns_at_launch(self):
+        run = self.make_run(self.project("alpha"), "20261130_100000_assist_claude", "claude")
+        config = self.home / ".agentrun/shared.json"
+        config.parent.mkdir(parents=True)
+        for content in ("{bad", '{"dir": 5}'):
+            config.write_text(content)
+            self.assertIsNone(overseer.shared_dir())
+            self.assertEqual(overseer.register(run), 0)
+        self.set_shared()
+        (self.shared / "projects").chmod(0o500)
+        self.addCleanup((self.shared / "projects").chmod, 0o700)
+        if os.access(self.shared / "projects", os.W_OK):
+            self.skipTest("permissions are not enforced for this user")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(overseer.register(run), 0)
+        self.assertIn("書き込めない", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
     # -- reading ----------------------------------------------------------------
 
     def three_projects(self):
@@ -216,7 +235,7 @@ class OverseerTests(unittest.TestCase):
             self.assertIn(line, log)
         self.assertNotIn("古い作業", log)
         self.assertIn("古い作業", self.ask("log", runs=["alpha/20261128_100000_assist_claude"], since="30d")["text"])
-        only = self.ask("log", runs=["20261130_080000_assist_antigravity"], since="today")["text"]
+        only = self.ask("log", runs=["20261130_080000_assist_antigravity"], since="12h")["text"]
         self.assertIn("論文の図を作った", only)
         self.assertNotIn("トークナイザ", only)
         self.assertIn("No session log lines", self.ask("log", since="2020-01-01", until="2020-01-02")["text"])
@@ -233,7 +252,7 @@ class OverseerTests(unittest.TestCase):
         self.assertIn("tool: Bash", self.ask("read", run="20261128_100000_assist_claude", tools=True)["text"])
         self.assertIn("Showing 1 of 2", self.ask("read", run="20261128_100000_assist_claude", last=1)["text"])
         self.assertIn("学習が終わりました", self.ask("read", run="beta/20261129_090000_experiment_codex")["text"])
-        agy = self.ask("read", run="20261130_080000_assist_antigravity", since="today")["text"]
+        agy = self.ask("read", run="20261130_080000_assist_antigravity", since="12h")["text"]
         self.assertIn("User:\n図を作って", agy)
         self.assertIn("図を作りました", agy)
         self.assertIn("Showing 0 of 0", self.ask("read", run="20261130_080000_assist_antigravity",
@@ -264,6 +283,21 @@ class OverseerTests(unittest.TestCase):
         for reply in (self.ask("report", run=codex.name), self.ask("log", since="30d"), self.ask("read", run=claude.name),
                       self.ask("list")):
             self.assertNotIn("TOP SECRET", json.dumps(reply, ensure_ascii=False))
+
+    def test_an_unreadable_project_is_left_out_and_the_cache_stays_bounded(self):
+        claude, _, _ = self.three_projects()
+        locked = self.root / "beta/.agent-runs"
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if os.access(locked, os.R_OK):
+            self.skipTest("permissions are not enforced for this user")
+        listing = self.ask("list", since="30d")["text"]
+        self.assertIn("alpha/20261128_100000_assist_claude", listing)
+        self.assertNotIn("beta/", listing)
+        with patch.object(overseer, "CACHE_CHARS", 1):
+            self.ask("read", run="alpha/20261128_100000_assist_claude")
+            self.ask("read", run="gamma/20261130_080000_assist_antigravity")
+            self.assertEqual(len(overseer._CACHE), 1)
 
     def test_same_run_name_in_two_projects_needs_the_project(self):
         self.set_shared()

@@ -9,7 +9,9 @@ depend on any process on the login host.
 
 The hold job's folder (its working directory, shared with the compute node like the run
 folders) holds hold.sbatch, hold.json, queue/ (batch runs waiting to start), started/ and
-hold.out (the job's log).
+hold.out (the job's log). The dispatcher also keeps sessions.json, the sessions on the job a
+moment ago: after the job ends, `agentrun hold resume` resumes the interactive ones it cut off
+in a new hold job, one tmux window each.
 """
 
 import argparse
@@ -146,7 +148,12 @@ def sh_quote(text):
     return "'" + text.replace("'", "'\\''") + "'"
 
 
-def start(partition, time_limit, wait=True):
+def known_folders_file():
+    return Path.home() / ".agentrun/hold-folders.txt"
+
+
+def start(partition, time_limit, wait=True, base=None):
+    """Submit a hold job; returns its ID once it runs (or at once without wait), "" if waiting stopped."""
     partition = partition or os.environ.get("AGENTRUN_SLURM_PARTITION", "") or default_partition()
     for record in holders():
         if record["partition"] == partition:
@@ -155,7 +162,7 @@ def start(partition, time_limit, wait=True):
     resources = partition_resources(partition)
     if not time_limit and resources["limit"] not in ("", "infinite", "UNLIMITED"):
         time_limit = resources["limit"]
-    folder = hold_base() / datetime.now().strftime("%Y%m%d_%H%M%S")
+    folder = (base or hold_base()) / datetime.now().strftime("%Y%m%d_%H%M%S")
     for sub in ("queue", "started"):
         (folder / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
     (folder / "hold.sbatch").write_text(script(folder, partition, resources, time_limit))
@@ -172,7 +179,14 @@ def start(partition, time_limit, wait=True):
     print(f"確保ジョブを投入しました: job {job}（partition={partition or '既定'}、CPU {resources['cpus']}、"
           f"メモリ全部{gpus}、制限時間 {time_limit or '上限なし'}）")
     print(f"確保ジョブのフォルダ: {folder}")
-    return wait_running(job) if wait else True
+    try:  # where `agentrun hold resume` finds it after the job ended, from any directory
+        known = known_folders_file()
+        known.parent.mkdir(parents=True, exist_ok=True)
+        with known.open("a", encoding="utf-8") as handle:
+            handle.write(f"{folder.resolve()}\n")
+    except OSError:
+        pass
+    return job if not wait or wait_running(job) else ""
 
 
 def wait_running(job, timeout=None):
@@ -288,7 +302,11 @@ def dispatch(folder):
                 children.remove((process, name))
                 print(f"{datetime.now().isoformat(timespec='seconds')} 終了: {name}（exit={process.returncode}）", flush=True)
         if time.monotonic() >= next_comment:
-            shown = show_sessions(os.environ.get("SLURM_JOB_ID", ""), shown, folder)
+            note_sessions(folder)
+            try:
+                shown = show_sessions(os.environ.get("SLURM_JOB_ID", ""), shown, folder)
+            except Exception as error:  # the comment is a convenience; the dispatcher keeps running
+                print(f"確保ジョブのコメントを作れませんでした: {error!r}", flush=True)
             next_comment = time.monotonic() + COMMENT_EVERY
         time.sleep(2)
     for process, _ in children:
@@ -344,6 +362,17 @@ def members_of(folder):
     return list(found.values())
 
 
+def note_sessions(folder):
+    """sessions.json: the sessions on this job now. After the job ends it tells which ones it cut off."""
+    try:
+        runs = [str(run.resolve()) for run in members_of(folder)]
+        temporary = folder / ".sessions.json.tmp"
+        temporary.write_text(json.dumps({"at": time.time(), "runs": runs}) + "\n")
+        temporary.replace(folder / "sessions.json")
+    except Exception as error:  # only a record; the dispatcher keeps running
+        print(f"sessions.json を書けませんでした: {error!r}", flush=True)
+
+
 def show_sessions(job, shown, folder):
     """Keep the hold job's comment listing its sessions; returns what is shown now."""
     if not job:
@@ -353,8 +382,13 @@ def show_sessions(job, shown, folder):
     except OSError:
         return shown
     if wanted != shown:
-        result = subprocess.run(["scontrol", "update", f"JobId={job}", f"Comment={wanted}"],
-                                capture_output=True, text=True, timeout=10, check=False)
+        try:
+            result = subprocess.run(["scontrol", "update", f"JobId={job}", f"Comment={wanted}"],
+                                    capture_output=True, text=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError) as error:
+            # A busy slurmctld must not stop the dispatcher (and with it the hold job and its sessions).
+            print(f"確保ジョブのコメントを更新できませんでした: {error}", flush=True)
+            return shown
         if result.returncode != 0:
             print(f"確保ジョブのコメントを更新できませんでした: {result.stderr.strip()}", flush=True)
             return shown
@@ -474,6 +508,265 @@ def stop(job, yes):
     print(f"確保ジョブ {job} を解放しました。")
 
 
+# ---------------------------------------------------------------------------
+# After a hold job ended: resume the interactive sessions it cut off, one tmux window each
+# ---------------------------------------------------------------------------
+
+def ended_folders():
+    """Folders of hold jobs this user started (newest first), from the list in ~ and the usual place."""
+    paths = []
+    try:
+        paths += [Path(line.strip()) for line in known_folders_file().read_text(encoding="utf-8").splitlines() if line.strip()]
+    except OSError:
+        pass
+    base = hold_base()
+    if base.is_dir():
+        paths += [p for p in base.iterdir() if p.is_dir()]
+    found = {}
+    for path in paths:
+        try:
+            record = json.loads((path / "hold.json").read_text(encoding="utf-8"))
+            found.setdefault(path.resolve(), record)
+        except (OSError, ValueError):
+            continue
+    return sorted(found.items(), key=lambda item: float(item[1].get("submitted_at") or 0), reverse=True)
+
+
+def had_sessions(folder):
+    return any((folder / "members").glob("*")) or any((folder / "started").glob("*.json"))
+
+
+def last_ended(choice=""):
+    """The hold job to resume from: the newest ended one that had sessions, or the one given (job ID or folder)."""
+    if choice and Path(choice).expanduser().is_dir():
+        folder = Path(choice).expanduser().resolve()
+        try:
+            return folder, json.loads((folder / "hold.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ValueError(f"確保ジョブのフォルダではありません: {folder}") from None
+    active = {record["job"] for record in holders("RUNNING,PENDING,CONFIGURING,SUSPENDED")}
+    for folder, record in ended_folders():
+        if choice and str(record.get("job")) != choice:
+            continue
+        if str(record.get("job")) in active:
+            if choice:
+                raise ValueError(f"確保ジョブ {choice} はまだ動いています")
+            continue
+        if not choice and not had_sessions(folder):
+            continue  # e.g. one cancelled while it waited for its node
+        return folder, record
+    raise ValueError(f"確保ジョブ {choice} のフォルダが見つかりません" if choice else
+                     "セッションの載っていた終わった確保ジョブが見つかりません"
+                     "（確保ジョブを作ったディレクトリで実行するか、--from で指定してください）")
+
+
+def resumed_before(folder):
+    try:
+        return set(json.loads((folder / "resumed.json").read_text(encoding="utf-8")).get("runs") or [])
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def resumed_since(run):
+    """True when a later run continues the same conversation (resumed by hand, or by an earlier hold resume)."""
+    try:
+        key = sessions.manifest(run)["session_key"]
+    except (OSError, ValueError):
+        return True  # not resumable
+    for sibling in run.parent.iterdir():
+        # Real run folders only: `latest` is a link to the newest run.
+        if sibling.name > run.name and sibling.is_dir() and not sibling.is_symlink() and not sibling.name.startswith("."):
+            try:
+                if sessions.manifest(sibling)["session_key"] == key:
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
+def stranded(folder):
+    """(interactive, batch) runs the hold job cut off.
+
+    The dispatcher writes sessions.json every 30 s with the sessions on the job. A session counts
+    when it is in the last one, or ended (its exit code was written) after it: both times come
+    from the shared file system, so the clocks of the node and the login host do not matter.
+    Sessions that ended with exit 0, never started a step, or were resumed again since are left
+    out. A hold job from before sessions.json falls back to every session that joined it.
+    """
+    snapshot_file = folder / "sessions.json"
+    try:
+        listed = {str(Path(p)) for p in json.loads(snapshot_file.read_text(encoding="utf-8")).get("runs") or []}
+        at = snapshot_file.stat().st_mtime
+    except (OSError, ValueError, TypeError, AttributeError):
+        listed, at = None, 0.0
+    joined = [Path(read(f)) for f in sorted((folder / "members").glob("*")) if read(f)]
+    for item in sorted((folder / "started").glob("*.json")):
+        try:
+            joined.append(Path(json.loads(item.read_text())["run"]))
+        except (OSError, ValueError, KeyError):
+            continue
+    done = resumed_before(folder)
+    interactive, batch, seen = [], [], set()
+    for run in [*(Path(p) for p in sorted(listed or ())), *joined]:
+        if not run.is_dir() or run.resolve() in seen:
+            continue
+        seen.add(run.resolve())
+        code = run / "live/exit_code.txt"
+        if listed is not None and str(run) not in listed:
+            try:
+                if code.stat().st_mtime < at:
+                    continue  # ended before the job's last note of its sessions
+            except OSError:
+                continue
+        if read(code) == "0" or not read(run / "live/slurm_step_id.txt") or str(run.resolve()) in done \
+                or resumed_since(run):
+            continue
+        (batch if read(run / "live/hold_job.txt") else interactive).append(run)
+    return interactive, batch
+
+
+def window_names(runs):
+    names, used = [], {}
+    for run in runs:
+        try:
+            data = sessions.manifest(run)
+            base = f"{Path(data['repo']).name}-{data['agent']}"
+        except (OSError, ValueError, KeyError):
+            base = run.name
+        base = re.sub(r"[^A-Za-z0-9._-]+", "_", base)[:40] or "session"
+        used[base] = used.get(base, 0) + 1
+        names.append(base if used[base] == 1 else f"{base}-{used[base]}")
+    return names
+
+
+# Not carried into the windows: they belong to this terminal, or tmux sets them itself.
+LOCAL_ENV = {"TMUX", "TMUX_PANE", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "SHLVL", "PWD",
+             "OLDPWD", "_", "COLUMNS", "LINES"}
+
+
+def window_script(run, job, delay):
+    """The script one tmux window runs: this terminal's environment, then agentrun resume in the
+    run's launch folder, then a shell. A running tmux server keeps the environment it started with
+    (perhaps inside an old allocation), so its Slurm variables are dropped first."""
+    import shlex
+    launcher = ROOT / "runtime/agentrun/agentrun"
+    lines = ["#!/usr/bin/env bash",
+             "for _name in $(compgen -e); do case \"$_name\" in SLURM_*|SRUN_*|SBATCH_*|SALLOC_*) unset \"$_name\" ;; esac; done"]
+    lines += [f"export {key}={shlex.quote(value)}" for key, value in sorted(os.environ.items())
+              if key not in LOCAL_ENV and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
+    lines += [f"sleep {delay}",
+              f"cd {shlex.quote(str(run.parent.parent))} || exit 1",
+              f"printf '%s\\n' {shlex.quote('再開: ' + run.name)}",
+              f"_AGENTRUN_RESUME_CONFIRMED=1 {shlex.quote(str(launcher))} resume {shlex.quote(run.name)} --overlap {job}",
+              "printf '\\n%s\\n' 'このセッションは終わりました。窓を閉じるには exit を入力します。'",
+              'exec "${SHELL:-/bin/bash}"', ""]
+    return "\n".join(lines)
+
+
+def tmux_session_name():
+    result = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True)
+    taken = set(result.stdout.split()) if result.returncode == 0 else set()
+    name, number = "agentrun-resume", 1
+    while name in taken:
+        number += 1
+        name = f"agentrun-resume-{number}"
+    return name
+
+
+def resume_all(choice="", yes=False, attach=True):
+    if not shutil.which("tmux"):
+        raise ValueError("tmux が見つかりません。ログインノードに tmux が必要です")
+    folder, record = last_ended(choice)
+    import fcntl
+    # One hold resume at a time per ended job, so no session is resumed twice.
+    with (folder / "resume.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError("この確保ジョブのセッションは、別の agentrun hold resume が再開しているところです") from None
+        rc, name = open_windows(folder, record, yes)
+    if not name:
+        return rc
+    if not attach or not sys.stdin.isatty():
+        print(f"tmux attach -t {name} で開きます。")
+        return 0
+    if os.environ.get("TMUX"):
+        return subprocess.run(["tmux", "switch-client", "-t", name]).returncode
+    os.execvp("tmux", ["tmux", "attach", "-t", name])
+
+
+def open_windows(folder, record, yes):
+    """Choose, confirm, get a hold job and open the windows; returns (exit code, tmux session or None)."""
+    interactive, batch = stranded(folder)
+    partition = record.get("partition") or ""
+    limit = record.get("time") or ""
+    limit = "" if limit == "（上限なし）" else limit
+    print(text(f"終わった確保ジョブ: job {record.get('job')}  partition={partition or '既定'}  制限時間 {limit or '上限なし'}"))
+    print(text(f"  フォルダ: {folder}"))
+    names = window_names(interactive)
+    if interactive:
+        print(f"途中で切れた対話セッション {len(interactive)} 件を、同じ設定で再開します:")
+        for run, name in zip(interactive, names):
+            try:
+                _, _, line = sessions.describe(run)
+            except Exception:
+                line = run.name
+            print(text(f"  - [{name}] {line}"))
+    if batch:
+        print(f"一括実行で途中で切れたもの {len(batch)} 件（再開しません。必要なら agentrun resume で対話として再開できます）:")
+        for run in batch:
+            print(text(f"  - {run.name}（{run.parent.parent}）"))
+    if not interactive:
+        print("再開する対話セッションはありません。")
+        return 0, None
+    if not yes:
+        if not sys.stdin.isatty():
+            raise ValueError("確認のため端末から実行するか、--yes を付けてください")
+        answer = input("確保ジョブを用意して、tmux でまとめて再開しますか？ [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("再開しませんでした。")
+            return 0, None
+    current = [r for r in holders("RUNNING,PENDING") if not partition or r["partition"] == partition]
+    if current:
+        job = current[0]["job"]
+        print(f"今ある確保ジョブ {job} を使います。")
+        if current[0]["state"] != "RUNNING" and not wait_running(job):
+            return 1, None
+    else:
+        job = start(partition, limit, base=folder.parent)
+        if not job:
+            print("確保ジョブが動き始めてから、もう一度 agentrun hold resume を実行してください。")
+            return 1, None
+    name = tmux_session_name()
+    scripts = folder / "resume"
+    scripts.mkdir(exist_ok=True, mode=0o700)
+    done = resumed_before(folder)
+    for index, (run, window) in enumerate(zip(interactive, names)):
+        # Staggered: each launch stages files and calls Slurm.
+        script = scripts / f"{name}-{window}.sh"
+        script.write_text(window_script(run, job, index * 3))
+        script.chmod(0o700)
+        # The window command is short and plain: tmux runs it with the user's login shell (bash, zsh, tcsh, fish).
+        command = "bash " + shlex_quote(str(script))
+        args = (["tmux", "new-session", "-d", "-s", name, "-n", window, command] if index == 0 else
+                ["tmux", "new-window", "-d", "-t", f"{name}:", "-n", window, command])
+        result = subprocess.run(args, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(f"tmux の窓を作れませんでした: {result.stderr.strip()}")
+        done.add(str(run.resolve()))
+        temporary = folder / ".resumed.json.tmp"
+        temporary.write_text(json.dumps({"runs": sorted(done), "job": job}) + "\n")
+        temporary.replace(folder / "resumed.json")
+    print(f"tmux のセッション {name} に {len(interactive)} 個の窓を作りました（窓の切り替えは Ctrl-b n / Ctrl-b w、"
+          f"抜けるのは Ctrl-b d、戻るのは tmux attach -t {name}）。")
+    return 0, name
+
+
+def shlex_quote(value):
+    import shlex
+    return shlex.quote(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="action", required=True)
@@ -505,6 +798,10 @@ def main():
     p.add_argument("run", type=Path)
     p = sub.add_parser("dispatch")
     p.add_argument("folder", type=Path)
+    p = sub.add_parser("resume")
+    p.add_argument("--from", dest="choice", default="", help="job ID or folder of the ended hold job")
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--no-attach", action="store_true")
     p = sub.add_parser("partition")
     p.add_argument("--partition", default="")
     args = parser.parse_args()
@@ -537,6 +834,8 @@ def main():
         join(args.job, args.run)
     elif args.action == "dispatch":
         dispatch(args.folder)
+    elif args.action == "resume":
+        return resume_all(args.choice, args.yes, attach=not args.no_attach)
     elif args.action == "partition":
         partition = args.partition or os.environ.get("AGENTRUN_SLURM_PARTITION", "") or default_partition()
         resources = partition_resources(partition)

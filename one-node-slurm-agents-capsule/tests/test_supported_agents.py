@@ -151,11 +151,14 @@ class SupportedAgentTests(unittest.TestCase):
         manifest = json.loads((folder / "agentrun-extension.json").read_text())
         for bad in ({"path": ["../outside"]}, {"env": {"PATH": "/x"}}, {"hooks": [{"event": "Nope", "command": "bin/tool"}]},
                     {"hooks": [{"event": "Stop", "command": "bin/missing"}]}, {"name": "Bad Name"},
-                    {"prompt": "GUIDE.md"}):
+                    {"prompt": "GUIDE.md"}, {"env": {"TOOL_OPTS": "a,b"}}):
             (folder / "agentrun-extension.json").write_text(json.dumps({**manifest, **bad}))
             result = self.run_cli("extension", "add", folder)
             self.assertEqual(result.returncode, 2, bad)
         (folder / "agentrun-extension.json").write_text(json.dumps(manifest))
+        comma = folder.with_name("broken,tool")  # --bind would split this path
+        shutil.copytree(folder, comma)
+        self.assertEqual(self.run_cli("extension", "add", comma).returncode, 2)
         self.assertEqual(self.run_cli("extension", "add", folder).returncode, 0)
         shutil.rmtree(folder)  # moved or deleted after it was registered
         self.assertIn("[使えません]", self.run_cli("extension", "list").stdout)

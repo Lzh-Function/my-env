@@ -1260,6 +1260,48 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertIn("解放しました", self.cli(first_repo, "hold", "stop", "--yes").stdout)
         self.wait(lambda: not command(["squeue", "-h", "-j", hold, "-o", "%T"]).stdout.strip(), 60)
 
+    def test_sessions_cut_off_by_a_hold_job_resume_in_a_new_one_in_tmux(self):
+        repo = self.repo("hold-again")
+        self.cli(repo, "hold", "start", "--time", "00:08:00")
+        old = command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split()
+        self.assertEqual(len(old), 1, old)
+
+        def release_all():
+            command(["tmux", "kill-server"])
+            for job in command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split():
+                command(["scancel", job])
+            self.wait(lambda: not command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.strip(), 60)
+
+        self.addCleanup(release_all)
+        self.options(repo, hold=True, cpus=4)
+        first = self.session(repo, ["assist", "--agent", "codex", "--repo", str(repo), "--no-gh-broker"])
+        cut = first.until(b"AGENT_READY:codex:")
+        # The hold job ends (its time is up, or it is cancelled) under the running session.
+        command(["scancel", old[0]])
+        self.assertNotEqual(first.finish(), 0, first.output)
+        self.ended(first)
+        self.wait(lambda: not command(["squeue", "-h", "-j", old[0], "-o", "%T"]).stdout.strip(), 60)
+        result = self.cli(repo, "hold", "resume", "--yes", "--no-attach")
+        self.assertIn("途中で切れた対話セッション 1 件", result.stdout)
+        import re
+        window = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.name}-codex")[:40]  # the repo name, made tmux-safe
+        self.assertIn(f"[{window}]", result.stdout)
+        holds = command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split()
+        self.assertEqual(len(holds), 1, holds)
+        self.assertNotEqual(holds[0], old[0])
+        self.assertIn("TimeLimit=00:08:00", command(["scontrol", "show", "job", holds[0]]).stdout)
+        windows = command(["tmux", "list-windows", "-t", "agentrun-resume", "-F", "#{window_name}"]).stdout.split()
+        self.assertEqual(windows, [window])
+        pane = self.wait(lambda: (lambda text: text if "RESUME_OK:codex:" in text else None)(
+            command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", f"agentrun-resume:{window}"]).stdout), 120)
+        self.assertIn("再開: " + cut.name, pane)
+        resumed = (repo / ".agent-runs/latest").resolve()
+        self.assertNotEqual(resumed, cut)
+        self.assertEqual((resumed / "live/slurm_job_id.txt").read_text().strip(), holds[0])
+        # Run again: the session was resumed already, so nothing is left to resume.
+        self.assertIn("再開する対話セッションはありません", self.cli(repo, "hold", "resume", "--yes", "--no-attach",
+                                                               "--from", old[0]).stdout)
+
     def test_validate_doctor_goal_dry_run_smoke_and_run_commands(self):
         repo = self.repo("commands")
         for args in [("validate",), ("doctor", "--all"), ("agents",), ("init-goal",)]:

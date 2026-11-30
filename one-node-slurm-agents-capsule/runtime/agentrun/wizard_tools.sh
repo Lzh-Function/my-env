@@ -123,11 +123,12 @@ wizard_hold() {
     local start='確保ジョブを作る（パーティションのノード全体を確保）'
     local cancel='確保ジョブの中のセッションを 1 つ止める（ほかはそのまま）'
     local stop='確保ジョブを解放する（載っているセッションも終わります）'
+    local again='終わった確保ジョブの対話セッションを、新しい確保ジョブでまとめて再開する（tmux）'
     local choice rc
     while :; do
         rc=0
         choice="$(wizard_select '確保ジョブ — どうしますか？（確保ジョブがある間、assist・resume・--submit はその中で起動します）' \
-            "$status" "$start" "$cancel" "$stop")" || rc=$?
+            "$status" "$start" "$cancel" "$stop" "$again")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$status") wizard_exec '確保ジョブの状態' wizard_cli hold status || rc=$? ;;
@@ -151,6 +152,7 @@ wizard_hold() {
                     else rc=$?; [ "$rc" -eq 1 ] && rc=0; fi
                 } ;;
             "$stop") wizard_exec '確保ジョブを解放する' wizard_cli hold stop || rc=$? ;;
+            "$again") wizard_exec '終わった確保ジョブのセッションを再開する' wizard_cli hold resume || rc=$? ;;
         esac
         wizard_menu_rc "$rc" || return $?
     done

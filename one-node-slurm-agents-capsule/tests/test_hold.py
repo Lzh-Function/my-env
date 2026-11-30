@@ -1,9 +1,13 @@
 """確保ジョブ（agentrun hold）を mock Slurm で検証する。"""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -216,6 +220,8 @@ class HoldDispatchTests(HoldBase):
         self.assertIn("開始: run", output)
         # The dispatcher also keeps the hold job's comment listing its sessions.
         self.assertIn(f"JobId={HOLD} Comment=agentrun sessions 0: none", updates.read_text())
+        # ... and notes them for `hold resume` after the job ends.
+        self.assertEqual(json.loads((self.folder / "sessions.json").read_text())["runs"], [])
 
     def test_the_comment_names_each_session_in_ascii_and_stays_short(self):
         import hold
@@ -232,6 +238,13 @@ class HoldDispatchTests(HoldBase):
         self.assertIn(repo.replace(" ", "_").split("_")[0], text)
         self.assertLessEqual(len(hold.comment_text([interactive] * 40)), hold.COMMENT_LIMIT)
 
+    def test_a_slow_or_missing_scontrol_never_stops_the_dispatcher(self):
+        import hold
+        self.make_run("20261130_100000_assist_codex", agent="codex")
+        for error in (subprocess.TimeoutExpired(["scontrol"], 10), FileNotFoundError("scontrol")):
+            with mock.patch.object(hold.subprocess, "run", side_effect=error):
+                self.assertEqual(hold.show_sessions(HOLD, "before", self.root / ".agent-runs"), "before")
+
     def test_history_of_a_run_in_a_hold_job_is_saved_when_its_step_ends(self):
         run = self.make_run("held-run")
         (run / "live/session_finished.txt").write_text("done\n")
@@ -245,6 +258,140 @@ class HoldDispatchTests(HoldBase):
             history.watch(run.parent, "held-run", poll_interval=0.01)
         archive.assert_called_once()
         self.assertEqual(json.loads(control.read_text())["status"], "archived")
+
+
+class HoldResumeTests(HoldBase):
+    """After a hold job ended: which sessions it cut off, and their tmux windows."""
+
+    def ended_hold(self):
+        folder = self.root / ".agent-runs/.hold/20261130_090000"
+        for sub in ("queue", "started", "members"):
+            (folder / sub).mkdir(parents=True)
+        (folder / "hold.json").write_text(json.dumps({"job": "6001", "partition": "gpu", "time": "1-00:00:00",
+                                                       "submitted_at": time.time() - 3600}))
+        return folder
+
+    def session(self, folder, name, agent="codex", exit_code="", ended=None, batch=False, repo=None, step="3"):
+        run = self.root / ".agent-runs" / name
+        sessions.init(run, agent, str(repo or self.second), "assist")
+        (run / "live").mkdir(exist_ok=True)
+        (run / "live/slurm_step_id.txt").write_text(step + "\n")
+        (run / "live/exit_code.txt").write_text(f"{exit_code}\n" if exit_code != "" else "")
+        if ended is not None:
+            os.utime(run / "live/exit_code.txt", (ended, ended))
+        if batch:
+            (run / "live/hold_job.txt").write_text("6001\n")
+            (folder / "started" / f"{name}.json").write_text(json.dumps({"run": str(run)}))
+        else:
+            (folder / "members" / name).write_text(str(run) + "\n")
+        return run
+
+    def snapshot(self, folder, runs, at):
+        (folder / "sessions.json").write_text(json.dumps({"at": at, "runs": [str(r) for r in runs]}))
+        os.utime(folder / "sessions.json", (at, at))
+
+    def test_only_the_interactive_sessions_the_job_cut_off_are_resumed(self):
+        import hold
+        folder = self.ended_hold()
+        at = time.time() - 600
+        other = self.root / "other repo"
+        other.mkdir()
+        cut = self.session(folder, "20261130_090100_assist_codex_a", exit_code=143, ended=at + 20)
+        late = self.session(folder, "20261130_095500_assist_claude_b", agent="claude", repo=other,
+                            exit_code=1, ended=at + 25)  # joined after the last note, ended with the job
+        self.session(folder, "20261130_090200_assist_codex_c", exit_code=0, ended=at + 10)  # /exit
+        early = self.session(folder, "20261130_090300_assist_codex_d", exit_code=143, ended=at - 900)  # hold cancel
+        self.session(folder, "20261130_090350_assist_codex_n", ended=at + 20, step="")  # never started
+        again = self.session(folder, "20261130_090400_assist_codex_e", exit_code=143, ended=at + 20)
+        newer = self.root / ".agent-runs/20261130_120000_resume-assist_codex_f"
+        sessions.init(newer, "codex", str(self.second), "assist")
+        data = sessions.manifest(newer)
+        data["session_key"] = sessions.manifest(again)["session_key"]  # resumed by hand since
+        sessions.save(newer, data)
+        batch = self.session(folder, "20261130_090500_experiment_codex_g", exit_code=143, ended=at + 20, batch=True)
+        self.snapshot(folder, [cut, again, batch], at)
+        (self.root / ".agent-runs/latest").symlink_to(cut.name)  # the link is not a newer run
+        interactive, batched = hold.stranded(folder)
+        self.assertEqual(sorted(r.name for r in interactive), [cut.name, late.name])
+        self.assertEqual([r.name for r in batched], [batch.name])
+        self.assertEqual(hold.window_names([cut, late, cut]),
+                         ["second_repo-codex", "other_repo-claude", "second_repo-codex-2"])
+        # Once resumed by `hold resume`, never again.
+        (folder / "resumed.json").write_text(json.dumps({"runs": [str(cut.resolve())]}))
+        self.assertEqual([r.name for r in hold.stranded(folder)[0]], [late.name])
+        # A hold job from before sessions.json: every session that joined it and did not end with 0.
+        (folder / "sessions.json").unlink()
+        self.assertIn(early, hold.stranded(folder)[0])
+
+    def test_the_last_ended_hold_job_with_sessions_is_found_from_anywhere(self):
+        import hold
+        folder = self.ended_hold()
+        self.session(folder, "20261130_090100_assist_codex_a", exit_code=143)
+        empty = self.root / ".agent-runs/.hold/20261130_100000"  # cancelled while it waited
+        empty.mkdir()
+        (empty / "hold.json").write_text(json.dumps({"job": "6002", "partition": "gpu", "submitted_at": time.time()}))
+        with mock.patch.dict(os.environ, self.env):
+            os.chdir(self.root)
+            self.addCleanup(os.chdir, Path(__file__).parent)
+            self.hold_job()  # 7001 still runs: not a candidate
+            self.assertEqual(hold.last_ended()[0], folder.resolve())
+            self.assertEqual(hold.last_ended("6001")[0], folder.resolve())
+            with self.assertRaises(ValueError):
+                hold.last_ended("7001")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_a_new_hold_job_like_the_old_one_and_one_tmux_window_per_session(self):
+        import hold
+        folder = self.ended_hold()
+        cut = self.session(folder, "20261130_090100_assist_codex_a", exit_code=143)
+        other = self.root / "other repo"
+        other.mkdir()
+        late = self.session(folder, "20261130_090200_assist_claude_b", agent="claude", repo=other)
+        # A stand-in for agentrun that records what each window ran.
+        fake = self.root / "fake-root"
+        launcher = fake / "runtime/agentrun/agentrun"
+        launcher.parent.mkdir(parents=True)
+        record = self.root / "windows.log"
+        launcher.write_text("#!/bin/bash\nprintf '%s|%s|%s|%s|%s\\n' \"$PWD\" \"$*\" \"${_AGENTRUN_RESUME_CONFIRMED:-}\" "
+                            "\"${AGENTRUN_MARK:-}\" \"${SLURM_JOB_ID:-none}\" >> " + shlex.quote(str(record)) + "\n")
+        launcher.chmod(0o755)
+        sockets = self.root / "tmux"
+        sockets.mkdir()
+        # The tmux server starts inside an old allocation; the windows must not keep its job.
+        server_env = dict(self.env, TMUX_TMPDIR=str(sockets), SHELL="/bin/sh", SLURM_JOB_ID="1234")
+        server_env.pop("TMUX", None)
+        subprocess.run(["tmux", "new-session", "-d", "-s", "mine"], env=server_env, check=True)
+        self.addCleanup(subprocess.run, ["tmux", "kill-server"], env=server_env, capture_output=True)
+        env = dict(server_env, AGENTRUN_MARK="kept")
+        env.pop("SLURM_JOB_ID")
+        self.set_jobs({})
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(hold, "ROOT", fake), \
+                contextlib.redirect_stdout(output):
+            os.chdir(self.root)
+            self.addCleanup(os.chdir, Path(__file__).parent)
+            self.assertEqual(hold.resume_all(yes=True, attach=False), 0)
+            # A second run finds nothing left: both were handed to windows.
+            self.assertEqual(hold.resume_all(yes=True, attach=False), 0)
+        text = output.getvalue()
+        self.assertIn("途中で切れた対話セッション 2 件", text)
+        self.assertIn("tmux attach -t agentrun-resume", text)
+        self.assertIn("再開する対話セッションはありません", text)
+        # The new hold job is like the old one, in the same place.
+        args = json.loads(self.sbatch_log.read_text())
+        new_folder = Path(next(a.split("=", 1)[1] for a in args if a.startswith("--chdir=")))
+        self.assertEqual(new_folder.parent, folder.parent)
+        self.assertIn("#SBATCH --time=1-00:00:00\n", (new_folder / "hold.sbatch").read_text())
+        self.assertIn(str(new_folder.resolve()), (Path(self.env["HOME"]) / ".agentrun/hold-folders.txt").read_text())
+        windows = subprocess.run(["tmux", "list-windows", "-t", "agentrun-resume", "-F", "#{window_name}"],
+                                 env=env, capture_output=True, text=True).stdout.split()
+        self.assertEqual(sorted(windows), ["other_repo-claude", "second_repo-codex"])
+        deadline = time.time() + 15
+        while time.time() < deadline and len(record.read_text().splitlines() if record.exists() else []) < 2:
+            time.sleep(0.2)
+        lines = sorted(record.read_text().splitlines())
+        self.assertEqual(lines, sorted([f"{self.root}|resume {cut.name} --overlap 7777|1|kept|none",
+                                        f"{self.root}|resume {late.name} --overlap 7777|1|kept|none"]))
 
 
 class HoldWizardTests(HoldBase):

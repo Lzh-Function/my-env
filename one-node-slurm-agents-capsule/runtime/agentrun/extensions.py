@@ -64,6 +64,10 @@ def strings(value, what: str) -> dict:
     if not isinstance(value, dict) or not all(isinstance(k, str) and KEY.fullmatch(k) and isinstance(v, str)
                                               for k, v in value.items()):
         raise ValueError(f"{what} は {{\"名前\": \"値\"}} の形にしてください")
+    # Apptainer splits --env at commas; a newline would break the generated launch script.
+    unsafe = sorted(k for k, v in value.items() if "," in v or "\n" in v)
+    if unsafe:
+        raise ValueError(f"{what} の値にはカンマと改行を使えません: {', '.join(unsafe)}")
     reserved = RESERVED_ENV & set(value)
     if reserved:
         raise ValueError(f"{what} では次の変数は変えられません: {', '.join(sorted(reserved))}")
@@ -73,6 +77,9 @@ def strings(value, what: str) -> dict:
 def load_manifest(folder) -> dict:
     """The checked manifest of an extension folder, with its absolute path added."""
     root = Path(folder).expanduser().resolve()
+    if any(c in str(root) for c in ",:\n"):
+        # The folder is bound into the container with --bind SRC:DST:ro, which splits at commas and colons.
+        raise ValueError(f"拡張のフォルダのパスには、カンマ・コロン・改行を使えません: {root}")
     file = root / MANIFEST
     try:
         data = json.loads(file.read_text(encoding="utf-8"))

@@ -32,6 +32,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -207,10 +208,15 @@ def register(run_dir: Path) -> int:
     shared = shared_dir()
     if shared is None:
         return 0
-    if not shared.is_dir():
-        print(f"警告: 共有フォルダ {shared} が見つからないので、このプロジェクトを監督セッションの一覧に入れられません。", file=sys.stderr)
-        return 0
-    add_project(shared, run_dir.resolve().parent)
+    try:
+        if not shared.is_dir():
+            print(f"警告: 共有フォルダ {shared} が見つからないので、このプロジェクトを監督セッションの一覧に入れられません。",
+                  file=sys.stderr)
+            return 0
+        add_project(shared, run_dir.resolve().parent)
+    except OSError as error:
+        print(f"警告: 共有フォルダ {shared} に書き込めないので、このプロジェクトを監督セッションの一覧に入れられません"
+              f"（{error.strerror or error}）。", file=sys.stderr)
     return 0
 
 
@@ -414,7 +420,11 @@ def all_runs(shared: Path, skip: Path | None = None) -> list[Run]:
             continue
         if skip is not None and runs_dir.resolve() == skip.resolve():
             continue
-        for path in sessions.runs(runs_dir):
+        try:
+            paths = sessions.runs(runs_dir)
+        except OSError:
+            continue  # a project folder that cannot be read now (permissions, a stale NFS handle)
+        for path in paths:
             try:
                 found.append(Run(path, sessions.manifest(path)))
             except (ValueError, OSError):
@@ -442,8 +452,10 @@ def one_line(text: str, width: int) -> str:
 # Conversations, converted when asked (cached by file size and time)
 # ---------------------------------------------------------------------------
 
-_CACHE: dict = {}
+# Bounded: the service shares the session step's memory with the agent.
+_CACHE: OrderedDict = OrderedDict()
 _CACHE_LOCK = threading.Lock()
+CACHE_CHARS = 50_000_000  # converted text kept across requests (about 100-200 MB at most)
 
 
 def transcript_files(run: Run) -> list[tuple[Path, str]]:
@@ -462,6 +474,7 @@ def converted(run: Run, path: Path) -> tuple[dict, str]:
     key = (str(path), stat.st_size, stat.st_mtime_ns)
     with _CACHE_LOCK:
         if key in _CACHE:
+            _CACHE.move_to_end(key)
             return _CACHE[key]
     warnings: set = set()
     if run.agent == "codex":
@@ -475,6 +488,10 @@ def converted(run: Run, path: Path) -> tuple[dict, str]:
         for old in [k for k in _CACHE if k[0] == key[0]]:
             del _CACHE[old]
         _CACHE[key] = (metadata, body)
+        total = sum(len(text) for _, text in _CACHE.values())
+        while len(_CACHE) > 1 and total > CACHE_CHARS:
+            _, (_, text) = _CACHE.popitem(last=False)
+            total -= len(text)
     return metadata, body
 
 

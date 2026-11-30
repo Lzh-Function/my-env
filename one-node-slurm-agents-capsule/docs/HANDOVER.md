@@ -1,6 +1,6 @@
 # 開発の引き継ぎ（WSL → 開発クラスタ）
 
-2026-11-27 時点の引き継ぎです。これまで agentrun（このディレクトリ）と agent-history（`../agent-history`）は、研究室の WSL マシン（ホスト ID `mizuno-lab-wsl`）で開発してきました。これからは開発クラスタで、**agentrun で起動したセッションの中のエージェント**が開発を担当します（確保ジョブの中に常駐する想定）。つまり、開発担当は自分が開発しているツールの中で動きます。そのための注意を「[agentrun のセッションの中で開発するときの注意](#agentrun-のセッションの中で開発するときの注意)」にまとめました。引き継ぎ時点の最新コミットは `a9477fa` で、CI（GitHub Actions の「Slurm capsule tests」）は通っています。
+2026-12-01 時点の引き継ぎです。これまで agentrun（このディレクトリ）と agent-history（`../agent-history`）は、研究室の WSL マシン（ホスト ID `mizuno-lab-wsl`）で開発してきました。これからは開発クラスタで、**agentrun で起動したセッションの中のエージェント**が開発を担当します（確保ジョブの中に常駐する想定）。つまり、開発担当は自分が開発しているツールの中で動きます。そのための注意を「[agentrun のセッションの中で開発するときの注意](#agentrun-のセッションの中で開発するときの注意)」にまとめました。引き継ぎ時点の最新コミットは、この文書を最後に更新したコミット（`git log -1 -- docs/HANDOVER.md`）で、CI（GitHub Actions の「Slurm capsule tests」）は通っています。
 
 ## 目次
 
@@ -36,11 +36,13 @@
    - 見えなければ、ステップにも `--gres=gpu:<GPU数>` を渡すように直します（どちらも `--overlap` 付きなので、確保ジョブの GPU を共有したまま使えます）。
 2. **確保する資源**：ユーザーに `agentrun hold status` と `scontrol show job <ジョブID>` を実行してもらい、パーティションのノードの CPU・メモリ・GPU がすべて取れているかを確かめます。確保ジョブは `--exclusive --mem=0 --cpus-per-task=<ノードのCPU数> --gres=gpu:<GPU数>` で投入します（`runtime/agentrun/hold.py` の `script()`）。パーティションの設定によっては、`--exclusive` や `--mem=0` が拒否されることがあります。
 3. **時間の上限**：`--time` を省略すると、パーティションの上限（`sinfo %l`）を使います。上限が `infinite` のパーティションでは時間を指定しません。どちらの場合も、意図どおりに投入されるかを確かめます。
-4. **確保ジョブのフォルダ**：既定では、`hold start` を実行したディレクトリの `.agent-runs/.hold/<日時>/` に作ります。計算ノードから見える場所でないと、ディスパッチャが動きません。
+4. **step の名前とコメント欄**：確保ジョブの中で対話セッションを 1 つ起動したあと、ユーザーに `squeue --steps -u $USER` と `scontrol show job <確保ジョブ> | grep Comment` を実行してもらい、step 名が `agentrun-<run 名>`、コメントが `agentrun sessions 1: …` になっているかを確かめます。コメントを書けないサイトでも、確保ジョブのフォルダの `hold.out` に「確保ジョブのコメントを更新できませんでした」が出るだけで、ほかは動きます。
+5. **まとめて再開（`hold resume`）**：確保ジョブの中で対話セッションを 2 つ（別のリポジトリで）起動し、ユーザーに `scancel <確保ジョブ>` で終わらせてもらってから、`agentrun hold resume` を実行してもらいます。新しい確保ジョブができ、tmux に 2 つの窓が並んで、どちらも元の会話が再開するかを確かめます。ログインノードに tmux があること、ログインノードの既存の tmux サーバー（環境変数が古いことがある）でも動くことも見ます（窓には実行した端末の環境変数を渡し、古い `SLURM_*` は消しています）。セッションが切れたときの終了コードも見ます（`<run>/live/exit_code.txt`）。疑似クラスタでは 143 でした。0 になる環境だと、30 秒ごとの記録に載っていても「自分で終えた」とみなして再開しないので、`hold.py` の `stranded()` を直す必要があります。
+6. **確保ジョブのフォルダ**：既定では、`hold start` を実行したディレクトリの `.agent-runs/.hold/<日時>/` に作ります。計算ノードから見える場所でないと、ディスパッチャが動きません。
 
 ほかに、実機での確認がまだ少ない機能があります。
 
-- 監督セッション（`agentrun overseer`）。疑似クラスタでは、parent のホームが計算ノードから見えない構成で、別プロジェクトの一括実行のセッションログ・会話・報告書を、3 種のエージェントのセッションから `agentrun-sessions` で読めること、セッションの終了でサービスが止まることを確かめました（エージェントは固定のテストデータ）。実際のクラスタでは、ユーザーに `agentrun shared set <作業領域の中のフォルダ>` を実行してもらい、いくつかのプロジェクトでセッションを使ったあと、`agentrun overseer` で「今週の進捗は？」と尋ねて、答えの出どころが正しいかを確かめてください。計算ノードの `python3` で `overseer.py` が動くこと（3.9 以上）も前提です。
+- 監督セッション（`agentrun overseer`）。疑似クラスタでは、parent のホームが計算ノードから見えない構成で、別プロジェクトの一括実行のセッションログ・会話・報告書を、3 種のエージェントのセッションから `agentrun-sessions` で読めること、セッションの終了でサービスが止まることを確かめました（エージェントは固定のテストデータ）。実際のクラスタでは、ユーザーに `agentrun shared set <作業領域の中のフォルダ>` を実行してもらい、いくつかのプロジェクトでセッションを使ったあと、`agentrun overseer` で「今週の進捗は？」と尋ねて、答えの出どころが正しいかを確かめてください。読み出しサービスは計算ノードの `python3`（3.9 以上）で動きます。srun はログインノードの `PATH` を引き継ぐので、ふつうはログインノードと同じ `python3` です。足りなければ起動時に版を表示して止まります（`SLURM_EXPORT_ENV=NONE` のサイトでは要確認）。
 
 - `/clear` のあとの会話を別ノートに分ける処理（`history_index.py`）。
 - 3 つのエージェントによる相互監査（cross-review）。
@@ -89,7 +91,7 @@
 このディレクトリ（`install.sh` があるディレクトリ）で実行します。
 
 ```bash
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # ユニットテスト（引き継ぎ時点で 347 件）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # ユニットテスト（引き継ぎ時点で 371 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
@@ -132,7 +134,9 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
-| `ca11f3c` の次 | **監督セッション**（`agentrun overseer`、`runtime/agentrun/overseer.py`）。全プロジェクトのセッションの記録を読んで「今週の進捗は？」などに答える対話セッション。共有フォルダ（`agentrun shared set DIR`、parent と計算ノードで同じパスに見える場所）にプロジェクトの一覧を置き、起動のたびに足す。記録は写さず、計算ノード上・コンテナの外の読み出しサービスが、聞かれたときに元の記録（セッションログ、CLI の会話記録、報告書）を読んで文字で返す。コンテナには `agentrun-sessions` コマンドとソケットだけを渡す。共有フォルダを設定しなければ何も変わらない。[USER_MANUAL.md の監督セッションの節](USER_MANUAL.md#overseer) |
+| `41c8098` の次 | **終わった確保ジョブのセッションをまとめて再開**（`agentrun hold resume`、`hold.py` の `resume_all`）。確保ジョブの時間切れや解放で途中で切れた対話セッションを、前と同じ条件の新しい確保ジョブの中で、それぞれ保存済みの設定で再開する。1 セッション 1 窓で tmux（セッション名 `agentrun-resume`、窓は「リポジトリ名-エージェント」）に並べる。ディスパッチャが 30 秒ごとに書く `sessions.json` と、`live/exit_code.txt` の時刻・値で対象を決め（どちらも共有ファイルシステムの時刻なので、ノード間の時計のずれに影響されない）、再開済みのもの（同じ `session_key` の新しい run があるもの、`resumed.json` にあるもの）は除く。同時実行はロックで防ぐ。一括実行は一覧に出すだけ。確保ジョブのフォルダを `~/.agentrun/hold-folders.txt` に記録する。[USER_MANUAL.md の確保ジョブの節](USER_MANUAL.md#hold) |
+| `41c8098` の次 | 引き継ぎ前の点検で直したもの。確保ジョブのディスパッチャが、`scontrol` の応答の遅れ（10 秒超）や不在でコメントの更新に失敗しても落ちないようにした（落ちると確保ジョブとその中の全セッションが終わる）。監督セッションの読み出しで、読めないプロジェクトのフォルダを飛ばし、会話の変換結果のキャッシュに上限を付け、計算ノードの `python3` が 3.9 未満なら起動時に止めるようにした。共有フォルダに書けなくても起動のたびのエラー表示を出さない。拡張のフォルダのパスのカンマ・コロンと、環境変数の値のカンマを `add` で断る（Apptainer の区切り文字）。 |
+| `41c8098` | **監督セッション**（`agentrun overseer`、`runtime/agentrun/overseer.py`）。全プロジェクトのセッションの記録を読んで「今週の進捗は？」などに答える対話セッション。共有フォルダ（`agentrun shared set DIR`、parent と計算ノードで同じパスに見える場所）にプロジェクトの一覧を置き、起動のたびに足す。記録は写さず、計算ノード上・コンテナの外の読み出しサービスが、聞かれたときに元の記録（セッションログ、CLI の会話記録、報告書）を読んで文字で返す。コンテナには `agentrun-sessions` コマンドとソケットだけを渡す。共有フォルダを設定しなければ何も変わらない。[USER_MANUAL.md の監督セッションの節](USER_MANUAL.md#overseer) |
 | `ca11f3c` | 対話セッションの step に `agentrun-<run 名>` の名前を付け、確保ジョブのコメント欄に載っているセッションの一覧を書く（30 秒ごと）。 |
 | `de3ffe2` の次 | **拡張**（`agentrun extension list/add/remove`、`runtime/agentrun/extensions.py`）。agentrun の外のツールを、フォルダの `agentrun-extension.json`（PATH・環境変数・フック・共通ルールに足す文）に従ってセッションに組み込む。最初の拡張は `my-env/agent-procwatch`（長時間のプロセスを `procwatch start` で起動・記録し、一括実行では終わるまで待たせる）。[USER_MANUAL.md の拡張の節](USER_MANUAL.md#拡張) |
 | `3a8058d`、`de3ffe2` | agentrun のノートに `host` と `host/<ID>` のタグを書く（FORMAT=8）。名前は `agentrun history host set david02`（ウィザードの会話履歴メニューからも可）で登録したものだけを使い、登録がなければ何も書かない。 |

@@ -23,6 +23,9 @@ Usage:
   agentrun hold start [--partition P] [--time T]  # hold the node: an idle job that takes the partition's whole node
   agentrun hold status | stop [JOBID] [--yes]    # the hold job and the sessions in it; stop releases the node
   agentrun hold cancel RUN_ID|RUN_DIR             # stop one session in the hold job (others keep running)
+  agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
+                                                  # after a hold job ended: a new one like it, and its cut-off
+                                                  # interactive sessions resumed with their settings, one tmux window each
   agentrun experiment|campaign [options] PROMPT  # prepare, or batch with --submit
   agentrun resume [RUN_ID|RUN_DIR] [run options] [--no-binds] [--fresh-config] [--overlap JOBID]
   agentrun resume --list
@@ -727,6 +730,7 @@ trap _agentrun_overseer_exit EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null || { printf '監督セッションの読み出しサービスには、計算ノードの python3（3.9 以上）が必要です（今の python3: %s）\\n' "\$(python3 -V 2>&1 || echo なし)" >&2; exit 1; }
 python3 $(printf '%q' "$ROOT_DIR/runtime/agentrun/overseer.py") serve "\$OVERSEER_DIR/sessions.sock" --shared $(printf '%q' "$shared") --skip $(printf '%q' "$(dirname "$run_dir")") </dev/null >>$(printf '%q' "$run_dir/live/overseer_reader.log") 2>&1 &
 OVERSEER_PID=\$!
 for _ in \$(seq 150); do
@@ -734,7 +738,7 @@ for _ in \$(seq 150); do
     kill -0 "\$OVERSEER_PID" 2>/dev/null || break
     sleep 0.2
 done
-[ -S "\$OVERSEER_DIR/sessions.sock" ] || { printf 'The overseer reader service did not start; see %s\\n' $(printf '%q' "$run_dir/live/overseer_reader.log") >&2; exit 1; }
+[ -S "\$OVERSEER_DIR/sessions.sock" ] || { printf '監督セッションの読み出しサービスが起動しませんでした（詳細: %s）\\n' $(printf '%q' "$run_dir/live/overseer_reader.log") >&2; exit 1; }
 EOF
 }
 
@@ -3179,14 +3183,14 @@ command_hold() {
     local action="${1:-status}"
     shift || true
     case "$action" in
-        start|status|stop) hold_tool "$action" "$@" ;;
+        start|status|stop|resume) hold_tool "$action" "$@" ;;
         cancel)
             [ "$#" -eq 1 ] || { printf 'hold cancel には止める run を 1 つ指定してください（RUN_ID か run ディレクトリ）\n' >&2; return 2; }
             local run="$1"
             [ -d "$run" ] || run="$(session_tool resolve "$PWD/.agent-runs" "$1")" || return $?
             hold_tool cancel "$run" ;;
         -h|--help) usage ;;
-        *) printf 'hold に知らないサブコマンドです: %s（start・status・stop・cancel）\n' "$action" >&2; return 2 ;;
+        *) printf 'hold に知らないサブコマンドです: %s（start・status・stop・cancel・resume）\n' "$action" >&2; return 2 ;;
     esac
 }
 
