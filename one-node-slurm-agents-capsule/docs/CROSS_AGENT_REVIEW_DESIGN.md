@@ -1,7 +1,7 @@
 # エージェント相互監査システムの設計
 
 状態：初期版を実装。ローカル検証を実施し、実コンテナ・実モデルの試験は未実施。作成・更新日：2026-10-20。対象：`my-env/one-node-slurm-agents-capsule`。
-本書は初期版の実装契約を記載する。利用方法と検証手順は[USER_MANUAL](USER_MANUAL.md#対話による相互監査)を参照する。独立したテスト実行と監査の必須化は後段の機能である。
+本書は初期版の実装契約を記載する。利用方法と検証手順は[USER_MANUAL](manual/cross-review.md#対話による相互監査)を参照する。独立したテスト実行と監査の必須化は後段の機能である。
 
 ## 採用する方針
 
@@ -309,7 +309,7 @@ MCP serverだけが切断した場合は共通runtimeを残してCLIからの再
 - `tests/test_cross_review.py`：両方向の会話継続、返答と再監査、snapshot、入力制限、既存出力契約、失敗時の扱い、制限撤廃と旧状態の移行、履歴exportとresumeの分離を検証する。
 - `tests/test_cross_review_mcp.py`：実際のMCP SDKでstdio接続し、MCPで開始した監査へCLIで回答する流れを、偽providerで検証する。
 - `tests/test_review_launch.py`：実際の監督processと偽installer・providerを使い、終了コード、回答待ちの保存、サービスをSIGKILLした場合の監査process回収を検証する。
-- 既存のランチャー・履歴・wizard等のテストと`agentrun validate`も実行する。実コンテナ・実モデルのsmoke testは、この作業環境にSlurm・Apptainer・SIFがないため未実施である。手順は[USER_MANUAL](USER_MANUAL.md#相互監査の検証)に記載する。
+- 既存のランチャー・履歴・wizard等のテストと`agentrun validate`も実行する。実コンテナ・実モデルのsmoke testは、この作業環境にSlurm・Apptainer・SIFがないため未実施である。手順は[USER_MANUAL](manual/cross-review.md#相互監査の検証)に記載する。
 
 ## 参照資料と互換性
 
