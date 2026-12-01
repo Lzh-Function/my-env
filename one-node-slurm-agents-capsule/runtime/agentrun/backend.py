@@ -26,6 +26,23 @@ NAMES = ("slurm", "local")
 CHOICES = NAMES + ("auto",)
 
 
+def folder(name: str) -> Path:
+    """runtime/backends/NAME: the backend's own files (backend.sh and its Python modules)."""
+    if name not in NAMES:
+        raise ValueError(f"知らない起動方法です: {name!r}")
+    return Path(__file__).resolve().parents[1] / "backends" / name
+
+
+def module(name: str, module_name: str):
+    """Import MODULE_NAME from runtime/backends/NAME (the core never imports backend code otherwise)."""
+    import importlib
+
+    path = str(folder(name))
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    return importlib.import_module(module_name)
+
+
 def config_path() -> Path:
     return Path.home() / ".agentrun" / "backend.json"
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small pieces several host-side helpers share: Slurm queries, the launch registry and file writes.
+"""Small pieces several host-side helpers share: bounded queries, the launch registry and file writes.
 
 Standard library only, so the launcher, the wizard tools and the container can all import it.
 """
@@ -60,8 +60,9 @@ def query(args, timeout=10, prefixes=("SQUEUE_",)):
 
 
 def squeue_running(fields):
-    """squeue output for the user's running jobs, in the given --format."""
-    return query(["squeue", "--noheader", "--user", str(os.getuid()), "--states=RUNNING", "--format=" + fields])
+    """The user's running Slurm jobs (moved to the Slurm backend's slurm_util; kept for importers)."""
+    import backend
+    return backend.module("slurm", "slurm_util").squeue_running(fields)
 
 
 def registry(store):

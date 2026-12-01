@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Archive conversations on the launcher host, including detached batch jobs."""
+"""Archive conversations on the launcher host, including detached batch jobs.
+
+The Slurm backend's part (sbatch, and asking squeue/sacct whether a job ended) lives in
+runtime/backends/slurm/slurm_history.py; the local backend archives its batch runs itself.
+"""
 
 import argparse
 import fcntl
@@ -7,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import socket
 import sqlite3
 import subprocess
@@ -15,7 +18,7 @@ import sys
 import time
 
 import sessions
-from common_util import local_state, slurm_env, slurm_query
+from common_util import local_state, slurm_query  # noqa: F401 - slurm_query: a bounded subprocess helper (tests use it here)
 from history_export import archive_key, atomic_text, export_run, history_root, json_text
 
 
@@ -37,39 +40,14 @@ def find_run(parent, run_id):
     return sessions.resolve(parent, run_id)
 
 
+def slurm_side():
+    """The Slurm backend's half of batch collection (submitting, asking the queue)."""
+    import backend
+    return backend.module("slurm", "slurm_history")
+
+
 def query_active(job_ref):
-    job, _, cluster = job_ref.partition(";")
-    if not re.fullmatch(r"[0-9]+", job) or (cluster and not re.fullmatch(r"[A-Za-z0-9_.-]+", cluster)):
-        raise ValueError("Invalid Slurm job ID")
-    args = ["squeue", "--noheader", "--jobs", job, "--states=all", "--format=%i|%T"]
-    if cluster:
-        args += ["--clusters", cluster]
-    env = slurm_env()
-    result = slurm_query(args, env=env)
-    if result.returncode:
-        # Some Slurm versions reject an ID once it leaves squeue. Accounting
-        # may still confirm completion; a failed query alone is never enough.
-        if shutil.which("sacct"):
-            accounting = ["sacct", "--noheader", "--parsable2", "--jobs", job, "--format=JobIDRaw,State"]
-            if cluster:
-                accounting += ["--clusters", cluster]
-            result2 = slurm_query(accounting, env=env)
-            terminal = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
-                        "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED"}
-            if result2.returncode == 0:
-                for line in result2.stdout.splitlines():
-                    fields = line.split("|")
-                    if len(fields) >= 2 and fields[0] == job and fields[1].strip() and fields[1].split()[0].rstrip("+") in terminal:
-                        return False
-        raise RuntimeError("squeue failed; job completion has not been established")
-    lines = result.stdout.strip().splitlines()
-    completed = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
-                 "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED"}
-    # --states=all keeps suspended jobs visible. Retained terminal records do
-    # not require waiting for MinJobAge or a working accounting database.
-    return any(not (line.split("|", 1)[0] == job and "|" in line
-                    and line.split("|", 1)[1].strip().rstrip("+") in completed)
-               for line in lines)
+    return slurm_side().query_active(job_ref)
 
 
 def watch(parent, run_id, poll_interval=5):
@@ -123,37 +101,8 @@ def watch(parent, run_id, poll_interval=5):
 
 
 def submit(run, hold=None):
-    """Keep sbatch asynchronous and detach only the host-side history collector.
-
-    With a hold job, the run is queued in it instead (the hold job starts it as a step).
-    """
-    if not shutil.which("squeue"):
-        raise ValueError("squeue is required for host-side batch history collection")
-    data = sessions.manifest(run)
-    control = control_path(run.parent, data["run_id"])
-    if hold:
-        import hold as hold_job  # only needed with a hold job
-
-        hold_job.enqueue(hold, run)
-        info = {"run_id": data["run_id"], "job_ref": hold, "hold": True, "origin_host": socket.gethostname(),
-                "submitted_at": time.time(), "status": "watching"}
-        start_collector(run, data, control, info)
-        return
-    try:
-        result = slurm_query(["sbatch", "--parsable", "--nodes=1", "--ntasks=1", str(run / "submit.sbatch")], timeout=30)
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("sbatch timed out; check the queue before retrying submission") from error
-    if result.stderr:
-        print(result.stderr, file=sys.stderr, end="")
-    if result.returncode:
-        raise RuntimeError(f"sbatch failed (exit {result.returncode})")
-    job_ref = result.stdout.strip()
-    if not re.fullmatch(r"[0-9]+(?:;[A-Za-z0-9_.-]+)?", job_ref):
-        raise ValueError("sbatch returned an unexpected job ID; check the queue before retrying")
-    info = {"run_id": data["run_id"], "job_ref": job_ref, "origin_host": socket.gethostname(),
-            "submitted_at": time.time(), "status": "watching"}
-    print(f"バッチジョブを投入しました: job {job_ref.split(';', 1)[0]}")
-    start_collector(run, data, control, info)
+    """Submit a prepared batch run with Slurm and detach the host-side collector (Slurm backend)."""
+    return slurm_side().submit(run, hold)
 
 
 def start_collector(run, data, control, info):

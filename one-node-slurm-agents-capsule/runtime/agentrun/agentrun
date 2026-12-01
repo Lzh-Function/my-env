@@ -754,14 +754,6 @@ command_overseer() {
     fi
 }
 
-overlap_tool() {
-    python3 "$ROOT_DIR/runtime/agentrun/overlap.py" "$@"
-}
-
-hold_tool() {
-    python3 "$ROOT_DIR/runtime/agentrun/hold.py" "$@"
-}
-
 template_tool() {
     python3 "$ROOT_DIR/runtime/agentrun/templates.py" "$@"
 }
@@ -1694,6 +1686,19 @@ command_validate() {
         runtime/agentrun/review_hook.py \
         runtime/agentrun/overlap.py \
         runtime/agentrun/hold.py \
+        runtime/agentrun/backend.py \
+        runtime/backends/slurm/backend.sh \
+        runtime/backends/slurm/hold.py \
+        runtime/backends/slurm/overlap.py \
+        runtime/backends/slurm/interactive-runner.py \
+        runtime/backends/slurm/slurm_util.py \
+        runtime/backends/slurm/slurm_history.py \
+        runtime/backends/slurm/ps.py \
+        runtime/backends/slurm/wizard.sh \
+        runtime/backends/local/backend.sh \
+        runtime/backends/local/local_session.py \
+        runtime/backends/local/ps.py \
+        runtime/backends/local/wizard.sh \
         runtime/agentrun/auth_sync.py \
         runtime/agentrun/agent-review \
         runtime/agentrun/agent_cli.py \
@@ -2733,21 +2738,6 @@ command_auth() {
         *)
             printf 'auth に知らないサブコマンドです: %s\n' "$subcmd" >&2; exit 2
             ;;
-    esac
-}
-
-command_hold() {
-    local action="${1:-status}"
-    shift || true
-    case "$action" in
-        start|status|stop|resume) hold_tool "$action" "$@" ;;
-        cancel)
-            [ "$#" -eq 1 ] || { printf 'hold cancel には止める run を 1 つ指定してください（RUN_ID か run ディレクトリ）\n' >&2; return 2; }
-            local run="$1"
-            [ -d "$run" ] || run="$(session_tool resolve "$PWD/.agent-runs" "$1")" || return $?
-            hold_tool cancel "$run" ;;
-        -h|--help) usage ;;
-        *) printf 'hold に知らないサブコマンドです: %s（start・status・stop・cancel・resume）\n' "$action" >&2; return 2 ;;
     esac
 }
 

@@ -133,6 +133,29 @@ dry_run_sbatch() {
     printf '\n'
 }
 
+overlap_tool() {
+    python3 "$ROOT_DIR/runtime/backends/slurm/overlap.py" "$@"
+}
+
+hold_tool() {
+    python3 "$ROOT_DIR/runtime/backends/slurm/hold.py" "$@"
+}
+
+command_hold() {
+    local action="${1:-status}"
+    shift || true
+    case "$action" in
+        start|status|stop|resume) hold_tool "$action" "$@" ;;
+        cancel)
+            [ "$#" -eq 1 ] || { printf 'hold cancel には止める run を 1 つ指定してください（RUN_ID か run ディレクトリ）\n' >&2; return 2; }
+            local run="$1"
+            [ -d "$run" ] || run="$(session_tool resolve "$PWD/.agent-runs" "$1")" || return $?
+            hold_tool cancel "$run" ;;
+        -h|--help) usage ;;
+        *) printf 'hold に知らないサブコマンドです: %s（start・status・stop・cancel・resume）\n' "$action" >&2; return 2 ;;
+    esac
+}
+
 # --- the backend interface ------------------------------------------------------
 
 backend_label() { printf 'Slurm（srun・sbatch で計算ノードに起動）\n'; }
@@ -223,7 +246,7 @@ backend_run_interactive() {
     interactive_srun_args "$mode" "$(basename "$run_dir")"
     note_hold_member "$run_dir"
     run_interactive_session "$run_dir" "$repo_abs" "srun ${SRUN_ARGS[*]}" \
-        python3 "$ROOT_DIR/runtime/agentrun/interactive-runner.py" "$run_dir" srun "${SRUN_ARGS[@]}" bash "$run_dir/apptainer_exec.sh"
+        python3 "$ROOT_DIR/runtime/backends/slurm/interactive-runner.py" "$run_dir" srun "${SRUN_ARGS[@]}" bash "$run_dir/apptainer_exec.sh"
 }
 
 # Start a prepared batch run; its conversation is archived when it ends.
@@ -320,3 +343,6 @@ backend_hold() { command_hold "$@"; }
 
 # agentrun stop RUN: the hold job's step (or queue entry) of one session.
 backend_stop() { hold_tool cancel "$1"; }
+
+# The wizard's steps that belong to this backend.
+source "$ROOT_DIR/runtime/backends/slurm/wizard.sh"

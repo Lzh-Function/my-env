@@ -14,7 +14,7 @@ os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the S
 
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('interactive_runner', ROOT / 'runtime/agentrun/interactive-runner.py')
+spec = importlib.util.spec_from_file_location('interactive_runner', ROOT / 'runtime/backends/slurm/interactive-runner.py')
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 

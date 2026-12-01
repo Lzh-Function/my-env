@@ -150,3 +150,6 @@ backend_hold() {
 }
 
 backend_stop() { python3 "$LOCAL_SESSION" stop "$1"; }
+
+# The wizard's steps that belong to this backend.
+source "$ROOT_DIR/runtime/backends/local/wizard.sh"

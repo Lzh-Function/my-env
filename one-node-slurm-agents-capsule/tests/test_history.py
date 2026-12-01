@@ -23,6 +23,7 @@ os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the S
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime/agentrun"))
 import history as collector
+slurm_collector = collector.slurm_side()  # sbatch and the queue: the Slurm backend's half
 import history_export
 import obsidian_note
 import sessions
@@ -1078,28 +1079,28 @@ class HistoryTests(unittest.TestCase):
         completed = subprocess.CompletedProcess([], 0, "", "")
         invalid = subprocess.CompletedProcess([], 1, "", "invalid job id")
         accounting = subprocess.CompletedProcess([], 0, "123|TIMEOUT\n123.batch|FAILED\n", "")
-        with patch.object(collector, "slurm_query", return_value=completed) as run:
-            self.assertFalse(collector.query_active("123;cluster"))
+        with patch.object(slurm_collector, "slurm_query", return_value=completed) as run:
+            self.assertFalse(slurm_collector.query_active("123;cluster"))
             self.assertIn("cluster", run.call_args.args[0])
-        with patch.object(collector, "slurm_query", side_effect=[invalid, accounting]), patch.object(collector.shutil, "which", return_value="/fake/sacct"):
-            self.assertFalse(collector.query_active("123"))
-        with patch.object(collector, "slurm_query", return_value=invalid), patch.object(collector.shutil, "which", return_value=None):
+        with patch.object(slurm_collector, "slurm_query", side_effect=[invalid, accounting]), patch.object(slurm_collector.shutil, "which", return_value="/fake/sacct"):
+            self.assertFalse(slurm_collector.query_active("123"))
+        with patch.object(slurm_collector, "slurm_query", return_value=invalid), patch.object(slurm_collector.shutil, "which", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "completion has not been established"):
-                collector.query_active("123")
+                slurm_collector.query_active("123")
 
     def test_host_queue_filters_cannot_hide_an_active_batch_job(self):
         active = subprocess.CompletedProcess([], 0, "123\n", "")
         with patch.dict(os.environ, SQUEUE_PARTITION="unrelated", SQUEUE_STATES="pending"), \
-             patch.object(collector, "slurm_query", return_value=active) as query:
-            self.assertTrue(collector.query_active("123"))
+             patch.object(slurm_collector, "slurm_query", return_value=active) as query:
+            self.assertTrue(slurm_collector.query_active("123"))
         env = query.call_args.kwargs["env"]
         self.assertFalse(any(key.startswith("SQUEUE_") for key in env))
         self.assertEqual(env["LC_ALL"], "C")
 
     def test_suspended_jobs_are_active_and_retained_terminal_jobs_are_complete(self):
         for state, active in (('SUSPENDED', True), ('COMPLETING', True), ('RUNNING', True), ('TIMEOUT', False), ('COMPLETED', False)):
-            with self.subTest(state=state), patch.object(collector, 'slurm_query', return_value=subprocess.CompletedProcess([], 0, '123|' + state + '\n', '')) as query:
-                self.assertEqual(collector.query_active('123'), active)
+            with self.subTest(state=state), patch.object(slurm_collector, 'slurm_query', return_value=subprocess.CompletedProcess([], 0, '123|' + state + '\n', '')) as query:
+                self.assertEqual(slurm_collector.query_active('123'), active)
                 self.assertIn('--states=all', query.call_args.args[0])
 
 
@@ -1131,17 +1132,17 @@ class HistoryTests(unittest.TestCase):
         self.codex()
         failure = subprocess.CompletedProcess([], 17, "", "submission failed")
         success = subprocess.CompletedProcess([], 0, "123\n", "")
-        with patch.object(collector.shutil, "which", return_value="/fake/squeue"), \
-             patch.object(collector, "slurm_query", return_value=failure), \
+        with patch.object(slurm_collector.shutil, "which", return_value="/fake/squeue"), \
+             patch.object(slurm_collector, "slurm_query", return_value=failure), \
              patch.object(collector.subprocess, "Popen") as start, contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "sbatch failed"):
-                collector.submit(self.run)
+                slurm_collector.submit(self.run)
             start.assert_not_called()
-        with patch.object(collector.shutil, "which", return_value="/fake/squeue"), \
-             patch.object(collector, "slurm_query", return_value=success), \
+        with patch.object(slurm_collector.shutil, "which", return_value="/fake/squeue"), \
+             patch.object(slurm_collector, "slurm_query", return_value=success), \
              patch.object(collector.subprocess, "Popen", side_effect=OSError("start failed")):
             with self.assertRaisesRegex(RuntimeError, "Job 123 was submitted"):
-                collector.submit(self.run)
+                slurm_collector.submit(self.run)
         control = collector.control_path(self.parent, self.data["run_id"])
         self.assertEqual(json.loads(control.read_text())["status"], "collector_start_failed")
         self.assertTrue(self.path.exists())

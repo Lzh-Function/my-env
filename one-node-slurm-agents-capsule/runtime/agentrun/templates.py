@@ -129,7 +129,7 @@ def summary(name, data):
 def describe(name, data):
     args = data["args"]
     lines = [f"テンプレート: {name}（保存 {data.get('saved_at', '?')}、元: {data.get('source', '?')}）",
-             f"  mode / agent / 起動: {data['mode']} / {data['agent']} / {'sbatch' if data['submit'] else '対話または準備のみ'}"]
+             f"  mode / agent / 起動: {data['mode']} / {data['agent']} / {'バッチ（--submit）' if data['submit'] else '対話または準備のみ'}"]
     i = 0
     while i < len(args):
         if args[i] in VALUE_OPTIONS:
