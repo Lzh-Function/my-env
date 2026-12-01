@@ -67,8 +67,9 @@ agent-review run --request-id <request-id> --one-shot --wait --kind code --brief
 
 agent-review status <review-id>
 agent-review events <review-id> --after <sequence> --wait-seconds 20
-agent-review reply <review-id> --request-id <request-id> --reply-to <message-id> \
+agent-review reply <review-id> --request-id <request-id> [--reply-to <message-id>] \
   --message-file /runs/artifacts/review-answer.json
+agent-review wait <review-id>...
 agent-review recheck <review-id> --request-id <request-id> \
   --response /runs/artifacts/review-response.json
 agent-review cancel <review-id> --request-id <request-id>

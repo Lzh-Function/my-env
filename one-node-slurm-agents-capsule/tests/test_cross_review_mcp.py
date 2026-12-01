@@ -12,10 +12,9 @@ import unittest
 import test_cross_review as fixtures
 
 
-@unittest.skipUnless(
-    importlib.util.find_spec("mcp"), "Run with uv --with mcp==1.26.0 for real MCP tests"
-)
-class MCPReviewTests(unittest.TestCase):
+class ServiceTests(unittest.TestCase):
+    """A real review service on a socket, with fake provider processes."""
+
     def setUp(self):
         self.fixture = fixtures.CrossReviewTests(
             "test_idempotency_and_stale_question_rejection"
@@ -65,6 +64,27 @@ class MCPReviewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+
+class CLIReviewTests(ServiceTests):
+    def test_the_cli_waits_and_answers_without_message_ids_or_files(self):
+        started = self.cli("run", "--request-id", "start", "--brief", str(self.fixture.brief), "--reviewers", "codex")
+        ident = started["review_id"]
+        waiting = self.cli("wait", ident, "--timeout", "25")[0]
+        self.assertEqual(waiting["status"], "waiting_reply", waiting)
+        self.assertEqual([q["question_id"] for q in waiting["question"]["questions"]], ["q1"])
+        self.assertIn("agent-review reply " + ident, waiting["next"])
+        answered = self.cli("reply", ident, "--request-id", "answer", "--wait",
+                            "--message", '{"answers":[{"question_id":"q1","answer":"subject-wise"}]}')
+        self.assertEqual(answered["status"], "success", answered)
+        done = self.cli("wait", ident)[0]
+        self.assertEqual(done["status"], "success")
+        self.assertIn("agent-review recheck " + ident, done["next"])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("mcp"), "Run with uv --with mcp==1.26.0 for real MCP tests"
+)
+class MCPReviewTests(ServiceTests):
     def test_real_stdio_mcp_and_cli_share_one_conversation(self):
         async def scenario():
             from mcp import ClientSession, StdioServerParameters

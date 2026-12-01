@@ -13,8 +13,9 @@ import unicodedata
 TERMINAL = {"success", "failed", "cancelled", "timeout"}
 # 新しいラウンドは reviews/<thread>/<review> に置かれる。状態ファイルの値はこの形だけを信用する。
 DIRECTORY = re.compile(r"thread-[0-9a-f]+/review-[0-9a-f]+")
-# これらの失敗は、同じラウンドがreview_retryで再開されうる。
-RETRYABLE = {"invalid_model", "authentication", "missing_authentication", "rate_limit"}
+# これらの失敗（と時間切れ）は、同じラウンドがreview_retryで再開されうる。review.py の RETRYABLE_FAILURES と同じ。
+RETRYABLE = {"invalid_model", "authentication", "missing_authentication", "rate_limit",
+             "provider_failed", "input_reader_unavailable", "timeout"}
 # 監査担当の出力は信頼できないため、端末を操作できる制御文字を表示前に除く。
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -59,7 +60,7 @@ def activity(thread):
     status = latest.get("status")
     if status not in TERMINAL:
         return "進行中（回答待ち）" if status == "waiting_reply" else "進行中"
-    if status == "failed" and latest.get("error_kind") in RETRYABLE:
+    if status in ("failed", "timeout") and latest.get("error_kind") in RETRYABLE:
         return "再試行待ち"
     return "終了"
 

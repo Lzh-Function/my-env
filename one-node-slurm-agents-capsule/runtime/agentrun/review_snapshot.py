@@ -487,30 +487,44 @@ def current(manifest, roots):
     return True
 
 
-def supplement(paths, repo, run, destination):
-    entries = []
+def plan_supplement(paths, repo, run, destination):
+    """Read the files a reply includes and check them, writing nothing: [(entry, content)].
+
+    A rejected reply must leave no copies behind, so the caller writes them (write_supplement)
+    only after every other check has passed.
+    """
+    planned = []
     roots = (repo, run / "artifacts", run / "reviews")
     for name in paths:
         path = Path(name) if Path(name).is_absolute() else repo / name
+        if path.is_dir():
+            raise ValueError(f"include takes files, not folders: {name}; name the files inside it")
         content = read_file(path, roots)
-        if sum(e["size"] for e in entries) + len(content) > MAX_TOTAL:
+        if sum(e["size"] for e, _ in planned) + len(content) > MAX_TOTAL:
             raise ValueError("Additional evidence exceeds size limit")
         target = "supplements/" + digest(str(path).encode())[:12] + "-" + path.name
         output = destination / target
-        output.parent.mkdir(parents=True, exist_ok=True)
         if output.exists() and digest(output.read_bytes()) != digest(content):
             raise ValueError("Additional evidence changed; start another round")
+        planned.append(({"original": str(path), "path": target, "size": len(content),
+                         "sha256": digest(content)}, content))
+    return planned
+
+
+def write_supplement(planned, destination):
+    """Write planned copies read-only; a copy already there with the same bytes is kept."""
+    for entry, content in planned:
+        output = destination / entry["path"]
+        if output.exists() and digest(output.read_bytes()) == entry["sha256"]:
+            continue
+        output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(content)
         output.chmod(0o444)
-        entries.append(
-            {
-                "original": str(path),
-                "path": target,
-                "size": len(content),
-                "sha256": digest(content),
-            }
-        )
-    return entries
+    return [entry for entry, _ in planned]
+
+
+def supplement(paths, repo, run, destination):
+    return write_supplement(plan_supplement(paths, repo, run, destination), destination)
 
 
 def compare_snapshots(previous, current_manifest, old_input, new_input):

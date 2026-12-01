@@ -68,24 +68,34 @@ def review_models(reviewers: list[str] | None = None, refresh: bool = False) -> 
 
 
 @mcp.tool()
-def review_reply(review_id: str, request_id: str, reply_to: str, message: dict) -> dict:
-    """Answer the pending questions. Minimal message: {"answers":[{"question_id":"q1","answer":"..."}]}. Optional: each answer's "evidence" (snapshot paths from manifest.json), "include" (extra original files to capture) and "questions" (your own questions); omitted lists are empty. Answer every question ID exactly once. A rejected call changed nothing: fix it and call again."""
-    return client.call(
-        "reply",
-        {
-            "review_id": review_id,
-            "request_id": request_id,
-            "reply_to": reply_to,
-            "message": message,
-        },
-    )
+def review_reply(
+    review_id: str,
+    request_id: str,
+    message: Annotated[dict | list | str | None, Field(
+        description='{"answers":[{"question_id":"q1","answer":"..."}]}; the answers list alone also works.')] = None,
+    reply_to: Annotated[str | None, Field(
+        description="The waiting question's message_id; may be left out (a review waits on one question).")] = None,
+    answers: Annotated[list | str | None, Field(description="The answers, instead of message.")] = None,
+    include: list[str] | None = None,
+    questions: list | None = None,
+    message_id: str | None = None,
+) -> dict:
+    """Answer the pending questions. Minimal: message={"answers":[{"question_id":"q1","answer":"..."}]} (or answers=[...]). Optional: each answer's "evidence" (files from the snapshot; an original path or a path in the repository also works), "include" (extra original files to capture; files, not folders) and "questions" (your own questions). Answer every question ID exactly once. A rejected call changed nothing: fix it and call again."""
+    params = {"review_id": review_id, "request_id": request_id}
+    for key, value in (("message", message), ("reply_to", reply_to), ("answers", answers),
+                       ("include", include), ("questions", questions), ("message_id", message_id)):
+        if value is not None:
+            params[key] = value
+    return client.call("reply", params)
 
 
 @mcp.tool()
 def review_recheck(
     review_id: str,
     request_id: str,
-    response: dict,
+    response: Annotated[dict | list | str | None, Field(
+        description='{"responses":[{"finding_id":"f1","action":"fixed|disputed|deferred","reason":"..."}]}; '
+                    "the list alone also works; leave it out when the round had no findings.")] = None,
     brief: Annotated[str | None, Field(
         description="Optional new brief FILE PATH, e.g. for the next task reviewed in the same conversation.")] = None,
     base: str | None = None,
@@ -94,11 +104,13 @@ def review_recheck(
     model: str | None = None,
     effort: str | None = None,
     model_source: str | None = None,
+    responses: Annotated[list | str | None, Field(description="The responses list, instead of response.")] = None,
 ) -> dict:
-    """Start the next round after fixes/rebuttal, or ask the same reviewer about new work with a new brief/include. response: {"responses":[{"finding_id":"f1","action":"fixed|disputed|deferred","reason":"..."}]} with one entry per previous finding; "evidence" (snapshot paths) is optional. model/effort default to the previous round's choice. A rejected call changed nothing: fix it and call again."""
-    params = {"review_id": review_id, "request_id": request_id, "response": response}
-    for key, value in (("brief", brief), ("base", base), ("include", include), ("exclude", exclude),
-                       ("model", model), ("effort", effort), ("model_source", model_source)):
+    """Start the next round after fixes/rebuttal, or ask the same reviewer about new work with a new brief/include. Respond once to each finding in this round's result (not earlier rounds'): {"responses":[{"finding_id":"f1","action":"fixed|disputed|deferred","reason":"..."}]}; "evidence" is optional. model/effort default to the previous round's choice. A rejected call changed nothing: fix it and call again."""
+    params = {"review_id": review_id, "request_id": request_id}
+    for key, value in (("response", response), ("responses", responses), ("brief", brief), ("base", base),
+                       ("include", include), ("exclude", exclude), ("model", model), ("effort", effort),
+                       ("model_source", model_source)):
         if value is not None:
             params[key] = value
     return client.call("recheck", params)

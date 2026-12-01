@@ -1250,17 +1250,20 @@ CLI と MCP は同じ監査状態を扱います。CLI では、コンテナ内�
 ```bash
 agent-review run --request-id initial-review --kind research \
   --brief /runs/artifacts/review-brief.md --include /runs/artifacts/metrics.json
-agent-review events REVIEW_ID --after 0 --wait-seconds 20
-agent-review reply REVIEW_ID --request-id answer-1 --reply-to MESSAGE_ID \
-  --message-file /runs/artifacts/review-answer.json
+agent-review wait REVIEW_ID          # 質問が来るか終わるまで待ち、短い要約と次の操作を表示
+agent-review events REVIEW_ID --after 0
+agent-review reply REVIEW_ID --request-id answer-1 \
+  --message '{"answers":[{"question_id":"q1","answer":"..."}]}' --wait
 agent-review recheck REVIEW_ID --request-id recheck-1 \
-  --response /runs/artifacts/review-response.json
+  --response /runs/artifacts/review-response.json --wait
 agent-review status REVIEW_ID
 ```
 
+回答と応答は、ファイル（`--message-file`・`--response`）でも、その場の JSON（`--message`・`--response-json`）でも渡せます。`--reply-to`（質問の `message_id`）は省略でき、そのとき待っている質問への回答になります。指摘のなかったラウンドの再監査では、応答を省略できます。`events` は既定で新しい出来事を最大 20 秒待ちます（MCP と同じ）。
+
 `--brief` / MCP の `brief` は、本文ではなく既存の UTF-8 ファイルのパスです。本文を渡した場合、存在しないパス、空ファイル、文字コードやサイズの不適合は、レビュワー起動前に検証して理由を返します。
 
-イベント取得で返された `cursor` を、次回の `--after` に指定します。新しい操作には新しい `request_id` を使い、同じ操作を再送する場合だけ同じ ID を使います。形式や中身の誤りで弾かれた操作は記録に残らないので、直して同じ ID のまま送り直せます。エラーには、どの項目（例: `message.answers[0]: missing field(s) answer`）やどの ID・パスが悪いかが入ります。回答（`review_reply`）で必須なのは `answers` の `question_id` と `answer` だけで、`evidence`・`include`・`questions` は省略できます。再監査（`review_recheck`）の各応答の `evidence` も省略できます。MCP で開始した監査に CLI で回答することもできます。MCP の接続が切れても、実行管理サービスが動いていれば CLI から同じ会話を続けられます。
+イベント取得で返された `cursor` を、次回の `--after` に指定します。新しい操作には新しい `request_id` を使い、同じ操作を再送する場合だけ同じ ID を使います。形式や中身の誤りで弾かれた操作は記録に残らないので、直して同じ ID のまま送り直せます。エラーには、どの項目（例: `message.answers[0]: missing field(s) answer`）やどの ID・パスが悪いかが入ります。回答（`review_reply`）で必須なのは `answers` の `question_id` と `answer` だけで、`evidence`・`include`・`questions` は省略できます。`evidence` には、スナップショット内のパス（`source/train.py`）のほか、元のパスやリポジトリ内のパス（`train.py`）、同じ回答の `include` に書いたパスも使えます。`include` にはファイルを指定します（フォルダは指定できません）。弾かれた回答の `include` は取り込まれずに残らないので、同じファイルをそのまま付け直せます。再監査（`review_recheck`）の各応答の `evidence` も省略できます。MCP で開始した監査に CLI で回答することもできます。MCP の接続が切れても、実行管理サービスが動いていれば CLI から同じ会話を続けられます。
 
 回答ファイルの例です。`evidence` には、進行中のラウンドの `/runs/reviews/workspace/<監査担当>/manifest.json` に記録されたコピー内の相対パスを指定します。新しい証拠を追加する場合は、`include` に元のファイルを明示します。取得したパスとハッシュは、追加の取得対象一覧に記録します。
 

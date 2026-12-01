@@ -28,7 +28,8 @@ from review_snapshot import (
     current,
     digest,
     git,
-    supplement,
+    plan_supplement,
+    write_supplement,
 )
 
 TERMINAL = {"success", "failed", "cancelled", "timeout"}
@@ -221,6 +222,47 @@ def response_defaults(response):
     return response
 
 
+def json_value(value):
+    """Agents sometimes send an object or a list as JSON text; read it as the value it spells."""
+    if isinstance(value, str) and value.strip()[:1] in ("{", "["):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def reply_message(params):
+    """The reply's message from the forms agents use: message={...}, message as JSON text, a bare
+    list of answers, or answers/include/questions passed next to it."""
+    message = json_value(params.pop("message", None))
+    if isinstance(message, list):
+        message = {"answers": message}
+    if message is None:
+        message = {}
+    if isinstance(message, dict):
+        for key in ("answers", "include", "questions"):
+            if key in params and key not in message:
+                message[key] = params.pop(key)
+            if key in message:
+                message[key] = json_value(message[key])
+    return message
+
+
+def recheck_response(params):
+    """The recheck's response: response={"responses": [...]}, the list itself, JSON text, or
+    responses=[...] next to it. No findings to answer needs no response at all."""
+    response = json_value(params.pop("response", None))
+    responses = json_value(params.pop("responses", None))
+    if isinstance(response, list):
+        response = {"responses": response}
+    if response is None:
+        response = {"responses": [] if responses is None else responses}
+    if isinstance(response, dict) and "responses" in response:
+        response["responses"] = json_value(response["responses"])
+    return response
+
+
 def load(path):
     return json.loads(Path(path).read_text())
 
@@ -246,6 +288,7 @@ class Reviews:
         self.root.mkdir(parents=True, exist_ok=True)
         cleanup_recorded_processes(self.root)
         self.lock = threading.RLock()
+        self.local = threading.local()  # per-request memo of input checks (inputs_current)
         self.changed = threading.Condition(self.lock)
         self.rounds, self.threads, self.requests, self.jobs, self.peers = (
             {},
@@ -360,37 +403,41 @@ class Reviews:
             "timeout",
         ):
             return "incomplete"
-        roots = (self.repo, self.run / "artifacts", self.run / "reviews")
-        if not current(state["manifest"], roots) or not current(
-            {"files": state.get("supplements", [])}, roots
-        ):
-            return "stale"
-        directory = self.input_dir(state)
-        for entry in state["manifest"]["files"] + state.get("supplements", []):
-            if entry.get("path"):
-                try:
-                    if (
-                        digest((directory / entry["path"]).read_bytes())
-                        != entry["sha256"]
-                    ):
-                        return "stale"
-                except OSError:
-                    return "stale"
-        for name, expected in state.get("context_files", {}).items():
-            try:
-                if digest((directory / name).read_bytes()) != expected:
-                    return "stale"
-            except OSError:
-                return "stale"
-        try:
-            if (
-                digest((directory / "diff.patch").read_bytes())
-                != state["manifest"]["patch_sha256"]
-            ):
-                return "stale"
-        except OSError:
+        if not self.inputs_current(state):
             return "stale"
         return "valid" if state.get("coverage") == "complete" else "incomplete"
+
+    def inputs_current(self, state):
+        """Whether the originals and the round's input copies still match what was captured.
+
+        Git and hashing every file is slow on a big snapshot, and one request may persist a round
+        several times: within one request (one thread) each set of inputs is checked once.
+        """
+        memo = getattr(self.local, "inputs", None)
+        key = (state["review_id"], len(state.get("supplements", [])), canonical(state.get("context_files", {})))
+        if memo is not None and key in memo:
+            return memo[key]
+        value = self.check_inputs(state)
+        if memo is not None:
+            memo[key] = value
+        return value
+
+    def check_inputs(self, state):
+        roots = (self.repo, self.run / "artifacts", self.run / "reviews")
+        if not current(state["manifest"], roots) or not current({"files": state.get("supplements", [])}, roots):
+            return False
+        directory = self.input_dir(state)
+        expected = [(entry["path"], entry["sha256"])
+                    for entry in state["manifest"]["files"] + state.get("supplements", []) if entry.get("path")]
+        expected += list(state.get("context_files", {}).items())
+        expected.append(("diff.patch", state["manifest"]["patch_sha256"]))
+        for name, sha256 in expected:
+            try:
+                if digest((directory / name).read_bytes()) != sha256:
+                    return False
+            except OSError:
+                return False
+        return True
 
     def event(
         self,
@@ -439,6 +486,13 @@ class Reviews:
         return value
 
     def call(self, action, params):
+        self.local.inputs = {}
+        try:
+            return self.handle(action, params)
+        finally:
+            self.local.inputs = None
+
+    def handle(self, action, params):
         params = {key: value for key, value in params.items() if value is not None}
         if action == "run":
             for key, default in (
@@ -474,6 +528,7 @@ class Reviews:
                     if remaining <= 0:
                         break
                     self.changed.wait(remaining)
+                self.local.inputs = {}  # files may have changed during the wait
                 path = self.round_dir(state) / "events.jsonl"
                 records = (
                     [json.loads(line) for line in path.read_text().splitlines()]
@@ -486,9 +541,20 @@ class Reviews:
                 )
             if action not in ("run", "reply", "recheck", "retry", "cancel", "extend"):
                 raise ValueError("Unknown review operation")
+            if action == "reply":
+                # The waiting_reply event calls it message_id; a round has one pending question.
+                if "message_id" in params:
+                    params.setdefault("reply_to", params.pop("message_id"))
+                params["message"] = reply_message(params)
+                pending = self.rounds.get(params.get("review_id"), {})
+                if "reply_to" not in params and pending.get("status") == "waiting_reply" and pending.get("question"):
+                    params["reply_to"] = pending["question"]["message_id"]
+            elif action == "recheck":
+                params["response"] = recheck_response(params)
             ident = params.get("request_id", "")
             if not isinstance(ident, str) or not IDENT.fullmatch(ident):
-                raise ValueError("A safe request_id is required")
+                raise ValueError("request_id is required: 1-128 letters, digits, _ or -, starting with a letter "
+                                 "or digit (e.g. reply-2); use a new one for each new request")
             fingerprint = digest(canonical({"action": action, "params": params}))
             if ident in self.requests:
                 previous = self.requests[ident]
@@ -498,8 +564,9 @@ class Reviews:
                     )
                 if previous["result"] is None:
                     raise ValueError(
-                        "Request was recorded but completion is uncertain; inspect state before continuing"
-                    )
+                        "Request " + ident + " was recorded but did not finish; check review_status for "
+                        + str(params.get("review_id", "the review")) + " and, if nothing changed, "
+                        "send the request again with a new request_id")
                 return previous["result"]
             if action == "retry":
                 state = self.get(params["review_id"])
@@ -542,7 +609,7 @@ class Reviews:
                         if (not isinstance(selected, list) or not selected
                                 or any(not isinstance(p, str) or p not in PROVIDERS
                                        or p == self.config["primary_agent"] for p in selected)):
-                            raise ValueError("reviewers must name other providers: codex, claude, antigravity")
+                            raise ValueError(self.other_providers())
                         selected = list(dict.fromkeys(selected))
                         for provider in selected:
                             self.require_available(provider)
@@ -573,14 +640,14 @@ class Reviews:
                 elif action == "recheck":
                     old = self.get(params["review_id"])
                     if old["status"] not in TERMINAL:
-                        raise ValueError("Previous round is still active")
+                        raise ValueError(self.not_finished(old))
                     response = response_defaults(params.get("response", {}))
                     validate(response, RESPONSE_SCHEMA, "response")
                     findings = old.get("result", {}).get("findings", [])
                     if len(response["responses"]) != len(findings) or {
                         r["finding_id"] for r in response["responses"]
                     } != {f["finding_id"] for f in findings}:
-                        raise ValueError("Respond to every previous finding exactly once: expected "
+                        raise ValueError("Respond once to each finding of this round (the findings in its result): expected "
                                          + json.dumps([f["finding_id"] for f in findings]) + ", got "
                                          + json.dumps([r["finding_id"] for r in response["responses"]]))
                     result = self.start(
@@ -610,11 +677,13 @@ class Reviews:
                     )
                 elif action == "reply":
                     state = self.get(params["review_id"])
-                    if (
-                        state["status"] != "waiting_reply"
-                        or params.get("reply_to") != state["question"]["message_id"]
-                    ):
-                        raise ValueError("No matching unanswered question")
+                    if state["status"] != "waiting_reply":
+                        raise ValueError("No question is waiting for an answer: the review is " + state["status"]
+                                         + (" (wait with review_events)" if state["status"] in ("prepared", "running")
+                                            else ""))
+                    if params.get("reply_to") != state["question"]["message_id"]:
+                        raise ValueError("reply_to must be the waiting question's message_id: "
+                                         + state["question"]["message_id"] + " (or leave reply_to out)")
                     answer = reply_defaults(params.get("message", {}))
                     validate(answer, ANSWER_SCHEMA)
                     expected = {
@@ -627,29 +696,41 @@ class Reviews:
                         raise ValueError("Answer every outstanding question exactly once: expected "
                                          + json.dumps(sorted(expected)) + ", got "
                                          + json.dumps([a["question_id"] for a in answer["answers"]]))
-                    additions = supplement(
-                        answer["include"],
-                        self.repo,
-                        self.run,
-                        self.input_dir(state),
-                    )
+                    planned = plan_supplement(answer["include"], self.repo, self.run, self.input_dir(state))
+                    additions = [entry for entry, _ in planned]
                     combined = state["supplements"] + additions
                     allowed = {
                         e["path"]
                         for e in state["manifest"]["files"] + combined
                         if e.get("path")
                     }
+                    # Evidence may also name a file as the worker knows it: its original path, its
+                    # path in the repository, or the name it was included under in this reply.
+                    aliases = {}
+                    for entry in state["manifest"]["files"] + combined:
+                        if entry.get("path") and entry.get("original"):
+                            original = Path(entry["original"])
+                            aliases[str(original)] = entry["path"]
+                            if original.is_relative_to(self.repo):
+                                aliases[str(original.relative_to(self.repo))] = entry["path"]
+                    for name, (entry, _) in zip(answer["include"], planned):
+                        aliases[name] = entry["path"]
+                    for item in answer["answers"]:
+                        item["evidence"] = [p if p in allowed else aliases.get(p, p) for p in item["evidence"]]
                     if any(
                         p not in allowed for a in answer["answers"] for p in a["evidence"]
                     ):
                         unknown = sorted({p for a in answer["answers"] for p in a["evidence"] if p not in allowed})
-                        raise ValueError("Answer evidence must be snapshot paths listed in manifest.json (or added with "
-                                         "include); unknown: " + json.dumps(unknown))
-                    if (
-                        sum(e.get("size", 0) for e in state["manifest"]["files"] + combined)
-                        > 32 * 1024 * 1024
-                    ):
-                        raise ValueError("Total additional evidence exceeds size limit")
+                        raise ValueError("Answer evidence must name files in this review's snapshot (or in this "
+                                         "reply's include): unknown " + json.dumps(unknown) + "; for example "
+                                         + json.dumps(sorted(allowed)[:5]))
+                    total = sum(e.get("size", 0) for e in state["manifest"]["files"] + combined)
+                    if total > 32 * 1024 * 1024:
+                        biggest = sorted(additions, key=lambda e: -e["size"])[:3]
+                        raise ValueError(f"Total evidence would be {total // 1024} KiB, over the 32768 KiB limit "
+                                         "(the snapshot counts too); largest included: "
+                                         + ", ".join(f"{e['original']} ({e['size'] // 1024} KiB)" for e in biggest))
+                    write_supplement(planned, self.input_dir(state))
                     state["supplements"] = combined
                     atomic_json(
                         self.input_dir(state) / "supplements/manifest.json",
@@ -693,13 +774,32 @@ class Reviews:
 
     def get(self, ident):
         if ident not in self.rounds:
-            raise ValueError("Unknown review ID")
+            known = sorted(self.rounds.values(), key=lambda r: r.get("created_at") or 0)[-5:]
+            raise ValueError("Unknown review ID " + json.dumps(ident) + "; reviews in this run: "
+                             + (", ".join(f"{r['review_id']} ({r['provider']}, {r['status']})" for r in known)
+                                or "none"))
         return self.rounds[ident]
+
+    def other_providers(self):
+        primary = self.config["primary_agent"]
+        return ("reviewers must be other providers than this session's own (" + primary + "): "
+                + ", ".join(p for p in PROVIDERS if p != primary) + "; a session cannot review itself")
+
+    @staticmethod
+    def not_finished(state):
+        """Why a round that has not ended cannot be followed by another, and what to do instead."""
+        what = {"waiting_reply": "it is waiting for your answer (review_reply)",
+                "prepared": "it is starting (wait with review_events)",
+                "running": "the reviewer is still working (wait with review_events)"}
+        return ("Round " + state["review_id"] + " has not ended: "
+                + what.get(state["status"], state["status"]) + "; or cancel it with review_cancel")
 
     def require_available(self, provider):
         # One conversation per reviewer provider; different providers may run together.
-        if any(r["provider"] == provider and r["status"] not in TERMINAL for r in self.rounds.values()):
-            raise ValueError("Another review is active for " + provider)
+        active = [r for r in self.rounds.values() if r["provider"] == provider and r["status"] not in TERMINAL]
+        if active:
+            raise ValueError("Another review is active for " + provider + ": " + active[0]["review_id"]
+                             + " (" + active[0]["status"] + "); continue it, or cancel it with review_cancel")
         if any(self.rounds[ident]["provider"] == provider and job.is_alive()
                for ident, (job, _) in self.jobs.items()):
             raise ValueError("Previous reviewer is still stopping: " + provider)
@@ -708,7 +808,7 @@ class Reviews:
         params = dict(params)
         provider = params.get("reviewer", DEFAULT_REVIEWER[self.config["primary_agent"]])
         if provider not in PROVIDERS or provider == self.config["primary_agent"]:
-            raise ValueError("Choose a reviewer other than the worker provider")
+            raise ValueError(self.other_providers())
         self.require_available(provider)
         params["reviewer"] = provider
         # Selections are per round; a recheck defaults to the previous round's choice.
@@ -863,7 +963,7 @@ class Reviews:
         selected = params.get("reviewers") or [p for p in PROVIDERS if p != primary]
         if (not isinstance(selected, list)
                 or any(not isinstance(p, str) or p not in PROVIDERS or p == primary for p in selected)):
-            raise ValueError("reviewers must name other providers: codex, claude, antigravity")
+            raise ValueError(self.other_providers())
         if not isinstance(params.get("refresh", False), bool):
             raise ValueError("refresh must be a boolean")  # noqa: TRY004 -- invalid wire-schema values
         results = []

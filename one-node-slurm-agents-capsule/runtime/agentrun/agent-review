@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 
@@ -43,6 +44,38 @@ def provider_values(values):
     return result or None
 
 
+NEXT = {
+    "waiting_reply": "answer: agent-review reply REVIEW_ID --request-id NEW_ID --message '{\"answers\":[...]}'",
+    "success": "read the findings; after fixing: agent-review recheck REVIEW_ID --request-id NEW_ID "
+                 "--response-json '{\"responses\":[...]}' (no findings: leave out --response-json)",
+    "failed": "see error and recovery; agent-review retry REVIEW_ID --request-id NEW_ID when recovery says so",
+    "timeout": "agent-review retry REVIEW_ID --request-id NEW_ID",
+}
+
+
+def summary(state):
+    """The few fields a waiting worker needs, and what to do next."""
+    keys = ("review_id", "provider", "status", "verdict", "applicability", "error", "error_kind", "recovery",
+            "findings_path", "report_path", "cursor")
+    short = {key: state.get(key) for key in keys if state.get(key) is not None}
+    question = state.get("question")
+    if question:
+        short["question"] = {"message_id": question.get("message_id"),
+                             "questions": (question.get("payload") or {}).get("questions")}
+    if state.get("status") in NEXT:
+        short["next"] = NEXT[state["status"]].replace("REVIEW_ID", state.get("review_id", "REVIEW_ID"))
+    return short
+
+
+def wait_for(ident, deadline):
+    """Block until the review needs the worker (a question) or ends; events wait at most 20 s per call."""
+    state = call("status", {"review_id": ident})
+    while state["status"] in ("prepared", "running") and time.monotonic() < deadline:
+        state = call("events", {"review_id": ident, "after": state["cursor"],
+                                "wait_seconds": max(1, min(20, deadline - time.monotonic()))})
+    return state
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -50,6 +83,9 @@ def main():
     models = sub.add_parser("models", help="List models the reviewer CLI currently offers")
     models.add_argument("--reviewers", "--reviewer", help="Reviewer names, comma-separated (default: all others)")
     models.add_argument("--refresh", action="store_true", help="Ignore the 10-minute cache")
+    waiting = sub.add_parser("wait", help="Wait until reviews ask a question or end; print a short summary")
+    waiting.add_argument("review_ids", nargs="+")
+    waiting.add_argument("--timeout", type=float, default=1800, help="Seconds to wait at most (default 1800)")
     for action in ("run", "reply", "recheck", "retry", "status", "events", "cancel", "extend"):
         p = sub.add_parser(action)
         if action != "run":
@@ -67,7 +103,7 @@ def main():
         if action in ("run", "recheck", "retry"):
             p.add_argument("--model-source", choices=("user", "agent"),
                            help="user only when the user explicitly named the model or effort")
-        if action == "retry":
+        if action in ("retry", "reply"):
             p.add_argument("--wait", action="store_true")
         if action in ("run", "recheck"):
             p.add_argument("--brief", help="Path to an existing UTF-8 brief file, not inline text")
@@ -79,13 +115,15 @@ def main():
             p.add_argument("--kind", choices=("code", "research"), default="research")
             p.add_argument("--one-shot", action="store_true")
         elif action == "reply":
-            p.add_argument("--reply-to", required=True)
-            p.add_argument("--message-file", type=Path, required=True)
+            p.add_argument("--reply-to", help="The waiting question's message_id (default: the waiting question)")
+            p.add_argument("--message-file", type=Path, help='JSON file: {"answers":[...]}')
+            p.add_argument("--message", dest="message_json", help="The same JSON, given inline")
         elif action == "recheck":
-            p.add_argument("--response", type=Path, required=True)
+            p.add_argument("--response", type=Path, help='JSON file: {"responses":[...]}; omit when there were no findings')
+            p.add_argument("--response-json", help="The same JSON, given inline")
         elif action == "events":
             p.add_argument("--after", type=int, default=0)
-            p.add_argument("--wait-seconds", type=float, default=0)
+            p.add_argument("--wait-seconds", type=float, default=20, help="Wait for new events up to this (max 20)")
         elif action == "extend":
             p.add_argument("--max-rounds", type=int, help="Legacy option; rounds are unlimited")
             p.add_argument("--reason", default="")
@@ -107,6 +145,11 @@ def main():
                 str(Path(__file__).with_name("review_mcp.py")),
             ],
         )
+    if action == "wait":
+        deadline = time.monotonic() + params["timeout"]
+        print(json.dumps([summary(wait_for(ident, deadline)) for ident in params["review_ids"]],
+                         ensure_ascii=False, indent=2))
+        return
     wait = params.pop("wait", False)
     if action in ("run", "models") and params.get("reviewers") is not None:
         params["reviewers"] = [value.strip() for value in params["reviewers"].split(",")]
@@ -116,9 +159,13 @@ def main():
         print(json.dumps(call("models", params, timeout=900), ensure_ascii=False, indent=2))
         return
     for flag, key in (("message_file", "message"), ("response", "response")):
-        if flag in params:
-            path = params.pop(flag)
+        path = params.pop(flag, None)
+        if path is not None:
             params[key] = json.loads(path.read_text())
+    for flag, key in (("message_json", "message"), ("response_json", "response")):
+        text = params.pop(flag, None)
+        if text is not None:
+            params[key] = json.loads(text)
     result = call(action, {k: v for k, v in params.items() if v is not None})
 
     def await_result(state):

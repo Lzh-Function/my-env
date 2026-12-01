@@ -720,6 +720,55 @@ class CrossReviewTests(unittest.TestCase):
             self.assertEqual(snapshot.read_text(), f"value = {number}\n")
             previous = state
 
+    def test_replies_in_the_forms_agents_send_are_accepted(self):
+        ident = self.start()
+        state = self.wait(ident)
+        self.assertEqual(state["status"], "waiting_reply", state)
+        notes = self.run / "artifacts/notes.txt"
+        notes.write_text("checked\n")
+        # Evidence an agent cannot know yet (the copy's name) fails; the include must leave no copy behind.
+        with self.assertRaisesRegex(ValueError, "unknown \\[\"nowhere.txt\"\\]; for example"):
+            self.reviews.call("reply", {"review_id": ident, "request_id": "r1", "message": {
+                "answers": [{"question_id": "q1", "answer": "x", "evidence": ["nowhere.txt"]}],
+                "include": [str(notes)]}})
+        self.assertFalse((self.inputs(ident) / "supplements").exists())
+        # The same include again, no reply_to, the answers as JSON text, and evidence named by
+        # the include's own path and by the repository path.
+        answers = json.dumps([{"question_id": "q1", "answer": "x", "evidence": [str(notes), "code.py"]}])
+        result = self.reviews.call("reply", {"review_id": ident, "request_id": "r1", "answers": answers,
+                                             "include": [str(notes)]})
+        self.assertEqual(result["status"], "running")
+        evidence = self.reviews.rounds[ident]["pending_message"]["answer"]["answers"][0]["evidence"]
+        self.assertTrue(evidence[0].startswith("supplements/") and evidence[0].endswith("-notes.txt"), evidence)
+        self.assertEqual(evidence[1], "source/code.py")
+        # A second reply that includes the same unchanged file keeps the read-only copy.
+        self.assertEqual(self.wait(ident)["status"], "success")
+        with self.assertRaisesRegex(ValueError, "No question is waiting for an answer: the review is success"):
+            self.reviews.call("reply", {"review_id": ident, "request_id": "r2", "answers": []})
+        with self.assertRaisesRegex(ValueError, "Unknown review ID \"nope\"; reviews in this run: " + ident):
+            self.reviews.call("status", {"review_id": "nope"})
+        # No findings: a recheck needs no response at all.
+        self.assertEqual(self.reviews.rounds[ident]["result"]["findings"], [])
+        again = self.reviews.call("recheck", {"review_id": ident, "request_id": "r3"})
+        self.assertNotEqual(again["review_id"], ident)
+
+    def test_the_viewer_knows_every_retryable_failure(self):
+        import review_view
+        self.assertEqual(review_view.RETRYABLE, review.RETRYABLE_FAILURES)
+        self.assertEqual(review_view.TERMINAL, review.TERMINAL)
+        thread = {"rounds": [{"status": "timeout", "error_kind": "timeout"}]}
+        self.assertEqual(review_view.activity(thread), "再試行待ち")
+
+    def test_a_failed_include_never_blocks_the_next_reply(self):
+        notes = self.run / "artifacts/notes.txt"
+        notes.write_text("checked\n")
+        target = self.root / "copies"
+        snapshot = review_snapshot.supplement([str(notes)], self.repo, self.run, target)
+        # A copy left read-only by an earlier reply is kept, not written again.
+        self.assertEqual(review_snapshot.supplement([str(notes)], self.repo, self.run, target), snapshot)
+        with self.assertRaisesRegex(ValueError, "include takes files, not folders"):
+            review_snapshot.plan_supplement([str(self.run / "artifacts")], self.repo, self.run, target)
+
     def test_idempotency_and_stale_question_rejection(self):
         ident = self.start()
         self.wait(ident)
@@ -730,7 +779,7 @@ class CrossReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different content"):
             self.reviews.call("run", {"request_id": "start", "brief": "different"})
         self.answer(ident)
-        with self.assertRaisesRegex(ValueError, "matching unanswered"):
+        with self.assertRaisesRegex(ValueError, "No question is waiting"):
             self.reviews.call(
                 "reply",
                 {

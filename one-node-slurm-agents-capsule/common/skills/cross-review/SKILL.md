@@ -5,7 +5,21 @@ description: Request an independent Codex, Claude Code or Antigravity audit of r
 
 # Cross Review
 
-Use the capsule's `cross-review` MCP tools, or `agent-review` CLI when MCP is unavailable. Both use the same state. Do not launch provider CLIs or nested `agentrun` jobs yourself.
+Use the capsule's `cross-review` MCP tools, or `agent-review` CLI when MCP is unavailable. Both use the same state. Do not launch provider CLIs or nested `agentrun` jobs yourself. If your client loads tool schemas on demand, load all `mcp__cross-review__*` tools at once before the first call.
+
+## Quick start
+
+| Step | MCP | CLI |
+| --- | --- | --- |
+| 1. Write a brief file | `/runs/artifacts/review-brief.md` | same |
+| 2. Pick a model | `review_models(reviewers=["codex"])` | `agent-review models --reviewers codex` |
+| 3. Start | `review_start(request_id="start-1", brief="/runs/artifacts/review-brief.md", reviewers=["codex"], models={"codex": "<id>"})` | `agent-review run --request-id start-1 --brief /runs/artifacts/review-brief.md --reviewers codex --model codex=<id>` |
+| 4. Wait | `review_events(review_id, after=cursor)` until `waiting_reply` or an end state | `agent-review wait REVIEW_ID` (blocks; run it in the background if your shell tool has a short timeout) |
+| 5. Answer a question | `review_reply(review_id, request_id="reply-1", answers=[{"question_id": "q1", "answer": "..."}])` | `agent-review reply REVIEW_ID --request-id reply-1 --message '{"answers":[...]}' --wait` |
+| 6. After fixing findings | `review_recheck(review_id, request_id="recheck-1", response={"responses": [...]})` | `agent-review recheck REVIEW_ID --request-id recheck-1 --response-json '{"responses":[...]}' --wait` |
+| 7. Report | provider, model, review ID, verdict, applicability, open findings | same |
+
+`agent-review wait` prints a short summary with a `next` hint; `status` and `events` print the full state.
 
 ## Reviewers
 
@@ -39,31 +53,31 @@ Pass the brief's **file path**, such as `/runs/artifacts/review-brief.md`, to `r
 
 After starting a review, tell the user in one sentence that they can follow the dialogue live from another host terminal by running `agentrun reviews --follow` in the directory where they launched this run (`--reviewer NAME` narrows it to one reviewer).
 
-Start with `review_start`, retaining the review ID and event cursor. Use a fresh `request_id` for every new operation. If a call is rejected with an error, nothing was recorded: read the error (it names the field or ID at fault), fix the call and send it again; the same `request_id` may be reused. Reuse an ID with identical content only to retry an operation whose result you did not receive. Poll `review_events` (maximum wait: 20 seconds) until a question or terminal state arrives. Do not finish the task while a requested review is still running.
+Start with `review_start`, retaining the review ID and event cursor. Use a fresh `request_id` (letters, digits, `_` or `-`) for every new operation. If a call is rejected with an error, nothing was recorded: read the error (it names the field or ID at fault and what to do), fix the call and send it again; the same `request_id` may be reused. Reuse an ID with identical content only to retry an operation whose result you did not receive. If the error says a request was recorded but did not finish, check `review_status` and send it again with a new `request_id`. Poll `review_events` (maximum wait: 20 seconds) until a question or terminal state arrives. Do not finish the task while a requested review is still running.
 
-When `waiting_reply` arrives, call `review_reply` with its message ID and one answer per question ID. Only `answers` is required:
+When `waiting_reply` arrives, call `review_reply` with one answer per question ID (`reply_to`, the question's `message_id`, may be left out). Only `answers` is required, as `message={"answers": [...]}` or as `answers=[...]`:
 
 ```json
 {"answers":[{"question_id":"q1","answer":"Explanation or unavailable"}]}
 ```
 
-Optional fields: an answer's `evidence` (paths exactly as listed in the snapshot `manifest.json`, such as `source/train.py`), `include` (additional original files to capture, then usable as evidence) and `questions` (your own questions to the reviewer). Omitted lists are empty. Explanations are claims; provide inspectable evidence. Keep the reviewed files unchanged during this dialogue. If the snapshot must change, cancel this round before modifying it and start a new round to review the changed snapshot.
+Optional fields: an answer's `evidence` (snapshot paths such as `source/train.py`; the file's original path or its path in the repository, such as `train.py`, also works), `include` (additional original files, not folders, to capture; they can be cited as evidence in the same reply by the path you included them under) and `questions` (your own questions to the reviewer). Omitted lists are empty. Explanations are claims; provide inspectable evidence. Keep the reviewed files unchanged during this dialogue. If the snapshot must change, cancel this round before modifying it and start a new round to review the changed snapshot.
 
 If a review fails with `error_kind` `authentication` or `missing_authentication`, stop and ask the user to log in on the host (`agentrun auth login --agent NAME`, for Antigravity sign in to `agy` then `/exit`); this also updates the running session. Afterwards continue the same round with `review_retry(review_id, request_id)`; do not start a new review. `review_retry` also resumes a round after `rate_limit`, `timeout`, `provider_failed` and `input_reader_unavailable`; such a failed round carries `recovery` with the reason and the retry command. Other failures (for example an input error found while capturing) need a corrected request instead. Never run login commands or read credential files inside the capsule.
 
 For environment/access problems, use `evidence: []` and explain the limitation in text rather than inventing a file reference. Codex reviewers receive the snapshot-only `capsule-input` MCP reader; a failed inner shell sandbox does not prevent those file reads and never permits unrestricted commands. Report `input_reader_unavailable` separately from a review verdict.
 
-After a result, inspect its applicability and every finding. Fix valid problems and document evidence-based disagreement or deferral. Do not automatically apply a reviewer's patch. Call `review_recheck` after fixing or rebutting findings, providing a response for every previous finding:
+After a result, inspect its applicability and every finding. Fix valid problems and document evidence-based disagreement or deferral. Do not automatically apply a reviewer's patch. Call `review_recheck` after fixing or rebutting findings, with one response for each finding in this round's result (not findings closed in earlier rounds); with no findings, leave `response` out:
 
 ```json
 {"responses":[{"finding_id":"f1","action":"disputed","reason":"Explanation","evidence":["source/evaluation.py"]}]}
 ```
 
-`evidence` is optional. The error for a missing response lists the expected finding IDs.
+`evidence` is optional. The error for a missing or extra response lists the expected finding IDs.
 
-Actions are `fixed`, `disputed`, or `deferred`. Recheck captures current files and continues the reviewer's conversation with the previous findings, dialogue and your response. The runtime preserves finding IDs and requires a disposition for each prior finding. Your own `fixed` response does not resolve a finding.
+Actions are `fixed`, `disputed`, or `deferred`. Recheck captures current files and continues the reviewer's conversation with the previous findings, dialogue and your response. The runtime preserves finding IDs and requires a disposition for each finding of the round being rechecked. Your own `fixed` response does not resolve a finding.
 
-Each reviewer keeps one conversation for the whole run: every round and every new `review_start` resumes it, so the reviewer remembers earlier work. Keep one thread per reviewer and task. For the next target in the same task, call `review_recheck` on the latest round with a new `brief` (and `include`/`base` as needed) instead of a new `review_start`; respond to every previous finding as usual.
+Each reviewer keeps one conversation for the whole run: every round and every new `review_start` resumes it, so the reviewer remembers earlier work. Keep one thread per reviewer and task. For the next target in the same task, call `review_recheck` on the latest round with a new `brief` (and `include`/`base` as needed) instead of a new `review_start`; respond to that round's findings as usual.
 
 Recheck returns a new `review_id` and cursor in the same `review_thread_id`. Replace the current ID and cursor with those returned values before polling, replying, or reporting the next round. The previous ID continues to return the previous round's final result.
 
@@ -71,4 +85,4 @@ Review rounds and question/answer exchanges are unlimited. Continue the dialogue
 
 Report the reviewer provider and model, review ID, target ID, verdict, applicability, unresolved findings and limitations. A successful process is not approval; stale, incomplete or failed reviews cannot establish completion. Supplied test logs do not count as independently reproduced tests.
 
-For CLI use, run `agent-review --help` and its subcommand help. `models`, `run`, `reply`, `recheck`, `retry`, `status`, `events`, and `cancel` correspond to the MCP operations. `run --one-shot --wait` explicitly opts out of dialogue; never silently switch to it after a continuation failure.
+For CLI use, run `agent-review --help` and its subcommand help. `models`, `run`, `reply`, `recheck`, `retry`, `status`, `events`, and `cancel` correspond to the MCP operations; `wait` waits for several reviews at once. `run --one-shot --wait` explicitly opts out of dialogue; never silently switch to it after a continuation failure.
