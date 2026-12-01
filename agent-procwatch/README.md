@@ -103,17 +103,10 @@ agentrun extension remove agent-procwatch   # 外す
 - 記録フォルダは run の `live/processes` です（`PROCWATCH_DIR=/runs/live/processes`、`PROCWATCH_SCOPE=all`）。
 - エージェントの共通ルール（`~/.claude/CLAUDE.md` など）の run 用の写しに、エージェント向けの使い方を足します。
 - 3 種のエージェントに PreToolUse フック（バックグラウンド起動を拒む）と Stop フックを入れます。Stop フックで待たせるのは一括実行だけです（`PROCWATCH_ON_STOP=block`）。対話セッションでは待たせません。
+- 対話セッションでは、`procwatch start` で起動したプロセス（`run` から引き継いだものを含む）が終わると、「プロセス NAME が終了しました（exit N）。ログ: …」という伝言を run の受信箱に置きます（`PROCWATCH_NOTIFY_INBOX=/runs/live/inbox`）。エージェントが作業中なら次の区切りで、入力待ちなら入力が 1 分ないときに、agentrun が届けます。結果をエージェントが既に見ていれば（`run` の前面で終わった、`wait` や `status` で見た）、置きません。仕組みは agentrun の [docs/SESSION_MESSAGES_DESIGN.md](../one-node-slurm-agents-capsule/docs/SESSION_MESSAGES_DESIGN.md) を見てください。
 
 ## テスト
 
 ```bash
 python3 -m unittest discover -s tests
 ```
-
-## これから（設計のみ）
-
-対話セッションで、プロセスが終わったときに、待機中のエージェントへ「プロセス NAME が終了（exit 0）。ログ: …」と 1 行送り込んで起こす仕組みを予定しています。
-
-- エージェントの CLI を PTY の中継で包んで起動し（`procwatch-term claude …` のような形）、記録フォルダを見張ります。終わったプロセスがあり、エージェントが待機中で、人がしばらく入力していないときにだけ、文字列と Enter を書き込みます。
-- tmux や zellij の中で動かしている場合は、中継の代わりに `tmux send-keys` や `zellij action write-chars` でも送り込めます。送り込む部分を差し替えられる形にします。
-- 3 種の CLI で入力欄の扱いが違うため、実際の画面で確かめながら作ります。

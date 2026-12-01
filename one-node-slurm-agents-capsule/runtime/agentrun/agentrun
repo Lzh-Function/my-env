@@ -54,6 +54,7 @@ Usage:
   agentrun smoke-test [--agent NAME]
   agentrun init-goal
   agentrun ps [--scan DIR]                 # running agentrun sessions by Slurm job, with overlaps
+  agentrun send RUN... "TEXT" | --all | --project NAME  # message a running session (--list, --status)
   agentrun status
   agentrun logs [--follow]
   agentrun tail
@@ -729,7 +730,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null || { printf '監督セッションの読み出しサービスには、計算ノードの python3（3.9 以上）が必要です（今の python3: %s）\\n' "\$(python3 -V 2>&1 || echo なし)" >&2; exit 1; }
-python3 $(printf '%q' "$ROOT_DIR/runtime/agentrun/overseer.py") serve "\$OVERSEER_DIR/sessions.sock" --shared $(printf '%q' "$shared") --skip $(printf '%q' "$(dirname "$run_dir")") </dev/null >>$(printf '%q' "$run_dir/live/overseer_reader.log") 2>&1 &
+python3 $(printf '%q' "$ROOT_DIR/runtime/agentrun/overseer.py") serve "\$OVERSEER_DIR/sessions.sock" --shared $(printf '%q' "$shared") --skip $(printf '%q' "$(dirname "$run_dir")") --self $(printf '%q' "$run_dir") </dev/null >>$(printf '%q' "$run_dir/live/overseer_reader.log") 2>&1 &
 OVERSEER_PID=\$!
 for _ in \$(seq 150); do
     [ -S "\$OVERSEER_DIR/sessions.sock" ] && break
@@ -1118,7 +1119,8 @@ apptainer_command() {
             "$ROOT_DIR/runtime/agentrun/overseer-client"
     fi
     local review_key
-    for review_key in "${REVIEW_ENV_KEYS[@]}" AGENTRUN_TIMEZONE AGENTRUN_SESSION_LOG_INTERVAL; do
+    for review_key in "${REVIEW_ENV_KEYS[@]}" AGENTRUN_TIMEZONE AGENTRUN_SESSION_LOG_INTERVAL \
+        AGENTRUN_TERMINAL_RELAY AGENTRUN_INBOX_QUIET; do
         if [ -n "${!review_key:-}" ]; then
             printf ' --env %q' "$review_key=${!review_key}"
         fi
@@ -1790,6 +1792,7 @@ command_validate() {
         runtime/agentrun/sessions.py \
         runtime/agentrun/run_settings.py \
         runtime/agentrun/common_util.py \
+        runtime/agentrun/inbox.py \
         runtime/agentrun/review_inputs.py \
         runtime/agentrun/history.py \
         runtime/agentrun/history_export.py \
@@ -1818,6 +1821,8 @@ command_validate() {
         runtime/agentrun/install-agent.sh \
         runtime/agentrun/interactive-runner.py \
         runtime/agentrun/terminal-session.py \
+        runtime/agentrun/vendor/pyte/__init__.py \
+        runtime/agentrun/vendor/wcwidth/__init__.py \
         runtime/agentrun/process-cleanup.sh \
         runtime/agentrun/node-scratch.sh \
         runtime/gh-broker/gh_broker.py \
@@ -2949,6 +2954,7 @@ main() {
         shared) overseer_tool shared "$@" ;;
         overseer) command_overseer "$@" ;;
         ps) python3 "$ROOT_DIR/runtime/agentrun/active.py" "$@" ;;
+        send) python3 "$ROOT_DIR/runtime/agentrun/inbox.py" send "$@" ;;
         reviews) command_reviews "$@" ;;
         wizard) command_wizard "$@" ;;
         template|templates) command_template "$@" ;;

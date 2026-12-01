@@ -85,6 +85,24 @@ class WizardToolTests(unittest.TestCase):
         self.assertIn("再開を中止しました。新しい実行は作成していません。", output)
         self.assertEqual(sorted(p.name for p in run.parent.iterdir() if not p.name.startswith(".")), [run.name])
 
+    def test_a_running_session_can_be_sent_a_message(self):
+        import inbox
+
+        run = self.make_run()
+        registry = Path(self.env["HOME"]) / ".agentrun/active-runs"
+        registry.mkdir(parents=True)
+        (registry / "run").symlink_to(run)
+        # tools → runs → the run → send a message (last item) → text → Enter → cancel.
+        output = self.wizard(["2", "2", "1", "6", "学習を止めてください", "", ":cancel"], expected=130)
+        self.assertIn("実行中のこのセッションに伝言を送る", output)
+        self.assertIn("送りました: ", output)
+        [message] = [inbox.read(path) for path in inbox.pending(run / "live")]
+        self.assertEqual((message["kind"], message["text"]), ("user", "学習を止めてください"))
+        # A finished session is not offered the item.
+        (run / "live/session_finished.txt").write_text("done\n")
+        output = self.wizard(["2", "2", "1", ":cancel"], expected=130)
+        self.assertNotIn("伝言を送る", output)
+
     def test_run_status_and_verify_are_reachable(self):
         self.make_run()
         output = self.wizard(["2", "2", "1", "2", "", "3", "", ":cancel"], expected=130)

@@ -718,12 +718,34 @@ class ClusterTests(unittest.TestCase):
                                  "Completed fixture work", "report: yes"):
                     self.assertIn(expected, text)
                 self.assertIn("serving", (overseer / "live/overseer_reader.log").read_text())
+                # Sending is refused while the session's own record holds no request from the user.
+                self.assertIn("SEND: agentrun-sessions:", text)
+                self.assertIn("agentrun send", text.split("SEND:", 1)[1])
+                self.assertIn("No messages sent", text)
         # The service ended with each session and left nothing in the node's /tmp.
         left = command(["srun", "--mem=128M", "--time=00:01:00", "bash", "-c",
                         "pgrep -f '[o]verseer.py serve' || true; ls -d /tmp/agentrun-overseer.* 2>/dev/null || true"])
         self.assertEqual(left.stdout.strip(), "", left.stdout + left.stderr)
         # The overseer's own runs never join the list of watched projects.
         self.assertEqual(len(list((shared / "projects").glob("*.json"))), 1)
+
+    def test_send_from_the_login_node_reaches_a_running_session(self):
+        repo = self.repo("message")
+        self.options(repo, message=True)
+        session = self.assist(repo, "claude")
+        run = session.until(b"AGENT_READY:claude:")
+        listing = self.cli(repo, "send", "--list")
+        self.assertIn(repo.name + "/" + run.name, listing.stdout)
+        sent = self.cli(repo, "send", run.name, "CLUSTER MESSAGE 1+1")
+        self.assertIn("送りました: " + repo.name + "/" + run.name, sent.stdout)
+        self.assertEqual(session.finish(), 0, session.output)
+        delivered = (run / "artifacts/message.txt").read_text()
+        self.assertIn("［ユーザーからの伝言 ", delivered)
+        self.assertIn("CLUSTER MESSAGE 1+1", delivered)
+        self.assertEqual(len(list((run / "live/inbox/delivered").glob("*.json"))), 1)
+        # Ended sessions cannot be sent to.
+        refused = self.cli(repo, "send", run.name, "late", expected=1)
+        self.assertIn("ありません", refused.stderr)
 
     def test_absent_node_local_ssd_is_not_created_and_run_still_starts(self):
         self.addCleanup(

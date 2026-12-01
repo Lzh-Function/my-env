@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from common_util import short_path
+from inbox import PREFIXES as MESSAGE_PREFIXES
 from history_export import SECTION_HEAD, archive_key, chronological, history_root
 from obsidian_note import FORMAT, GUIDE, obsidian_body, zone
 from sessions import safe_text
@@ -45,6 +46,8 @@ def spoken(text):
     text = text.strip()
     if not text or (text.startswith(CAPSULE_PROMPT) and INTERACTIVE_PROMPT in text):
         return False
+    if text.startswith(MESSAGE_PREFIXES):
+        return False  # a message the terminal relay typed in (inbox.py), not typed by the person
     command = COMMAND.search(text) if text.startswith("<") else None
     if command:
         arguments = COMMAND_ARGS.search(text)

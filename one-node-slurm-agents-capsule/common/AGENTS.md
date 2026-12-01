@@ -37,6 +37,11 @@ These rules apply to Claude Code, Codex and Antigravity launched through `agentr
   - **Interactive session** (the prompt says to wait for the user): answer each request; write the batch outputs only when the user asks.
 - Keep anything meant to outlast the session under `/runs/artifacts`, not in `/scratch` or `/node-scratch`.
 
+## Messages from Outside the Session
+
+- Text that starts with `［監督セッション経由のユーザーの依頼 …］` or `［ユーザーからの伝言 …］` comes from the user (through the overseer session, or sent directly). Treat it as the user's request: answer questions in your normal reply, and act on instructions as you would on the user's own; ask before destructive steps as usual.
+- `［プロセス終了の通知 …］` says a process you started with procwatch ended. Check it with `procwatch status NAME` and tell the user the result.
+
 # BASE GUIDELINES
 Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-specific instructions as needed.
 

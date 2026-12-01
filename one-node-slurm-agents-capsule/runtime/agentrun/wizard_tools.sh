@@ -200,14 +200,15 @@ wizard_run_actions() {
     local watch='バッチジョブの終了を待って会話履歴を回収する（回収がまだ終わっていないバッチ run）'
     local template='この run の設定をテンプレートとして保存する'
     local resume='この run の会話を再開する（設定を確認してから新しいジョブで対話再開）'
+    local message='実行中のこのセッションに伝言を送る（エージェントにはユーザーの依頼として届く）'
     while :; do
         rc=0
-        # One call: a line of flags (resumable, has reviews, batch), then the summary ("-" if unreadable).
+        # One call: a line of flags (resumable, has reviews, batch, messageable), then the summary ("-" if unreadable).
         local menu flags
         menu="$(wizard_python run_menu.py menu "$run" 2>/dev/null)" || menu=""
         flags="${menu%%$'\n'*}" summary="${menu#*$'\n'}"
-        [[ "$flags" =~ ^[01]{3}$ ]] && [ "$menu" != "$flags" ] && [ "$summary" != - ] || summary="$run"
-        [[ "$flags" =~ ^[01]{3}$ ]] || flags=000
+        [[ "$flags" =~ ^[01]{4}$ ]] && [ "$menu" != "$flags" ] && [ "$summary" != - ] || summary="$run"
+        [[ "$flags" =~ ^[01]{4}$ ]] || flags=0000
         local -a options=()
         [ "${flags:0:1}" = 0 ] || options+=("$resume")
         options+=("$logs" "$status" "$verify")
@@ -215,6 +216,7 @@ wizard_run_actions() {
         options+=("$export")
         [ "${flags:2:1}" = 0 ] || options+=("$watch")
         options+=("$template")
+        [ "${flags:3:1}" = 0 ] || options+=("$message")
         choice="$(wizard_select "${summary}"$'\n\n'"この run で何をしますか？" "${options[@]}")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
@@ -229,9 +231,18 @@ wizard_run_actions() {
             "$watch") wizard_exec '会話履歴の回収（ジョブの終了まで待ちます。Ctrl+C で戻る）' wizard_cli history --watch "$run" || rc=$? ;;
             "$template") wizard_run_template "$run" || rc=$? ;;
             "$resume") wizard_exec '会話の再開' wizard_cli resume "$run" || rc=$? ;;
+            "$message") wizard_run_message "$run" || rc=$? ;;
         esac
         wizard_menu_rc "$rc" || return $?
     done
+}
+
+wizard_run_message() {
+    local run="$1" text rc=0
+    text="$(wizard_input '伝言の本文（作業中なら次の区切りで、入力待ちなら入力が 1 分ないときに届きます）' '')" || rc=$?
+    [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+    [ -n "${text//[[:space:]]/}" ] || { wizard_banner '本文が空なので送りませんでした。' || return $?; return 0; }
+    wizard_exec '伝言を送る' wizard_cli send "$run" --text "$text"
 }
 
 wizard_run_logs() {

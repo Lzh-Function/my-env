@@ -11,6 +11,9 @@
   "env_batch": {
     "PROCWATCH_ON_STOP": "block"
   },
+  "env_interactive": {
+    "PROCWATCH_NOTIFY_INBOX": "/runs/live/inbox"
+  },
   "hooks": [
     {
       "event": "PreToolUse",

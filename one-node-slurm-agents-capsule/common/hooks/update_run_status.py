@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Append a command event and update live status for an agent run.
 
-It also runs the session log's mid-turn check (session_log.progress), so a long turn is asked for
-a progress line without starting another hook process for every command.
+It also runs the session log's mid-turn check (session_log.midturn): waiting messages from the run's
+inbox, and a progress line in a long turn, without starting another hook process for every command.
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ def main() -> int:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import session_log
 
-        reason = session_log.progress(payload)
+        reason = session_log.midturn(payload)
         if reason:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": reason}},
                              ensure_ascii=False))

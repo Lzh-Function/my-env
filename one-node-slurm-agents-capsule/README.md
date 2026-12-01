@@ -113,6 +113,12 @@ agentrun shared set /path/to/shared   # 共有フォルダ（これまで使っ�
 agentrun overseer --agent claude      # 監督セッションを起動（再開は agentrun overseer resume）
 ```
 
+実行中のセッションには、ログインノードから伝言を送れます（監督セッションに頼んで送らせることもできます）。エージェントが作業中なら次の区切りで、入力待ちの対話セッションなら入力が 1 分ないときに届きます。詳細は[マニュアル](docs/USER_MANUAL.md#messages)を参照してください。
+
+```bash
+agentrun send RUN "学習を止めて結果をまとめてください"   # --all ですべて、--status で届いたか
+```
+
 ## Conversation archives
 
 Conversations are exported automatically on the host running `agentrun`: before

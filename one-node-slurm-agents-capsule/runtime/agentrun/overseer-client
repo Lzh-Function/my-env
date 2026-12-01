@@ -34,11 +34,22 @@ def main():
     read.add_argument("--tools", action="store_true", help="also show the tool calls, one line each")
     report = sub.add_parser("report", help="the report a batch session wrote (artifacts/report.md)")
     report.add_argument("run", metavar="RUN")
+    send = sub.add_parser("send", help="send a message to running sessions - only when the user asked for it")
+    send.add_argument("runs", nargs="*", metavar="RUN", help="RUN or PROJECT/RUN")
+    send.add_argument("--all", action="store_true", help="every running session")
+    send.add_argument("--project", help="the running sessions of one project")
+    send.add_argument("--text", required=True, help="the message (up to 4000 characters)")
+    send.add_argument("--quote", required=True,
+                      help="the user's request, copied exactly from their last message (8 characters or more)")
+    sent = sub.add_parser("sent", help="the messages this session sent: delivered or not, and the replies")
+    sent.add_argument("--last", type=int, default=10, help="how many of the latest messages")
+    sent.add_argument("--wait", type=float, default=0,
+                      help="seconds (up to 600) to wait until every delivered message has a reply")
     options = vars(parser.parse_args())
     command = options.pop("command")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(600)
+            connection.settimeout(700)  # sent --wait may hold the answer for 600 seconds
             connection.connect(SOCKET)
             connection.sendall((json.dumps({"command": command, "args": options}) + "\n").encode())
             data = b""

@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import time
 import tomllib
@@ -424,6 +425,17 @@ Path("/runs/artifacts/run_title.txt").write_text(
     "completed isolated cluster fixture work\n"
 )
 print(("RESUME_OK:" if resumed else "AGENT_READY:") + PROVIDER + ":" + ident, flush=True)
+if options.get("message"):
+    # A message sent with `agentrun send` from the login node reaches this session's inbox; the Stop
+    # hook hands it over the way it does for a real agent.
+    inbox = Path("/runs/live/inbox")
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline and not list(inbox.glob("*.json")):
+        time.sleep(0.5)
+    hook = subprocess.run(["python3", "/home/sandbox/ai-agent-config/common/hooks/session_log.py"],
+                          input=json.dumps({"hook_event_name": "Stop", "stop_hook_active": True}),
+                          capture_output=True, text=True, timeout=30)
+    Path("/runs/artifacts/message.txt").write_text(hook.stdout + hook.stderr)
 if options.get("hold"):
     if os.isatty(0):
         tty.setraw(0)

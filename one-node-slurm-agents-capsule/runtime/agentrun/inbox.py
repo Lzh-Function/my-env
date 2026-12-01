@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""A run's inbox: short messages for its agent, from the overseer, the user or procwatch.
+
+One JSON file per message in RUN/live/inbox/ (/runs/live/inbox inside the container). Whoever
+delivers a message first (a hook or the terminal relay) moves it to delivered/ with os.rename, so
+it reaches the agent once. Standard library only and Python 3.9+, because the launcher on the
+login node, the overseer's reader service on the compute node and the hooks in the container all
+use it. See docs/SESSION_MESSAGES_DESIGN.md.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+TEXT_LIMIT = 4000
+PENDING_LIMIT = 20
+KINDS = ("overseer", "user", "process")
+HEADINGS = {
+    "overseer": "監督セッション経由のユーザーの依頼",
+    "user": "ユーザーからの伝言",
+    "process": "プロセス終了の通知",
+}
+# Delivered messages start with one of these; history counts them as not typed by the user.
+PREFIXES = tuple("［" + heading for heading in HEADINGS.values())
+STOPPED = ".agent_stopped_at"  # in live/: written by the Stop hook each time the agent ends a turn
+
+
+class InboxError(ValueError):
+    """A message that cannot be put in an inbox; the text is for the person or agent sending it."""
+
+
+def folder(live: Path) -> Path:
+    return Path(live) / "inbox"
+
+
+def clean(text: str) -> str:
+    """Printable text only: control characters (ESC above all) would reach the CLI as keys."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(ch for ch in text if ch in "\n\t" or (ch >= " " and ch != "\x7f" and not 0x80 <= ord(ch) < 0xA0)).strip()
+
+
+def safe_dir(path: Path) -> bool:
+    return not path.is_symlink() and (not path.exists() or path.is_dir())
+
+
+def pending(live: Path) -> list[Path]:
+    box = folder(live)
+    if box.is_symlink():
+        return []
+    try:
+        return sorted(p for p in box.iterdir() if p.suffix == ".json" and not p.name.startswith(".") and p.is_file()
+                      and not p.is_symlink())
+    except OSError:
+        return []
+
+
+def put(live: Path, kind: str, text: str, **extra) -> dict:
+    """Write one message; InboxError when it may not be written. Returns the message."""
+    if kind not in KINDS:
+        raise InboxError(f"unknown message kind {kind!r}")
+    text = clean(text)
+    if not text:
+        raise InboxError("the message is empty")
+    if len(text) > TEXT_LIMIT:
+        raise InboxError(f"the message is {len(text)} characters; the limit is {TEXT_LIMIT}")
+    live = Path(live)
+    box = folder(live)
+    if live.is_symlink() or not live.is_dir():
+        raise InboxError(f"{live} is not a run's live folder")
+    if not safe_dir(box) or not safe_dir(box / "delivered"):
+        raise InboxError(f"{box} is a symbolic link; not writing there")
+    box.mkdir(exist_ok=True)
+    if len(pending(live)) >= PENDING_LIMIT:
+        raise InboxError(f"the session already has {PENDING_LIMIT} undelivered messages")
+    now = time.time()
+    # Names sort in sending order (to the microsecond); the random part keeps them unique.
+    ident = datetime.fromtimestamp(now).strftime("%Y%m%dT%H%M%S%f") + "-" + secrets.token_hex(3)
+    message = {"id": ident, "kind": kind, "text": text, "created_at": now}
+    message.update({key: value for key, value in extra.items() if value is not None})
+    write_json(box / (ident + ".json"), message)
+    return message
+
+
+def write_json(path: Path, value) -> None:
+    temporary = path.with_name(f".tmp-{os.getpid()}-{path.name}")
+    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def read(path: Path) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return value if isinstance(value, dict) and isinstance(value.get("text"), str) else None
+
+
+def take(live: Path, via: str) -> list[dict]:
+    """Claim every undelivered message, oldest first; each is moved to delivered/ by this caller only."""
+    box = folder(live)
+    done = box / "delivered"
+    taken = []
+    for path in pending(live):
+        if not safe_dir(done):
+            break
+        try:
+            done.mkdir(exist_ok=True)
+            target = done / path.name
+            os.rename(path, target)  # the claim: another deliverer's rename fails from here on
+        except OSError:
+            continue
+        message = read(target)
+        if message is None:
+            continue
+        message.update(delivered_at=time.time(), via=via)
+        try:
+            write_json(target, message)
+        except OSError:
+            pass
+        taken.append(message)
+    return taken
+
+
+def zone():
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(os.environ.get("AGENTRUN_TIMEZONE") or "Asia/Tokyo")
+    except Exception:  # noqa: BLE001 - no tz database: use Japan time
+        return timezone(timedelta(hours=9))
+
+
+def stamp(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, zone()).strftime("%Y-%m-%d %H:%M")
+
+
+def render(messages: list[dict]) -> str:
+    """What the agent reads: each message under its heading, oldest first."""
+    parts = []
+    for message in messages:
+        heading = HEADINGS.get(message.get("kind"), HEADINGS["user"])
+        when = message.get("created_at")
+        when = stamp(when) if isinstance(when, (int, float)) else ""
+        parts.append(f"［{heading} {when}］\n{message['text']}".replace(" ］", "］"))
+    return "\n\n".join(parts)
+
+
+def delivered(live: Path) -> list[dict]:
+    done = folder(live) / "delivered"
+    if not safe_dir(done):
+        return []
+    try:
+        paths = sorted(p for p in done.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+    except OSError:
+        return []
+    return [m for m in map(read, paths) if m is not None]
+
+
+def state(live: Path, ident: str) -> dict | None:
+    """The message with this id, with delivered_at/via once delivered; None when it is not there."""
+    for path in (folder(live) / (ident + ".json"), folder(live) / "delivered" / (ident + ".json")):
+        if path.is_file() and not path.is_symlink():
+            return read(path)
+    return None
+
+
+def mark_stopped(live: Path) -> None:
+    """The agent ended a turn now; the terminal relay waits for this before it types a message."""
+    try:
+        write_json(Path(live) / STOPPED, time.time())
+    except OSError:
+        pass
+
+
+def stopped_at(live: Path) -> float:
+    try:
+        value = json.loads((Path(live) / STOPPED).read_text())
+        return float(value)
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
+# agentrun send: the user's own messages, from the login node
+# ---------------------------------------------------------------------------
+
+def running_sessions() -> list[tuple[str, Path]]:
+    """(PROJECT/RUN, run folder) for every running session in the launch registry, overseers left out."""
+    import sessions
+    from common_util import live, registered_runs, unique_runs
+
+    found = []
+    for run in unique_runs(registered_runs()):
+        if not live(run) or (run / "overseer.json").exists():
+            continue
+        try:
+            data = sessions.manifest(run)
+        except (OSError, ValueError):
+            continue
+        found.append(((Path(data["repo"]).name or data["repo"]) + "/" + run.name, run))
+    return sorted(found)
+
+
+def choose(found: list[tuple[str, Path]], names: list[str], everything: bool, project: str | None):
+    if everything or project:
+        chosen = [item for item in found if not project or item[0].split("/", 1)[0] == project]
+        if not chosen:
+            raise InboxError("送り先の実行中のセッションがありません" + (f"（プロジェクト {project}）" if project else ""))
+        return chosen
+    chosen = []
+    for name in names:
+        matches = [item for item in found if item[0] == name or item[0].split("/", 1)[1] == name
+                   or str(item[1]) == str(Path(name).resolve())]
+        if not matches:
+            raise InboxError(f"実行中のセッションに {name} はありません（agentrun send --list で一覧）")
+        if len(matches) > 1:
+            raise InboxError(f"{name} は複数のプロジェクトにあります。PROJECT/RUN で指定してください: "
+                             + ", ".join(label for label, _ in matches))
+        chosen.extend(m for m in matches if m not in chosen)
+    return chosen
+
+
+def describe(message: dict) -> str:
+    when = stamp(message["created_at"]) if isinstance(message.get("created_at"), (int, float)) else "?"
+    if isinstance(message.get("delivered_at"), (int, float)):
+        how = {"terminal": "入力欄", "hook-stop": "返答の終わり", "hook-midturn": "作業中"}.get(message.get("via"), "?")
+        state = f"届いた {stamp(message['delivered_at'])}（{how}）"
+    else:
+        state = "待機中"
+    first = message.get("text", "").splitlines()[0] if message.get("text") else ""
+    return f"  {when}  {HEADINGS.get(message.get('kind'), '?')}  {state}  {first[:60]}"
+
+
+def send_command(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="agentrun send", description="実行中のセッションに伝言を送る。"
+                                     "エージェントが作業中なら次の区切りで、入力待ちなら入力が 60 秒ないときに届く。")
+    parser.add_argument("targets", nargs="*", metavar="RUN", help="run の名前（重なるなら PROJECT/RUN）")
+    parser.add_argument("--text", help="本文（省略時は最後の引数か --file）")
+    parser.add_argument("--file", type=Path, help="本文を読むファイル（- で標準入力）")
+    parser.add_argument("--all", action="store_true", help="実行中のセッションすべてに送る")
+    parser.add_argument("--project", help="このプロジェクトの実行中のセッションに送る")
+    parser.add_argument("--list", action="store_true", help="送り先にできるセッションの一覧")
+    parser.add_argument("--status", action="store_true", help="送った伝言の状態（RUN を省けば実行中のすべて）")
+    options = parser.parse_args(argv)
+    try:
+        found = running_sessions()
+        if options.list:
+            for label, run in found:
+                print(f"{label}\t{run}")
+            if not found:
+                print("実行中のセッションはありません。")
+            return 0
+        if options.status:
+            chosen = choose(found, options.targets, not options.targets, None) if found or options.targets else []
+            for label, run in chosen:
+                messages = sorted(delivered(run / "live") + [m for m in map(read, pending(run / "live")) if m],
+                                  key=lambda m: m.get("created_at", 0))
+                print(label)
+                for message in messages[-10:] or []:
+                    print(describe(message))
+                if not messages:
+                    print("  （伝言なし）")
+            if not chosen:
+                print("実行中のセッションはありません。")
+            return 0
+        targets = list(options.targets)
+        if options.file is not None:
+            text = sys.stdin.read() if str(options.file) == "-" else options.file.read_text(encoding="utf-8")
+        elif options.text is not None:
+            text = options.text
+        elif targets and not (options.all or options.project) and len(targets) >= 2:
+            text = targets.pop()
+        elif targets and (options.all or options.project):
+            text = " ".join(targets)
+            targets = []
+        else:
+            parser.error("本文を指定してください（agentrun send RUN \"本文\"）")
+        if options.all or options.project:
+            if targets:
+                parser.error("--all / --project と RUN は同時に指定できません")
+        elif not targets:
+            parser.error("送り先の RUN を指定してください（--all ですべて）")
+        chosen = choose(found, targets, options.all, options.project)
+    except InboxError as error:
+        print(f"agentrun send: {error}", file=sys.stderr)
+        return 1
+    failed = 0
+    for label, run in chosen:
+        try:
+            message = put(run / "live", "user", text, **{"from": "user"})
+        except (InboxError, OSError) as error:
+            print(f"送れませんでした: {label}: {error}", file=sys.stderr)
+            failed += 1
+            continue
+        print(f"送りました: {label}（{message['id']}）")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["send"]:
+        raise SystemExit(send_command(sys.argv[2:]))
+    raise SystemExit("usage: inbox.py send ...")

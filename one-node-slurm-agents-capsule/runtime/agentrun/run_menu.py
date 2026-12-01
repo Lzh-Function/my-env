@@ -106,11 +106,16 @@ def batch(path):
 ERRORS = (ValueError, OSError, KeyError, json.JSONDecodeError)
 
 
+def messageable(path):
+    """A running session that `agentrun send` can reach (overseer sessions are not messaged)."""
+    return live(path) and not (path / "overseer.json").exists()
+
+
 def menu(path):
-    """The wizard's run menu in one call: a line of three flags (resumable, has reviews, batch),
-    then the summary, or a lone "-" when it cannot be read. A check that fails counts as no."""
+    """The wizard's run menu in one call: a line of four flags (resumable, has reviews, batch,
+    messageable), then the summary, or a lone "-" when it cannot be read. A check that fails counts as no."""
     flags = ""
-    for check in (resumable, has_reviews, batch):
+    for check in (resumable, has_reviews, batch, messageable):
         try:
             flags += "1" if check(path) else "0"
         except ERRORS as error:

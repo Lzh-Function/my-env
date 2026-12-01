@@ -82,6 +82,11 @@ def check_features(agent, options):
         assert "## Overseer session" in (Path.home() / rules).read_text()
         replies = [execute(["agentrun-sessions", *words]).stdout for words in (
             ["list", "--since", "30d"], ["log", "--since", "30d"], ["read", watched], ["report", watched])]
+        # Sending needs the user's words from this session's own record ("offline fixture user" is
+        # written by agent.py only after this check, so here the record has no request yet).
+        refused = execute(["agentrun-sessions", "send", watched, "--text", "x", "--quote", "offline fixture"], expected=1)
+        replies.append("SEND: " + refused.stderr)
+        replies.append(execute(["agentrun-sessions", "sent"]).stdout)
         Path("/runs/artifacts/overseer.txt").write_text("\n".join(replies))
     if options.get("secrets"):
         assert os.environ["HF_TOKEN"] == "CAPSULE_SYNTHETIC_HF_TOKEN"

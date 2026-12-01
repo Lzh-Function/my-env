@@ -137,6 +137,36 @@ class ProcwatchTest(unittest.TestCase):
         names = [p.stem for p in self.state.glob("*.json")]
         self.assertTrue(any(n.startswith("bash-") or n.startswith("echo-") for n in names), names)
 
+    def test_an_ended_process_is_announced_in_the_inbox_unless_its_result_was_seen(self):
+        live = self.root / "live"
+        live.mkdir()
+        inbox = live / "inbox"
+
+        def notices(count, timeout=20):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                found = sorted(p for p in inbox.glob("*.json")) if inbox.is_dir() else []
+                if len(found) >= count:
+                    return [json.loads(p.read_text()) for p in found]
+                time.sleep(0.2)
+            return [json.loads(p.read_text()) for p in sorted(inbox.glob("*.json"))] if inbox.is_dir() else []
+
+        self.cli("start", "train", "--", "bash", "-c", "exit 3", PROCWATCH_NOTIFY_INBOX=str(inbox))
+        [message] = notices(1)
+        self.assertEqual((message["kind"], message["from"], message["process"]), ("process", "procwatch", "train"))
+        self.assertIn("プロセス train が終了しました（exit 3）。ログ: ", message["text"])
+        self.assertTrue(message["id"].endswith(".json") is False and len(message["id"]) > 20)
+        # Seen in the foreground (`run`) or by `wait`: nothing to announce.
+        self.cli("run", "--name", "quick", "--", "true", PROCWATCH_NOTIFY_INBOX=str(inbox))
+        self.cli("start", "waited", "--", "sleep", "0.5", PROCWATCH_NOTIFY_INBOX=str(inbox))
+        self.cli("wait", "waited")
+        time.sleep(4)
+        self.assertEqual(len(notices(1, timeout=0)), 1)
+        # Without the setting (outside agentrun, or a batch run) nothing is written.
+        self.cli("start", "plain", "--", "true")
+        time.sleep(4)
+        self.assertEqual(len(notices(1, timeout=0)), 1)
+
     def test_pretool_hook_refuses_background_launches_in_each_cli(self):
         def claude(command, **extra):
             payload = {"tool_name": "Bash", "tool_input": {"command": command, **extra}}

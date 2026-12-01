@@ -9,7 +9,6 @@
 - [agentrun のセッションの中で開発するときの注意](#agentrun-のセッションの中で開発するときの注意)
 - [テストの回し方](#テストの回し方)
 - [Obsidian の Vault との取り決め](#obsidian-の-vault-との取り決め)
-- [引き継ぐ作業：プロセスの終了でエージェントを起こす](#引き継ぐ作業プロセスの終了でエージェントを起こす)
 - [最近の大きな変更](#最近の大きな変更)
 - [主なファイル](#主なファイル)
 
@@ -44,6 +43,12 @@
 
 - 監督セッション（`agentrun overseer`）。疑似クラスタでは、parent のホームが計算ノードから見えない構成で、別プロジェクトの一括実行のセッションログ・会話・報告書を、3 種のエージェントのセッションから `agentrun-sessions` で読めること、セッションの終了でサービスが止まることを確かめました（エージェントは固定のテストデータ）。実際のクラスタでは、ユーザーに `agentrun shared set <作業領域の中のフォルダ>` を実行してもらい、いくつかのプロジェクトでセッションを使ったあと、`agentrun overseer` で「今週の進捗は？」と尋ねて、答えの出どころが正しいかを確かめてください。読み出しサービスは計算ノードの `python3`（3.9 以上）で動きます。srun はログインノードの `PATH` を引き継ぐので、ふつうはログインノードと同じ `python3` です。足りなければ起動時に版を表示して止まります（`SLURM_EXPORT_ENV=NONE` のサイトでは要確認）。
 
+- **セッションへの伝言**（`agentrun send`、監督セッションの `agentrun-sessions send`、procwatch の終了の通知。設計は [SESSION_MESSAGES_DESIGN.md](SESSION_MESSAGES_DESIGN.md)）。手元では、3 種の CLI を tmux の中で端末の中継越しに動かし、入力待ちのときに伝言が貼り付けられて送信されること、書きかけの文があると待つことを確かめました。実際のクラスタ（`srun --pty` と Apptainer の中）では未確認です。ユーザーに次を頼んでください。
+  - 対話セッションを起動し、別の端末から `agentrun send <run> "1+1 を答えて"` を送る。入力しないで 1 分待つと入力欄に貼り付けられて送信されるか。文字を打ちかけのままだと届かず、送信して返答が終わってから 1 分後に届くか。
+  - その対話セッションで Ctrl+Z・Ctrl+C・端末の大きさの変更・`/exit` が今までどおりか。おかしければ `AGENTRUN_TERMINAL_RELAY=0` で中継を外せる（`live/terminal_relay.log` を見る）。
+  - 監督セッションで「全部のセッションに進み具合を聞いて」と頼み、返答が集まるか。
+  - agent-procwatch を入れた対話セッションで `procwatch start` したプロセスが終わったとき、通知が届くか。
+  - 画面の入力欄の見分け方（`terminal-session.py`）は CLI の版に依存します。CLI を更新して届かなくなったら、そこを直します（届かない間も、伝言は作業中・返答の終わりにフックで届きます）。
 - `/clear` のあとの会話を別ノートに分ける処理（`history_index.py`）。
 - 3 つのエージェントによる相互監査（cross-review）。`916860b` で受け付ける書き方を広げた（`reply_to` の省略、`answers` の直接指定、元のパスでの `evidence`、`agent-review wait`）。実際のエージェントで監査を 1 往復させ、エラーで呼び直すことが減ったかを見てください。
 - セッションログの返答の途中の行（`common/hooks/session_log.py`）。Claude Code は実際に起動して確かめました。Codex（PostToolUse の `additionalContext`）と Antigravity（PreInvocation の `injectSteps`）は、単体テストと CLI の仕様の確認だけです。`AGENTRUN_SESSION_LOG_INTERVAL=1`（1 分）で起動し、数分かかる作業を頼んで、`/runs/live/session_log.md` に「（途中）」の行が増えるかを確かめてください。開発担当が Codex か Antigravity なら、自分のセッションのログでも確かめられます。
@@ -92,7 +97,7 @@
 
 ```bash
 python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 376 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 429 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
@@ -116,26 +121,13 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 - agentrun のノートに `archive_host` を出すときは、先に Vault 側に知らせる。
 - 書き出したノートは、内容で照合して更新する（agent-history は `session_id` と `agent`、agentrun は `archive_id`、`/clear` で分けたノートは加えて `conversation_id`）。Obsidian 側で名前を変えたり移動したりしたノートも、そのまま更新される。
 
-## 引き継ぐ作業：プロセスの終了でエージェントを起こす
-
-エージェントが長時間のプロセスを見守る仕組みのうち、次の部分は設計だけで、まだ作っていません。ユーザーと合意した設計は次のとおりです（用語：**ジョブ**はエージェントのセッション、**プロセス**はその中でエージェントが実行したもの）。
-
-- **目的**：対話セッションで、エージェントが返答を終えて待機している間にプロセスが終わったら、エージェントを起こして結果を見させる。今は、誰かが話しかけるまでエージェントは気づかない。
-- **作り**：agent-procwatch の側に作り（agentrun に直接書かない）、拡張の定義から使えるようにする。
-  - エージェントの CLI を PTY の中継で包んで起動するコマンド（例：`procwatch-term -- claude …`）。キー入力と画面出力を受け渡し、画面サイズの変更・raw モード・Ctrl+C・Ctrl+Z を正しく通す。今の `runtime/agentrun/terminal-session.py` は端末を素通しにしていて、横から文字を入れる口がない。
-  - 記録フォルダ（`/runs/live/processes`）を見張り、終わったプロセスがあれば「プロセス NAME が終了（exit N）。ログ: …」の 1 行と Enter を PTY に書き込む。
-  - 送るのは、エージェントが待機中（セッションログ用の `live/.session_log_clock.json` の `idle` が true）で、人が数秒以上キーを打っていないときだけ。1 プロセスにつき 1 回。
-  - 送り込んだ文は履歴では「ユーザーの依頼」に数えない（決まった前置きを付け、`history_index.py` の `spoken()` で除く）。
-  - tmux や zellij の中で使う場合に備えて、送り込む部分は差し替えられるようにする（`tmux send-keys`、`zellij action write-chars`）。
-- **agentrun 側**：拡張の定義に「対話セッションのエージェントの起動コマンドを包むコマンド」の項目を足し、`agent_command` の対話の分岐で使う。外せば今の起動のまま。
-- **確かめ方**：3 種のエージェントそれぞれで、入力欄に文字と Enter を送ったときの扱い（貼り付けとみなされるか、Enter で送信されるか）を実際の画面で確かめる。
-
 ## 最近の大きな変更
 
 新しいものから順に並べます。詳しくは `git log` を見てください。
 
 | コミット | 内容 |
 | --- | --- |
+| `d6d62ed` の次 | **セッションへの伝言**。実行中のセッションの受信箱（`live/inbox/`）に伝言を置き、作業中はフック（`session_log.py`）が、入力待ちの対話セッションには端末の中継（`terminal-session.py`）が届ける。送り手はユーザー（`agentrun send`、wizard）、監督セッション（`agentrun-sessions send`。ユーザーの直前の発言からの引用を照合し、頼まれたときしか送れない。`sent --wait` で返答を集める）、procwatch（対話セッションで、起動したプロセスの終了を知らせる。引き継ぎ文書にあった「プロセスの終了でエージェントを起こす」）。中継は人の入力が 60 秒なく、書きかけの文がない（キーの数と画面の両方で確かめる）ときだけ貼り付ける。[SESSION_MESSAGES_DESIGN.md](SESSION_MESSAGES_DESIGN.md)、[USER_MANUAL.md の伝言の節](USER_MANUAL.md#messages) |
 | `2a095e5`〜 | **整理と高速化（機能は変えていない）**。起動 1 回で立ち上げる Python を減らした（dry-run 8→3、起動の準備 11→7。生成するスクリプトは 1 バイトも変わらないことを確かめた）。wizard の run メニュー、再開時の設定の読み込み、`doctor` の FUSE の確認、会話の書き出し（`export-md`）、監督セッションの読み出し、ファイル変更のフックも、同じ処理の繰り返しを減らした。3 つのエージェントのフック定義の検証・同期を 1 つの実装にまとめ、`validate`・`verify-run`・`doctor` の `[OK]`/`[FAIL]` の行も 1 つの関数で出す（出力は壊れた設定を含めて変更前と一致）。ホスト側の Python で何度も書かれていた Slurm への問い合わせ・起動の登録・ファイルの書き換えなどを `common_util.py` に集めた（古い名前でも import できる）。同じ内容だった `agents/codex/config.assist.toml`・`config.experiment.toml` を消した（置けば今までどおりそのモードで使う）。`tests/run_parallel.py` でテストを 1 件ずつ並列に回す（約 6 分→約 1 分）。`profiles/*.yaml` を実際の既定値（experiment・campaign は 8 時間）に合わせ、`git_push` の禁止を消した（テストで一致を確かめる）。 |
 | `916860b` | **相互監査の呼び出しを失敗しにくくした**。過去のセッションの実際の呼び出し 434 回のうち 58 回の失敗を調べて直した。弾かれた回答の `include` が読み取り専用の写しを残し、以後同じファイルを付けた回答がすべて「Permission denied」→「completion is uncertain」になっていた不具合を直した（先に確かめてから書く）。回答の `evidence` に元のパスやリポジトリ内のパスも使える。`reply_to` を省略でき（待っている質問は 1 つ）、`answers` を直接渡せ、JSON の文字列も受け付ける。指摘のなかったラウンドの再監査は `response` なしでよい。エラーは次に何をすればよいかを言う。CLI に `agent-review wait`（質問が来るか終わるまで待って要約と次の操作を表示）、`reply --message --wait`、`recheck --response-json` を足した。スキル（`common/skills/cross-review/SKILL.md`）の冒頭に手順の表を置いた。 |
 | `41c8098` の次 | **終わった確保ジョブのセッションをまとめて再開**（`agentrun hold resume`、`hold.py` の `resume_all`）。確保ジョブの時間切れや解放で途中で切れた対話セッションを、前と同じ条件の新しい確保ジョブの中で、それぞれ保存済みの設定で再開する。1 セッション 1 窓で tmux（セッション名 `agentrun-resume`、窓は「リポジトリ名-エージェント」）に並べる。ディスパッチャが 30 秒ごとに書く `sessions.json` と、`live/exit_code.txt` の時刻・値で対象を決め（どちらも共有ファイルシステムの時刻なので、ノード間の時計のずれに影響されない）、再開済みのもの（同じ `session_key` の新しい run があるもの、`resumed.json` にあるもの）は除く。同時実行はロックで防ぐ。一括実行は一覧に出すだけ。確保ジョブのフォルダを `~/.agentrun/hold-folders.txt` に記録する。[USER_MANUAL.md の確保ジョブの節](USER_MANUAL.md#hold) |
@@ -163,6 +155,8 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ） |
 | `runtime/agentrun/overseer.py`、`overseer-client`、`overseer_guide.md` | 共有フォルダの設定とプロジェクトの一覧、監督セッションの読み出しサービス、コンテナの中の `agentrun-sessions`、監督セッションの指示 |
 | `runtime/agentrun/active.py` | `agentrun ps` |
+| `runtime/agentrun/inbox.py` | セッションへの伝言の受信箱（置く・取る・整形）と `agentrun send`。ホスト・コンテナ・フックで共用 |
+| `runtime/agentrun/terminal-session.py`、`vendor/` | 対話セッションの端末の中継（Ctrl+Z の続行、入力待ちのセッションへの伝言の貼り付け）。画面を読む `pyte` と `wcwidth` を同梱 |
 | `runtime/agentrun/common_util.py` | ホスト側の Python が共有する小さな部品（Slurm への問い合わせ、起動の登録、ファイルの書き換え） |
 | `runtime/agentrun/history*.py`、`sessions.py`、`obsidian_note.py` | 会話履歴の回収、保存、一覧、書き出し |
 | `runtime/agentrun/review*.py`、`agent-review` | 相互監査（設計は [CROSS_AGENT_REVIEW_DESIGN.md](CROSS_AGENT_REVIEW_DESIGN.md)） |

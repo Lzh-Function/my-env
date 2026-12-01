@@ -35,6 +35,7 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import inbox
 import sessions
 from common_util import live, registered_runs, replace_text
 from history_export import (antigravity_transcript, claude_transcript, codex_transcript, history_root,
@@ -52,6 +53,10 @@ TURN = re.compile(r"^### (User|Assistant) · ([^\n]*)\n\n(.*?)(?=\n### |\n## |\n
 TOOL_CALL = re.compile(r"^<details>\n<summary>Tool call: ([^·<]*?) · [^·<]* · ([^<]*)</summary>\n\n(`{3,})json\n(.*?)\n\3\n",
                        re.MULTILINE | re.DOTALL)
 REPLY_LIMIT = 400_000
+QUOTE_MIN = 8  # characters of the user's words a send must quote
+SENT_LOG = "sent_messages.jsonl"  # in the overseer run's live/: what it sent
+REPLY_CHARS = 1500
+WAIT_LIMIT = 600
 TURN_LIMIT = 6_000
 FILE_LIMIT = 200_000
 
@@ -510,7 +515,9 @@ def turns(run: Run, tools: bool) -> list[tuple[datetime | None, str, str]]:
                 found.append((stamp_time(match.group(2)), "tool", f"{match.group(1).strip()} {one_line(match.group(4), 300)}"))
                 continue
             role, text = match.group(1), match.group(3).strip()
-            if role == "User" and not spoken(text):
+            if role == "User" and text.startswith(inbox.PREFIXES):
+                role = "Message"  # typed in by the terminal relay: an inbox message, not the person
+            elif role == "User" and not spoken(text):
                 continue
             found.append((stamp_time(match.group(2)), role, text))
     never = datetime.max.replace(tzinfo=timezone.utc)
@@ -622,16 +629,163 @@ def request_report(runs: list[Run], args: dict) -> str:
     return f"# Report of {run.project}/{run.name}\n{title}\n{report}"
 
 
+def squeeze(text: str) -> str:
+    return " ".join(text.split())
+
+
+def last_request(own: Path | None) -> str:
+    """What the person last typed in the overseer session itself (its own conversation record)."""
+    if own is None:
+        raise ValueError("this service does not know its own session; ask the user to send with `agentrun send`")
+    try:
+        run = Run(own, sessions.manifest(own))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read this session's record ({error}); ask the user to send with `agentrun send`")
+    said = [text for _, role, text in turns(run, False) if role == "User"]
+    if not said:
+        raise ValueError("this session's record has no request from the user yet; "
+                         "ask the user to send with `agentrun send`")
+    return said[-1]
+
+
+def check_quote(quote: str, request: str) -> None:
+    # Compared without any whitespace: Japanese has none between words, and line breaks differ.
+    quote, request = "".join(quote.split()), "".join(request.split())
+    if len(quote) < min(QUOTE_MIN, len(request)):
+        raise ValueError(f"--quote must copy at least {QUOTE_MIN} characters of the user's last message "
+                         "(all of it when it is shorter)")
+    if quote not in request:
+        raise ValueError("--quote is not in the user's last message. Send messages only when the user asked "
+                         "for it, and copy their words exactly into --quote.")
+
+
+def sent_log(own: Path | None) -> Path | None:
+    return own / "live" / SENT_LOG if own is not None else None
+
+
+def request_send(runs: list[Run], args: dict, own: Path | None) -> str:
+    text = str(args.get("text") or "")
+    check_quote(str(args.get("quote") or ""), last_request(own))
+    if args.get("all") or args.get("project"):
+        chosen = [run for run in filtered(runs, args.get("project")) if run.running()]
+        if not chosen:
+            raise ValueError("no running session" + (f" in project {args['project']!r}" if args.get("project") else ""))
+    else:
+        names = args.get("runs") or []
+        if not names:
+            raise ValueError("name the sessions (RUN or PROJECT/RUN), or use --all or --project")
+        chosen = []
+        for name in names:
+            run = find(runs, str(name))
+            if not run.running():
+                raise ValueError(f"{run.project}/{run.name} has ended; messages reach running sessions only")
+            chosen.append(run)
+    lines = []
+    for run in chosen:
+        label = f"{run.project}/{run.name}"
+        try:
+            message = inbox.put(run.path / "live", "overseer", text, request=squeeze(str(args["quote"])),
+                                **{"from": own.name if own else "overseer"})
+        except (inbox.InboxError, OSError) as error:
+            lines.append(f"not sent: {label}: {error}")
+            continue
+        record = {"id": message["id"], "run": str(run.path), "label": label, "text": message["text"],
+                  "sent_at": message["created_at"]}
+        log = sent_log(own)
+        if log is not None:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        lines.append(f"sent: {label} ({message['id']}, {'interactive' if run.interactive() else 'batch'})")
+    lines.append("It reaches a working agent at its next tool call or stop, and an idle interactive session once "
+                 "its user has not typed for a minute. Check with `agentrun-sessions sent` (--wait to collect replies).")
+    return "\n".join(lines)
+
+
+def reply_after(run: Run, since: float) -> str:
+    """What the agent said after a message reached it: its texts since then (the log line's "." left out)."""
+    after = datetime.fromtimestamp(since - 2, timezone.utc)
+    texts = [text for moment, role, text in turns(run, False)
+             if role == "Assistant" and moment is not None and moment >= after and text.strip() != "."]
+    text = "\n\n".join(texts)
+    return text if len(text) <= REPLY_CHARS else "…" + text[-REPLY_CHARS:]
+
+
+def sent_states(own: Path | None, last: int) -> list[dict]:
+    log = sent_log(own)
+    records = []
+    if log is not None and log.is_file():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                continue
+    states = []
+    for record in records[-last:]:
+        run_path = Path(record["run"])
+        message = inbox.state(run_path / "live", record["id"]) or {}
+        state = dict(record)
+        if isinstance(message.get("delivered_at"), (int, float)):
+            state["delivered_at"], state["via"] = message["delivered_at"], message.get("via")
+            if inbox.stopped_at(run_path / "live") > message["delivered_at"]:
+                try:
+                    run = Run(run_path, sessions.manifest(run_path))
+                    state["reply"] = reply_after(run, message["delivered_at"])
+                except (OSError, ValueError) as error:
+                    state["reply"] = f"(could not read the conversation: {error})"
+        elif not message:
+            state["missing"] = True
+        elif not live(run_path):
+            state["ended"] = True
+        states.append(state)
+    return states
+
+
+def request_sent(runs: list[Run], args: dict, own: Path | None) -> str:
+    last = max(1, min(int(args.get("last") or 10), 100))
+    wait = max(0.0, min(float(args.get("wait") or 0), WAIT_LIMIT))
+    deadline = time.monotonic() + wait
+    while True:
+        states = sent_states(own, last)
+        open_ = [s for s in states if "reply" not in s and not s.get("ended") and not s.get("missing")]
+        if not open_ or time.monotonic() >= deadline:
+            break
+        time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
+    if not states:
+        return "No messages sent from this session yet."
+    blocks = []
+    for state in states:
+        head = f"{state['label']}  {state['id']}  sent {local(datetime.fromtimestamp(state['sent_at'], timezone.utc))}"
+        if "delivered_at" in state:
+            where = {"terminal": "typed into the idle session", "hook-stop": "at the end of a reply",
+                     "hook-midturn": "during work"}.get(state.get("via"), state.get("via"))
+            status = f"delivered {local(datetime.fromtimestamp(state['delivered_at'], timezone.utc))} ({where})"
+            status += "; replied" if "reply" in state else "; the agent has not finished its reply yet"
+        elif state.get("missing"):
+            status = "not found in the session's inbox"
+        elif state.get("ended"):
+            status = "not delivered: the session ended"
+        else:
+            status = "waiting (the agent is busy in a long step, or the user is typing / was active in the last minute)"
+        block = f"{head}\n    {status}\n    message: {one_line(state['text'], 200)}"
+        if state.get("reply"):
+            block += "\n    reply:\n" + "\n".join("      " + line for line in sessions.safe_text(state["reply"]).splitlines())
+        blocks.append(block)
+    return "\n\n".join(blocks)
+
+
 REQUESTS = {"list": request_list, "log": request_log, "read": request_read, "report": request_report}
+OWN_REQUESTS = {"send": request_send, "sent": request_sent}
 
 
-def answer(shared: Path, skip: Path | None, request: dict) -> dict:
-    handler = REQUESTS.get(request.get("command"))
+def answer(shared: Path, skip: Path | None, request: dict, own: Path | None = None) -> dict:
+    command = request.get("command")
+    handler = REQUESTS.get(command) or OWN_REQUESTS.get(command)
     if handler is None:
         return {"error": "unknown command"}
     args = request.get("args") if isinstance(request.get("args"), dict) else {}
     try:
-        text = handler(all_runs(shared, skip), args)
+        runs = all_runs(shared, skip)
+        text = handler(runs, args, own) if command in OWN_REQUESTS else handler(runs, args)
     except ValueError as error:
         return {"error": str(error)}
     if len(text) > REPLY_LIMIT:
@@ -643,13 +797,13 @@ def answer(shared: Path, skip: Path | None, request: dict) -> dict:
 # The service
 # ---------------------------------------------------------------------------
 
-def serve(socket_path: Path, shared: Path, skip: Path | None) -> int:
+def serve(socket_path: Path, shared: Path, skip: Path | None, own: Path | None = None) -> int:
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             line = self.rfile.readline(1024 * 1024)
             try:
                 request = json.loads(line)
-                reply = answer(shared, skip, request) if isinstance(request, dict) else {"error": "bad request"}
+                reply = answer(shared, skip, request, own) if isinstance(request, dict) else {"error": "bad request"}
             except ValueError:
                 reply = {"error": "bad request"}
             except Exception as error:  # noqa: BLE001 - one bad request must not stop the service
@@ -706,6 +860,7 @@ def main(argv: list[str]) -> int:
     run_serve.add_argument("socket", type=Path)
     run_serve.add_argument("--shared", type=Path, required=True)
     run_serve.add_argument("--skip", type=Path)
+    run_serve.add_argument("--self", dest="own", type=Path, help="the overseer's own run (for send)")
     ask = sub.add_parser("ask", help="answer one request without the service (for tests and checks)")
     ask.add_argument("command", choices=sorted(REQUESTS))
     ask.add_argument("--shared", type=Path)
@@ -726,7 +881,7 @@ def main(argv: list[str]) -> int:
         print(value["shared"])
         return 0
     if options.action == "serve":
-        return serve(options.socket, options.shared, options.skip)
+        return serve(options.socket, options.shared, options.skip, options.own)
     shared = options.shared or shared_dir()
     if shared is None:
         print("共有フォルダが設定されていません。", file=sys.stderr)

@@ -12,6 +12,10 @@ long (a /goal, a long experiment) would otherwise leave one line for hours of wo
 mechanical: the agent is told nothing unless INTERVAL minutes have passed since the later of the
 log's last line and the start of the turn; then it is asked once for a progress line and keeps
 working. Short turns end (and write their line) first, so they never see it.
+
+Messages: the same two points hand the agent what waits in the run's inbox (runtime/agentrun/inbox.py,
+docs/SESSION_MESSAGES_DESIGN.md): mid-turn as added context, at a stop by keeping it working. Each
+stop also records its time for the terminal relay, which types messages only after the agent stopped.
 """
 
 from __future__ import annotations
@@ -33,6 +37,30 @@ CLOCK = RUN / "live/.session_log_clock.json"
 # start prompt ("wait for the user's first instruction"), so it gets no line and no command.
 WAITING = RUN / "live/.session_log_waiting"
 MID_TURN = ("PostToolUse", "PreInvocation")
+
+
+def inbox():
+    """runtime/agentrun/inbox.py: next to the hooks in the repository, or /opt/agentrun in the capsule."""
+    for folder in (Path(__file__).resolve().parents[2] / "runtime/agentrun", Path("/opt/agentrun")):
+        if (folder / "inbox.py").is_file():
+            sys.path.insert(0, str(folder))
+            try:
+                import inbox as module
+            except ImportError:
+                return None
+            finally:
+                sys.path.remove(str(folder))
+            return module
+    return None
+
+
+def messages(via: str) -> str | None:
+    """The waiting messages, claimed for this delivery; None when there are none."""
+    module = inbox()
+    if module is None or not module.pending(RUN / "live"):
+        return None
+    taken = module.take(RUN / "live", via)
+    return module.render(taken) if taken else None
 
 
 def interval() -> float:
@@ -71,6 +99,18 @@ def write_clock(clock: dict) -> None:
         pass  # the log is a convenience: never fail the agent's tool call over it
 
 
+def midturn(payload: dict) -> str | None:
+    """Added context for the agent during a turn: waiting messages, then the progress-line request."""
+    if payload.get("agent_id"):
+        return None  # a Claude Code subagent: messages are for the main agent
+    note = messages("hook-midturn")
+    if note:
+        note = ("Messages for this session arrived while you were working. Handle them as the shared "
+                "rules say (they are the user's requests), then continue.\n\n" + note)
+    reason = progress(payload)
+    return "\n\n".join(part for part in (note, reason) if part) or None
+
+
 def progress(payload: dict) -> str | None:
     """The instruction for a progress line when this turn has run INTERVAL without one, else None."""
     limit = interval()
@@ -94,6 +134,19 @@ def progress(payload: dict) -> str | None:
 
 
 def stop(payload: dict) -> str | None:
+    module = inbox()
+    if module is not None:
+        module.mark_stopped(RUN / "live")
+    note = messages("hook-stop")
+    reason = log_line(payload)
+    if not note:
+        return reason
+    note = ("Messages for this session arrived while you were working. Handle them now as the shared "
+            "rules say (they are the user's requests).\n\n" + note)
+    return note + ("\n\n" + reason if reason else "")
+
+
+def log_line(payload: dict) -> str | None:
     clock = read_clock()
     if clock.get("idle") is not True:
         write_clock({**clock, "idle": True})  # the next tool call starts a new turn's clock
@@ -134,7 +187,7 @@ def main() -> int:
         return 0
     event = payload.get("hook_event_name") or "Stop"
     if event in MID_TURN:
-        reason = progress(payload)
+        reason = midturn(payload)
         if reason:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": reason}},
                              ensure_ascii=False))

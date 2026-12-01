@@ -317,6 +317,96 @@ class OverseerTests(unittest.TestCase):
 
     # -- the service and its command ----------------------------------------------
 
+    # -- messages ---------------------------------------------------------------
+
+    def own_session(self, said, name="20261201_090000_assist_claude"):
+        """The overseer's own run, whose last user turn is `said`."""
+        repo = overseer.workspace(self.shared)
+        own = self.make_run(repo, name, "claude")
+        self.claude_conversation(own, [(self.now - timedelta(minutes=10), "user", "今週の進捗は？"),
+                                       (self.now - timedelta(minutes=9), "assistant", "まとめました。"),
+                                       (self.now - timedelta(minutes=1), "user", said)])
+        return own
+
+    def send(self, own, **args):
+        return overseer.answer(self.shared, overseer.workspace(self.shared) / ".agent-runs",
+                               {"command": "send", "args": args}, own)
+
+    def test_send_needs_the_users_words_and_reaches_running_sessions_only(self):
+        import inbox
+
+        claude, codex, agy = self.three_projects()
+        own = self.own_session("alpha のセッションに、学習を止めて結果を report.md にまとめるよう伝えて")
+        text = "学習を止めて、今ある結果を report.md にまとめてください。"
+        refused = self.send(own, runs=[claude.name], text=text, quote="ベースラインを消すよう伝えて")
+        self.assertIn("not in the user's last message", refused["error"])
+        self.assertIn("at least 8", self.send(own, runs=[claude.name], text=text, quote="伝えて")["error"])
+        self.assertEqual(inbox.pending(claude / "live"), [])
+        self.assertIn("has ended", self.send(own, runs=[codex.name], text=text, quote="学習を止めて結果を")["error"])
+        # Whitespace differences do not matter; the words do.
+        reply = self.send(own, runs=["alpha/" + claude.name], text=text, quote="学習を止めて  結果を report.md に")
+        self.assertIn("sent: alpha/" + claude.name, reply["text"])
+        message = inbox.read(inbox.pending(claude / "live")[0])
+        self.assertEqual((message["kind"], message["text"], message["from"]), ("overseer", text, own.name))
+        self.assertEqual(message["request"], "学習を止めて 結果を report.md に")
+        # --all reaches the running sessions of every project (not the ended batch run, not itself).
+        reply = self.send(own, all=True, text="進み具合を 1 行で", quote="学習を止めて結果を")
+        self.assertIn("sent: gamma/" + agy.name, reply["text"])
+        self.assertNotIn("beta", reply["text"])
+        self.assertEqual(len(inbox.pending(claude / "live")), 2)
+        # Without its own session the service sends nothing.
+        self.assertIn("agentrun send", overseer.answer(self.shared, None, {"command": "send", "args": {
+            "runs": [claude.name], "text": text, "quote": "学習を止めて結果を"}})["error"])
+        # A short request is quoted whole.
+        short = self.own_session("止めて", "20261201_100000_assist_claude")
+        self.assertIn("sent:", self.send(short, runs=[claude.name], text="止めて", quote="止めて")["text"])
+
+    def test_sent_shows_delivery_and_the_reply(self):
+        import inbox
+
+        claude, _, agy = self.three_projects()
+        own = self.own_session("全部のセッションに進み具合を聞いて")
+        self.send(own, runs=[claude.name, agy.name], text="進み具合を 1 行で答えてください。", quote="進み具合を聞いて")
+        sent = lambda **args: overseer.answer(self.shared, None, {"command": "sent", "args": args}, own)["text"]
+        text = sent()
+        self.assertEqual(text.count("waiting"), 2)
+        # The claude session gets it at its next stop and answers; agy has not stopped since.
+        inbox.take(claude / "live", "hook-stop")
+        inbox.take(agy / "live", "terminal")
+        path = next(self.store(claude).glob(".claude/projects/*/*.jsonl"))
+        later = datetime.now(zone()) + timedelta(seconds=1)
+        with path.open("a") as stream:
+            for text_, uuid in (("トークナイザの修正が終わり、テスト待ちです。", "r1"), (".", "r2")):
+                stream.write(json.dumps({"sessionId": ID, "type": "assistant", "uuid": uuid, "timestamp": iso(later),
+                                         "message": {"role": "assistant", "content": [{"type": "text", "text": text_}]}}) + "\n")
+        time.sleep(0.05)
+        inbox.mark_stopped(claude / "live")
+        started = time.monotonic()
+        text = sent(wait=1)
+        self.assertGreaterEqual(time.monotonic() - started, 0.9)  # agy's reply is still open
+        self.assertIn("delivered", text)
+        self.assertIn("(at the end of a reply); replied", text)
+        self.assertIn("トークナイザの修正が終わり、テスト待ちです。", text)
+        self.assertIn("(typed into the idle session); the agent has not finished its reply yet", text)
+        # A session that ended before delivery says so.
+        inbox.put(agy / "live", "user", "x")
+        self.send(own, runs=[agy.name], text="もう一度", quote="進み具合を聞いて")
+        shutil.rmtree(agy / "home")
+        self.assertIn("not delivered: the session ended", sent(last=1))
+
+    def test_relay_typed_messages_show_as_messages_not_as_the_users_words(self):
+        claude, _, _ = self.three_projects()
+        path = next(self.store(claude).glob(".claude/projects/*/*.jsonl"))
+        with path.open("a") as stream:
+            stream.write(json.dumps({"sessionId": ID, "type": "user", "uuid": "m1", "timestamp": iso(self.now),
+                                     "message": {"role": "user", "content": [{"type": "text", "text":
+                                         "［ユーザーからの伝言 2026-12-01 10:00］\n止めてください"}]}}) + "\n")
+        text = self.ask("read", run=claude.name)["text"]
+        self.assertIn("Message:\n［ユーザーからの伝言 2026-12-01 10:00］", text)
+        from history_index import spoken
+        self.assertFalse(spoken("［ユーザーからの伝言 2026-12-01 10:00］\n止めてください"))
+        self.assertTrue(spoken("止めてください"))
+
     def test_the_command_reaches_the_service_over_its_socket_and_the_service_ends_with_its_launcher(self):
         self.three_projects()
         folder = Path(tempfile.mkdtemp(prefix="agentrun-overseer.", dir="/tmp"))
