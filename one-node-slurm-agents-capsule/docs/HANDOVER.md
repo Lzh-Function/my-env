@@ -54,6 +54,7 @@
   - 入力欄で短い質問をして、代表 → ほかの 2 つ → 代表の結論まで進むか（各モデルの窓に、文が貼り付けられて送信される様子が見えるか）。`/stop`・`/lead codex` が効くか。
   - `agentrun group stop` のあと `agentrun group resume` で、前の会話の続きから話せるか。
   - 再開した対話セッションは、起動直後から入力待ちとして扱うようにした（`live/.agent_stopped_at` を起動前に書く）。ふつうの `agentrun resume` のセッションにも、1 分後に伝言が届くかを見てください。
+- **ローカル版**（`runtime/backends/local/`、`agentrun backend`。設計は [LOCAL_BACKEND_DESIGN.md](LOCAL_BACKEND_DESIGN.md)）。この開発機（WSL2、GPU なし）で、非特権の Apptainer 1.5.3 と偽の CLI 入りのイメージを使い、対話・再開・バッチ・停止・監督セッション・グループチャットを確かめました（`tests/local/test_local_e2e.py`、CI の `local-backend` ジョブ）。GPU（WSL の `/dev/dxg` と `/usr/lib/wsl/lib`）は未確認です。GPU のある WSL で `agentrun assist --gpus 1` を起動し、コンテナの中で `nvidia-smi` が動くかを確かめてください。
 - `/clear` のあとの会話を別ノートに分ける処理（`history_index.py`）。
 - 3 つのエージェントによる相互監査（cross-review）。`916860b` で受け付ける書き方を広げた（`reply_to` の省略、`answers` の直接指定、元のパスでの `evidence`、`agent-review wait`）。実際のエージェントで監査を 1 往復させ、エラーで呼び直すことが減ったかを見てください。
 - セッションログの返答の途中の行（`common/hooks/session_log.py`）。Claude Code は実際に起動して確かめました。Codex（PostToolUse の `additionalContext`）と Antigravity（PreInvocation の `injectSteps`）は、単体テストと CLI の仕様の確認だけです。`AGENTRUN_SESSION_LOG_INTERVAL=1`（1 分）で起動し、数分かかる作業を頼んで、`/runs/live/session_log.md` に「（途中）」の行が増えるかを確かめてください。開発担当が Codex か Antigravity なら、自分のセッションのログでも確かめられます。

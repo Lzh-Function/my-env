@@ -30,6 +30,8 @@ agentrun hold status
 agentrun hold cancel RUN_ID|RUN_DIR
 agentrun hold stop [JOBID] [--yes]
 agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
+agentrun stop RUN_ID|RUN_DIR             # 動いているセッションを 1 つ止める（Slurm 版・ローカル版）
+agentrun backend [local | slurm | auto]  # このマシンの起動方法（ローカル版）を見る・決める
 agentrun shared [set DIR | unset | scan | add FOLDER]
 agentrun overseer [--agent NAME] [起動オプション]
 agentrun overseer resume [RUN_ID] [起動オプション]

@@ -286,5 +286,20 @@ class WizardToolTests(unittest.TestCase):
         self.assertFalse(runs.exists() and any(runs.iterdir()))
 
 
+    def test_the_local_backend_asks_no_slurm_questions(self):
+        env = dict(self.env, AGENTRUN_BACKEND="local")
+        # tools → dry-run → assist / claude / interactive (no "where") → repo, GPUs (no partition or limits)
+        # → no binds, no FUSE, no goal → no template → run the dry-run → stop.
+        answers = ["2", "6", "1", "1", "1", "", "", "n", "n", "n", "", "", "y", "", "3"]
+        rc, output = self.execute(["wizard"], "".join(f"{answer}\n" for answer in answers), env=env)
+        self.assertEqual(rc, 0, output)
+        text = output if isinstance(output, str) else bytes(output).decode(errors="replace")
+        self.assertIn("対話で起動する（このマシン）", text)
+        self.assertNotIn("どこで起動しますか", text)
+        self.assertNotIn("パーティション", text)
+        self.assertIn("launch_method: local (interactive, on this machine)", text)
+        self.assertIn("起動方法: このマシンで対話", text)
+        self.assertNotIn("確保ジョブ（ノードを確保", text)
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,8 @@
 
 `agentrun` は、Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Apptainer コンテナの中で動かすためのコマンドです。3 つのエージェントは同じ扱いで、どれでも同じ機能を使えます。エージェントを省略すると Claude Code を使います。
 
+Slurm のない 1 台のマシン（家の WSL など）でも、同じように使えます（[ローカル版](manual/local.md)）。
+
 このページは入口です。まず「[はじめての方へ](#はじめての方へ)」で最初のセッションまで進み、あとは「[やりたいことから探す](#やりたいことから探す)」から必要な章を開いてください。
 
 ## 言葉の使い方
@@ -14,6 +16,7 @@
 | 対話セッション | あなたが画面で指示しながら進める実行（`agentrun assist`） |
 | バッチ実行 | 指示を渡して任せきりにする実行（`agentrun assist --submit` など） |
 | 確保ジョブ | 計算ノードを押さえておき、その中で複数のセッションを動かすためのジョブ（`agentrun hold`） |
+| 起動方法（backend） | Slurm 版（計算ノードに起動）か、ローカル版（このマシンで起動）。`sbatch` があれば Slurm 版になる（`agentrun backend`） |
 
 ## はじめての方へ
 
@@ -44,6 +47,8 @@
 | エージェントの設定や共通の指示を変える | `agentrun sync-claude` など | [エージェントの設定を変える](manual/configuration.md) |
 | API トークンや GitHub を使わせる | `secrets/.env`・`secrets/gh.env` | [外部サービスの認証情報](manual/configuration.md#外部サービスの認証情報) |
 | スキルや外部ツールを足す | `agentrun skill-install`・`agentrun extension add` | [スキル・拡張](manual/extending.md) |
+| Slurm のないマシンで使う | `agentrun backend local` | [ローカル版](manual/local.md) |
+| 動いているセッションを止める | `agentrun stop RUN` | [ローカル版](manual/local.md#実行中のセッションを見る止める)・[確保ジョブ](manual/sessions.md#hold) |
 | うまく動かない | `agentrun doctor` | [困ったとき](manual/troubleshooting.md) |
 | コマンドとオプションを一覧で見る | `agentrun --help` | [コマンド一覧](manual/commands.md) |
 
@@ -62,9 +67,10 @@
 | [9. スキル・拡張・道具を足す](manual/extending.md) | スキル、拡張、Rust と日本語 LaTeX |
 | [10. 困ったとき・動作の確認](manual/troubleshooting.md) | よくある問題と対処、agentrun が守っていること、試験 |
 | [11. コマンドとオプションの一覧](manual/commands.md) | すべてのコマンドと主なオプション |
+| [12. Slurm のないマシンで使う（ローカル版）](manual/local.md) | 起動方法の選び方、準備、Slurm 版との違い、止め方、GPU |
 
 ## 関連する文書
 
 - [README](../README.md)：リポジトリの構成と概要
 - [HANDOVER.md](HANDOVER.md)：開発の引き継ぎ（開発する人向け）
-- 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)
+- 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[ローカル版](LOCAL_BACKEND_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)

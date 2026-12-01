@@ -1,6 +1,6 @@
 # agentrun（one-node-slurm-agents-capsule）
 
-Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Apptainer コンテナの中で安全に動かすためのコマンド `agentrun` と、その設定一式です。3 つのエージェントはどれも同じ機能を使えます（省略時は Claude Code）。
+Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Apptainer コンテナの中で安全に動かすためのコマンド `agentrun` と、その設定一式です。Slurm のない 1 台のマシン（家の WSL など）でも、同じように使えます（ローカル版）。3 つのエージェントはどれも同じ機能を使えます（省略時は Claude Code）。
 
 - **使い方**：[利用マニュアル（docs/USER_MANUAL.md）](docs/USER_MANUAL.md) から始めてください。「やりたいことから探す」表で必要な章へ進めます。
 - **開発する人**：先に [docs/HANDOVER.md](docs/HANDOVER.md) を読んでください。
@@ -20,6 +20,7 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 | 相互監査 | 作業中のエージェントの成果を、別のエージェントに対話しながら監査させる | [エージェント同士で監査する](docs/manual/cross-review.md) |
 | 会話履歴 | 会話を自動で保存し、一覧・検索・Obsidian への書き出しができる | [会話履歴を残す・探す](docs/manual/history.md) |
 | 拡張 | agentrun の外のツールを、セッションやコマンドに足す | [スキル・拡張・道具を足す](docs/manual/extending.md) |
+| ローカル版 | Slurm のないマシンで、同じ機能をそのマシンだけで使う（`agentrun backend`） | [ローカル版](docs/manual/local.md) |
 
 ## はじめる
 
@@ -41,7 +42,8 @@ common/hooks/             共通のフック（セッションログ、伝言の
 common/skills/            共通のスキル
 agents/                   Claude Code・Codex・Antigravity ごとの設定
 profiles/                 assist / experiment / campaign の実行プロファイル
-runtime/agentrun/         agentrun 本体（ログインノードで動くランチャーと、その部品）
+runtime/agentrun/         agentrun 本体（ランチャーと、起動方法によらない部品）
+runtime/backends/         起動方法ごとの部品（slurm/：srun・sbatch・確保ジョブ、local/：このマシンで起動）
 runtime/apptainer/        コンテナイメージの定義とビルド
 templates/                目標ファイルなどのひな形
 tests/                    単体テストと、Docker の疑似クラスタでの結合テスト
@@ -57,4 +59,5 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計 |
 | [docs/SESSION_MESSAGES_DESIGN.md](docs/SESSION_MESSAGES_DESIGN.md) | セッションへの伝言と端末の中継の設計 |
 | [docs/GROUP_CHAT_DESIGN.md](docs/GROUP_CHAT_DESIGN.md) | グループチャットの設計 |
+| [docs/LOCAL_BACKEND_DESIGN.md](docs/LOCAL_BACKEND_DESIGN.md) | ローカル版と、起動方法（backend）の切り替えの設計 |
 | [docs/RUNTIME_BACKPORTS.md](docs/RUNTIME_BACKPORTS.md) | 上流（agent-capsule）から取り込んだ修正の記録 |

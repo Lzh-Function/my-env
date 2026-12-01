@@ -125,7 +125,7 @@ agentrun group start [--lead claude] [--rounds 5]            # 確保ジョブ�
 | --- | --- |
 | 画面 | tmux のセッション `agentrun-group`。窓 `chat` の上がチャットの流れ、下があなたの入力欄。窓 `claude`・`codex`・`antigravity` で各モデルの画面を眺められる |
 | 入力欄のコマンド | `/lead MODEL`（代表を替える）、`/rounds N`（周回の上限）、`/stop`（今の話し合いを止める）、`/help` |
-| 動く場所 | 3 つのモデルと司会は、1 つのジョブ（確保ジョブ。なければ確認して作る。`--overlap JOBID` で指定も可）の中で動く |
+| 動く場所 | 3 つのモデルと司会は、1 つのジョブ（確保ジョブ。なければ確認して作る。`--overlap JOBID` で指定も可）の中で動く。[ローカル版](local.md)ではこのマシンで動く |
 | 伝言 | グループのモデルは、実行中のセッションへ伝言を送れない |
 | 記録 | 共有フォルダの `overseer/groups/<日時>/chat.jsonl`。`agentrun group show [-f]` で表示 |
 | 閉じる・再開 | `agentrun group stop` で 3 つのセッションと司会を止め、後片付けを待ってから tmux を閉じる（tmux を直接閉じると後片付けが途中で終わることがある）。`agentrun group resume` で 3 つのセッションを前の会話の続きから起動し直す |
