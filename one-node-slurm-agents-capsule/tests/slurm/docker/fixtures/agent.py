@@ -436,6 +436,72 @@ if options.get("message"):
                           input=json.dumps({"hook_event_name": "Stop", "stop_hook_active": True}),
                           capture_output=True, text=True, timeout=30)
     Path("/runs/artifacts/message.txt").write_text(hook.stdout + hook.stderr)
+if options.get("group"):
+    # A member of a group chat (agent-groupchat): an idle TUI with an input box that the terminal
+    # relay pastes each turn into; the reply goes to the native transcript, and the Stop hook marks
+    # the end of the turn, as with a real CLI.
+    from datetime import datetime, timezone
+
+    def stop_hook():
+        subprocess.run(["python3", "/home/sandbox/ai-agent-config/common/hooks/session_log.py"],
+                       input=json.dumps({"hook_event_name": "Stop", "stop_hook_active": True}),
+                       capture_output=True, text=True, timeout=30)
+
+    def input_box():
+        rule = "─" * 40
+        box = f"\r\n› \r\n" if AGENT == "codex" else f"\r\n{rule}\r\n{'❯' if AGENT == 'claude' else '>'} \r\n{rule}"
+        os.write(1, ("\x1b[2J\x1b[H" + box).encode())
+
+    def record(prompt, answer):
+        stamp = datetime.now(timezone.utc).isoformat()
+        if AGENT == "codex":
+            path = next(NATIVE.rglob(f"rollout-{ident}.jsonl"))
+            lines = [{"type": "response_item", "timestamp": stamp, "payload": {
+                "type": "message", "role": role, "content": [{"type": kind, "text": text}]}}
+                for role, kind, text in (("user", "input_text", prompt), ("assistant", "output_text", answer))]
+        elif AGENT == "agy":
+            path = AGY / "brain" / ident / ".system_generated/logs/transcript.jsonl"
+            start = len(path.read_text().splitlines())
+            lines = [{"step_index": start, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                      "created_at": stamp, "content": f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"},
+                     {"step_index": start + 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                      "created_at": stamp, "content": answer}]
+        else:
+            path = HOME / f".claude/projects/-workspace/{ident}.jsonl"
+            lines = [{"sessionId": ident, "type": role, "uuid": str(uuid.uuid4()), "timestamp": stamp,
+                      "message": {"role": role, "content": [{"type": "text", "text": text}]}}
+                     for role, text in (("user", prompt), ("assistant", answer))]
+        with path.open("a") as stream:
+            stream.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+
+    if os.isatty(0):
+        tty.setraw(0)
+    stop_hook()
+    input_box()
+    pending = b""
+    while True:
+        data = os.read(0, 65536)
+        if not data:
+            break
+        pending += data
+        start, end = pending.find(b"\x1b[200~"), pending.find(b"\x1b[201~")
+        if start < 0 or end < 0 or b"\r" not in pending[end:]:
+            continue
+        prompt = pending[start + 6:end].decode().replace("\r", "\n")
+        pending = b""
+        if "あなたは代表です" in prompt:
+            answer = f"FIXTURE OPENING BY {PROVIDER}"
+        elif "代表のあなたの番です" in prompt or "話し合いをここで締めます" in prompt:
+            answer = f"【結論】 FIXTURE CONCLUSION BY {PROVIDER} AFTER " + ",".join(
+                name for name in ("claude", "codex", "antigravity") if f"FIXTURE VIEW FROM {name}" in prompt)
+        else:
+            answer = f"FIXTURE VIEW FROM {PROVIDER}"
+        record(prompt, answer)
+        os.write(1, f"\r\n{answer}\r\n".encode())
+        time.sleep(0.2)
+        stop_hook()
+        input_box()
+    raise SystemExit(0)
 if options.get("hold"):
     if os.isatty(0):
         tty.setraw(0)

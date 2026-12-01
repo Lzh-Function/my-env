@@ -1324,6 +1324,104 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertIn("再開する対話セッションはありません", self.cli(repo, "hold", "resume", "--yes", "--no-attach",
                                                                "--from", old[0]).stdout)
 
+    def test_group_chat_runs_three_overseers_and_a_moderator_in_a_hold_job(self):
+        work = Path(tempfile.mkdtemp(prefix="group chat ", dir="/shared/work"))
+        extension = work / "agent-groupchat"
+        shutil.copytree("/opt/agent-groupchat", extension)
+        registry = work / "extensions.json"
+        registry.write_text(json.dumps({"extensions": [str(extension)]}))
+        shared = work / "shared"
+        shared.mkdir()
+        env = dict(os.environ, AGENTRUN_SHARED_DIR=str(shared), AGENTRUN_EXTENSIONS_FILE=str(registry))
+        workspace = shared / "overseer"
+        workspace.mkdir()
+        self.options(workspace, group=True, cpus=4)
+        self.cli(work, "hold", "start", "--time", "00:10:00", env=env)
+
+        def release_all():
+            # Stop the sessions the way the user does, so they clean up (their reader services' /tmp
+            # folders) before the hold job goes.
+            subprocess.run([str(LAUNCHER), "group", "stop", "--yes"], cwd=work, env=env, capture_output=True, timeout=200)
+            command(["tmux", "kill-server"])
+            for job in command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split():
+                command(["scancel", job])
+            self.wait(lambda: not command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.strip(), 60)
+
+        self.addCleanup(release_all)
+        started = self.cli(work, "group", "start", "--no-attach", env=env)
+        self.assertIn("tmux attach -t agentrun-group", started.stdout)
+        windows = command(["tmux", "list-windows", "-t", "agentrun-group", "-F", "#{window_name}"]).stdout.split()
+        self.assertEqual(windows, ["chat", "claude", "codex", "antigravity"])
+        group = next((shared / "overseer/groups").iterdir())
+
+        def ready():
+            runs = [group / "members" / f"{agent}.run" for agent in ("claude", "codex", "antigravity")]
+            if not all(path.exists() for path in runs):
+                return False
+            return all((Path(path.read_text().strip()) / "live/.agent_stopped_at").exists() for path in runs)
+
+        self.wait(ready, 240)
+        # The user speaks in the input pane (the active pane of the chat window).
+        command(["tmux", "send-keys", "-t", "agentrun-group:chat", "-l", "CLUSTER GROUP QUESTION"])
+        command(["tmux", "send-keys", "-t", "agentrun-group:chat", "Enter"])
+
+        def concluded():
+            lines = [json.loads(line) for line in (group / "chat.jsonl").read_text().splitlines() if line.strip()]
+            return lines if any(line["kind"] == "conclusion" for line in lines) else None
+
+        lines = self.wait(concluded, 240)
+        said = [(line["who"], line["kind"], line["text"]) for line in lines if line["kind"] != "note"]
+        self.assertEqual(said, [
+            ("user", "say", "CLUSTER GROUP QUESTION"),
+            ("claude", "say", "FIXTURE OPENING BY claude"),
+            ("codex", "say", "FIXTURE VIEW FROM codex"),
+            ("antigravity", "say", "FIXTURE VIEW FROM antigravity"),
+            ("claude", "conclusion", "FIXTURE CONCLUSION BY claude AFTER codex,antigravity"),
+        ])
+        # Each member is an overseer of the group, which may not send messages; all ran in the hold job.
+        hold = command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split()[0]
+        for agent in ("claude", "codex", "antigravity"):
+            run = Path((group / "members" / f"{agent}.run").read_text().strip())
+            self.assertEqual(json.loads((run / "overseer.json").read_text())["group"], str(group))
+            self.assertEqual((run / "live/slurm_job_id.txt").read_text().strip(), hold)
+            self.assertEqual(len(list((run / "live/inbox/delivered").glob("*.json"))), 2 if agent == "claude" else 1)
+        pane = command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", "agentrun-group:chat.0"]).stdout
+        self.assertIn("FIXTURE CONCLUSION BY claude", pane)
+        shown = self.cli(work, "group", "show", env=env).stdout
+        self.assertIn("CLUSTER GROUP QUESTION", shown)
+        self.assertIn("【結論】", shown)
+        self.assertIn("動いている", self.cli(work, "group", "list", env=env).stdout)
+        # Closing the tmux session ends every session; resume brings the group back where it was.
+        stopped = subprocess.run([str(LAUNCHER), "group", "stop", "--yes"], cwd=work, env=env, capture_output=True,
+                                 text=True, timeout=200)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertIn("グループを止めました", stopped.stdout)
+        self.assertNotIn("後片付けが終わっていない", stopped.stdout)
+        first = {agent: (group / "members" / f"{agent}.run").read_text() for agent in ("claude", "codex", "antigravity")}
+        for path in first.values():  # each launcher saved the conversation and removed the home
+            self.assertFalse((Path(path.strip()) / "home").exists(), path)
+            self.assertTrue((Path(path.strip()) / "live/history_export.json").exists(), path)
+        self.wait(lambda: not (group / "moderator.alive").exists(), 60)
+        self.assertNotEqual(command(["tmux", "has-session", "-t", "=agentrun-group"]).returncode, 0)
+        resumed = self.cli(work, "group", "resume", "--no-attach", env=env)
+        self.assertIn("tmux attach -t agentrun-group", resumed.stdout)
+        self.wait(lambda: all((group / "members" / f"{agent}.run").read_text() != first[agent]
+                              for agent in first) and ready(), 240)
+        # The resumed sessions' reader services removed the folders the stopped ones left in /tmp.
+        def node_folders():
+            listed = command(["srun", f"--jobid={hold}", "--overlap", "--ntasks=1", "bash", "-c",
+                              "ls -d /tmp/agentrun-overseer.* 2>/dev/null || true"])
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            return listed.stdout.split()
+
+        self.wait(lambda: len(node_folders()) == 3, 120)  # one per resumed session, the stopped ones' gone
+        command(["tmux", "send-keys", "-t", "agentrun-group:chat", "-l", "SECOND QUESTION"])
+        command(["tmux", "send-keys", "-t", "agentrun-group:chat", "Enter"])
+        self.wait(lambda: (lambda lines: sum(line["kind"] == "conclusion" for line in lines) == 2)(
+            [json.loads(line) for line in (group / "chat.jsonl").read_text().splitlines() if line.strip()]), 240)
+        claude = Path((group / "members/claude.run").read_text().strip())
+        self.assertIn("_resume-", claude.name)
+
     def test_validate_doctor_goal_dry_run_smoke_and_run_commands(self):
         repo = self.repo("commands")
         for args in [("validate",), ("doctor", "--all"), ("agents",), ("init-goal",)]:

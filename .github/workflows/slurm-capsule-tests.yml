@@ -3,10 +3,12 @@ on:
   push:
     paths:
       - 'one-node-slurm-agents-capsule/**'
+      - 'agent-groupchat/**'
       - '.github/workflows/slurm-capsule-tests.yml'
   pull_request:
     paths:
       - 'one-node-slurm-agents-capsule/**'
+      - 'agent-groupchat/**'
       - '.github/workflows/slurm-capsule-tests.yml'
   workflow_dispatch:
 permissions:
@@ -30,6 +32,9 @@ jobs:
             echo "previous=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" >> "$GITHUB_OUTPUT"
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+      - name: Group chat extension tests
+        working-directory: agent-groupchat
+        run: python3 -m unittest discover -s tests -v
       - name: Real Slurm and Apptainer tests and Python regression tests
         run: tests/slurm/docker/run.sh
       - name: Capture runner diagnostics

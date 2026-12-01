@@ -1,0 +1,11 @@
+{
+  "name": "agent-groupchat",
+  "description": "ユーザーと claude・codex・antigravity の監督セッションで話すグループチャット（agentrun group）",
+  "commands": [
+    {
+      "name": "group",
+      "run": "bin/agentgroup",
+      "description": "3 つのモデルのグループチャット（監督セッション）を始める・再開する・記録を見る"
+    }
+  ]
+}

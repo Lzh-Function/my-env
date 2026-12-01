@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the group chat from this checkout (agentrun runs it for `agentrun group`; no install needed).
+here="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_groupchat "$@"

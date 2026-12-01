@@ -49,6 +49,9 @@ COPY docs/history-examples /opt/capsule/docs/history-examples
 COPY install.sh uninstall.sh /opt/capsule/
 COPY secrets/.env.example secrets/gh.env.example /opt/capsule/secrets/
 COPY tests/slurm/docker /opt/cluster-test
+COPY --from=groupchat agentrun-extension.json /opt/agent-groupchat/agentrun-extension.json
+COPY --from=groupchat bin /opt/agent-groupchat/bin
+COPY --from=groupchat agent_groupchat /opt/agent-groupchat/agent_groupchat
 COPY tests/slurm/docker/slurm.conf /etc/slurm/slurm.conf
 COPY tests/slurm/docker/cgroup.conf /etc/slurm/cgroup.conf
 RUN chmod 755 /opt/cluster-test/entrypoint.sh && \
