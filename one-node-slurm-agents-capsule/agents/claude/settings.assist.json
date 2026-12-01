@@ -3,13 +3,7 @@
   "runtimeProfile": "assist",
   "permissions": {
     "deny": [
-      "Bash(pip *)",
-      "Bash(sudo *)",
-      "Bash(apt *)",
-      "Read(~/.ssh/**)",
-      "Read(.env)",
-      "Read(.env.*)"
+      "Bash(apt *)"
     ]
   }
 }
-

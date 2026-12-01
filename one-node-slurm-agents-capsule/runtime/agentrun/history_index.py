@@ -17,6 +17,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from common_util import short_path
 from history_export import SECTION_HEAD, archive_key, chronological, history_root
 from obsidian_note import FORMAT, GUIDE, obsidian_body, zone
 from sessions import safe_text
@@ -117,11 +118,6 @@ def first_request(markdown):
 def one_line(text, width):
     text = " ".join(safe_text(text).split())
     return text if len(text) <= width else text[:width - 1] + "…"
-
-
-def short_path(path):
-    home = str(Path.home())
-    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
 
 
 def snippets(markdown, words, limit=2, width=48):
@@ -810,7 +806,7 @@ def choices(found, limit):
 
 def running_runs(parent):
     """Runs whose session is still open: this directory's runs and those the launch registry knows."""
-    from auth_sync import live
+    from common_util import live
     from run_menu import all_runs, first_line, running_jobs
     jobs = running_jobs()
     if jobs is None:

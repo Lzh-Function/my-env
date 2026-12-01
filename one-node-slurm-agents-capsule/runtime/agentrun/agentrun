@@ -6,6 +6,9 @@ source "$ROOT_DIR/runtime/agentrun/process-cleanup.sh"
 DEFAULT_AGENT="claude"
 SUPPORTED_AGENTS=(codex claude antigravity)
 PROFILES="assist experiment campaign"
+# Reviewer settings a run keeps and a resume restores (run_settings.py REVIEW_ENV is the same list).
+REVIEW_ENV_KEYS=(AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT AGENT_REVIEW_CLAUDE_MODEL AGENT_REVIEW_CLAUDE_EFFORT
+    AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT AGENT_REVIEW_ACTIVE_TIMEOUT)
 
 usage() {
     cat <<'USAGE'
@@ -118,29 +121,12 @@ require_supported_agent() {
     }
 }
 
-# Every worker agent can also be a cross-review reviewer, so both lists are the same.
-AUTH_AGENTS=("${SUPPORTED_AGENTS[@]}")
-
-require_auth_agent() {
-    require_supported_agent "$1"
-}
-
 # The command each agent's CLI is installed as.
 agent_cli() {
     case "$1" in
         antigravity) printf 'agy\n' ;;
         *) printf '%s\n' "$1" ;;
     esac
-}
-
-first_available() {
-    for cmd in "$@"; do
-        if command -v "$cmd" >/dev/null 2>&1; then
-            command -v "$cmd"
-            return 0
-        fi
-    done
-    return 1
 }
 
 # --- wizard UI backend: gum -> whiptail/dialog -> plain read/select ---
@@ -410,6 +396,7 @@ if agent == "codex":
 PY
 }
 
+# A mode's own config.MODE.toml, when someone adds one, takes the place of config.toml.
 codex_config_source() {
     local mode="${1:-}"
     if [ "$mode" = "assist" ] && [ -f "$ROOT_DIR/agents/codex/config.assist.toml" ]; then
@@ -1130,9 +1117,7 @@ apptainer_command() {
             "$ROOT_DIR/runtime/agentrun/overseer-client"
     fi
     local review_key
-    for review_key in AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT \
-        AGENT_REVIEW_CLAUDE_MODEL AGENT_REVIEW_CLAUDE_EFFORT AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT AGENT_REVIEW_ACTIVE_TIMEOUT \
-        AGENTRUN_TIMEZONE AGENTRUN_SESSION_LOG_INTERVAL; do
+    for review_key in "${REVIEW_ENV_KEYS[@]}" AGENTRUN_TIMEZONE AGENTRUN_SESSION_LOG_INTERVAL; do
         if [ -n "${!review_key:-}" ]; then
             printf ' --env %q' "$review_key=${!review_key}"
         fi
@@ -1392,15 +1377,128 @@ check_agent_auth() {
     return "$failed"
 }
 
-codex_hooks_manifest() {
-    printf '%s\n' "$ROOT_DIR/agents/codex/hooks.manifest.json"
+# Each agent's hooks come from agents/AGENT/hooks.manifest.json: validate checks the manifest and
+# that the generated file matches it, and sync-AGENT writes the generated file again.
+hooks_manifest() {
+    printf '%s\n' "$ROOT_DIR/agents/$1/hooks.manifest.json"
+}
+
+# The file sync-AGENT generates, and the agent's link to the shared rules.
+hooks_generated() {
+    case "$1" in
+        codex) printf 'requirements.toml' ;;
+        antigravity) printf 'hooks.json' ;;
+        claude) printf 'settings.json' ;;
+    esac
+}
+
+rules_link() {
+    case "$1" in
+        codex) printf 'AGENTS.md' ;;
+        antigravity) printf 'GEMINI.md' ;;
+        claude) printf 'CLAUDE.md' ;;
+    esac
+}
+
+# The jq test of a manifest's shape: Claude's is the oldest and the strictest about matchers;
+# agy accepts only the events it knows.
+hooks_manifest_shape() {
+    case "$1" in
+        claude) printf '%s' '
+      type == "object" and
+      (.hooks | type == "array" and all(.[]; (
+        .event | type == "string"
+      ) and (
+        .matcher | type == "string"
+      ) and (
+        .entries | type == "array" and all(.[]; (.script | type == "string"))
+      ))) and
+      ((.ignored // []) | type == "array" and all(.[]; type == "string"))
+    ' ;;
+        *)
+            local event='(.event | type == "string" and length > 0)'
+            [ "$1" != antigravity ] || event='(.event | IN("PreToolUse", "PostToolUse", "Stop", "SessionStart", "PreInvocation", "PostInvocation"))'
+            printf '%s' '
+      type == "object" and
+      ((.hooks // []) | type == "array" and all(.[];
+        type == "object" and
+        '"$event"' and
+        (.matcher | type == "string" or type == "null") and
+        (.entries | type == "array" and all(.[]; type == "object" and (.script | type == "string" and length > 0)))
+      )) and
+      ((.ignored // []) | type == "array" and all(.[]; type == "string"))
+    ' ;;
+    esac
+}
+
+hook_name_ok() {
+    case "$1" in
+        ""|*/*|*..*|*[!A-Za-z0-9_.-]*) return 1 ;;
+    esac
+}
+
+validate_hook_manifest() {
+    local agent="$1" manifest hook failed=0 event label
+    manifest="$(hooks_manifest "$agent")"
+    if [ ! -f "$manifest" ]; then
+        printf '[FAIL] agents/%s/hooks.manifest.json\n' "$agent"
+        return 1
+    fi
+    if ! jq -e "$(hooks_manifest_shape "$agent")" "$manifest" >/dev/null; then
+        printf '[FAIL] %s-hooks-manifest:shape\n' "$agent"
+        return 1
+    fi
+    # Claude lists each hook once; the others list each hook with its event.
+    local listing='.hooks[] | .event as $e | .entries[].script | [$e, .] | @tsv'
+    [ "$agent" != claude ] || listing='[.hooks[].entries[].script] | unique[]'
+    while IFS= read -r label; do
+        hook="${label##*$'\t'}" event="${label%%$'\t'*}"
+        [ -n "$hook" ] || continue
+        [ "$hook" != "$event" ] && label="$event:$hook" || label="$hook"
+        if ! hook_name_ok "$hook"; then
+            printf '[FAIL] %s-hooks-manifest:invalid-name:%s\n' "$agent" "$hook"
+            failed=1
+        elif [ -x "$ROOT_DIR/common/hooks/$hook" ]; then
+            printf '[OK] %s-hooks-manifest:%s\n' "$agent" "$label"
+        else
+            printf '[FAIL] %s-hooks-manifest:%s\n' "$agent" "$label"
+            failed=1
+        fi
+    done < <(jq -r "$listing" "$manifest")
+    while IFS= read -r hook; do
+        [ -n "$hook" ] || continue
+        if ! hook_name_ok "$hook"; then
+            printf '[FAIL] %s-hooks-manifest:invalid-ignored-name:%s\n' "$agent" "$hook"
+            failed=1
+        elif [ -e "$ROOT_DIR/common/hooks/$hook" ]; then
+            printf '[OK] %s-hooks-ignored:%s\n' "$agent" "$hook"
+        else
+            printf '[FAIL] %s-hooks-ignored:%s\n' "$agent" "$hook"
+            failed=1
+        fi
+    done < <(jq -r '(.ignored // [])[]' "$manifest")
+    local covered unclassified=0 hook_path
+    covered="$(jq -r '.hooks[].entries[].script, (.ignored // [])[]' "$manifest")"
+    for hook_path in "$ROOT_DIR"/common/hooks/*.py; do
+        [ -e "$hook_path" ] || continue
+        hook="$(basename "$hook_path")"
+        if ! printf '%s\n' "$covered" | grep -Fxq "$hook"; then
+            printf '[FAIL] %s-hooks-unclassified:%s - hooks か ignored に追加してください\n' "$agent" "$hook"
+            unclassified=1
+            failed=1
+        fi
+    done
+    if [ "$unclassified" -eq 0 ]; then
+        printf '[OK] %s-hooks-classified:all-common-hooks\n' "$agent"
+    fi
+    return "$failed"
 }
 
 render_codex_requirements_toml() {
     local output="$1"
     local prefix="$CONTAINER_CONFIG_DIR/common/hooks/"
     local manifest
-    manifest="$(codex_hooks_manifest)"
+    manifest="$(hooks_manifest codex)"
     {
         printf '[features]\nhooks = true\n\n[hooks]\nmanaged_dir = "%s"\n\n' "${prefix%/}"
         jq -rj --arg prefix "$prefix" '
@@ -1420,104 +1518,6 @@ render_codex_requirements_toml() {
             )
         ' "$manifest"
     } > "$output"
-}
-
-validate_codex_hook_manifest() {
-    local manifest hook failed=0 event
-    manifest="$(codex_hooks_manifest)"
-    if [ ! -f "$manifest" ]; then
-        printf '[FAIL] agents/codex/hooks.manifest.json\n'
-        return 1
-    fi
-    if ! jq -e '
-      type == "object" and
-      ((.hooks // []) | type == "array" and all(.[];
-        type == "object" and
-        (.event | type == "string" and length > 0) and
-        (.matcher | type == "string" or type == "null") and
-        (.entries | type == "array" and all(.[]; type == "object" and (.script | type == "string" and length > 0)))
-      )) and
-      ((.ignored // []) | type == "array" and all(.[]; type == "string"))
-    ' "$manifest" >/dev/null; then
-        printf '[FAIL] codex-hooks-manifest:shape\n'
-        return 1
-    fi
-    while IFS=$'\t' read -r event hook; do
-        [ -n "$hook" ] || continue
-        case "$hook" in
-            ""|*/*|*..*|*[!A-Za-z0-9_.-]*)
-                printf '[FAIL] codex-hooks-manifest:invalid-name:%s\n' "$hook"
-                failed=1
-                continue
-                ;;
-        esac
-        if [ -x "$ROOT_DIR/common/hooks/$hook" ]; then
-            printf '[OK] codex-hooks-manifest:%s:%s\n' "$event" "$hook"
-        else
-            printf '[FAIL] codex-hooks-manifest:%s:%s\n' "$event" "$hook"
-            failed=1
-        fi
-    done < <(jq -r '.hooks[] | .event as $e | .entries[].script | [$e, .] | @tsv' "$manifest")
-    while IFS= read -r hook; do
-        [ -n "$hook" ] || continue
-        case "$hook" in
-            ""|*/*|*..*|*[!A-Za-z0-9_.-]*)
-                printf '[FAIL] codex-hooks-manifest:invalid-ignored-name:%s\n' "$hook"
-                failed=1
-                continue
-                ;;
-        esac
-        if [ -e "$ROOT_DIR/common/hooks/$hook" ]; then
-            printf '[OK] codex-hooks-ignored:%s\n' "$hook"
-        else
-            printf '[FAIL] codex-hooks-ignored:%s\n' "$hook"
-            failed=1
-        fi
-    done < <(jq -r '(.ignored // [])[]' "$manifest")
-    local covered
-    local unclassified=0
-    covered="$(jq -r '.hooks[].entries[].script, (.ignored // [])[]' "$manifest")"
-    for hook_path in "$ROOT_DIR"/common/hooks/*.py; do
-        [ -e "$hook_path" ] || continue
-        hook="$(basename "$hook_path")"
-        if printf '%s\n' "$covered" | grep -Fxq "$hook"; then
-            :
-        else
-            printf '[FAIL] codex-hooks-unclassified:%s - hooks か ignored に追加してください\n' "$hook"
-            unclassified=1
-            failed=1
-        fi
-    done
-    if [ "$unclassified" -eq 0 ]; then
-        printf '[OK] codex-hooks-classified:all-common-hooks\n'
-    fi
-    return "$failed"
-}
-
-command_sync_codex() {
-    if [ "$#" -ne 0 ]; then
-        printf 'sync-codex に引数は要りません\n' >&2
-        return 2
-    fi
-    if ! command -v jq >/dev/null 2>&1; then
-        printf 'sync-codex には jq が必要です\n' >&2
-        return 1
-    fi
-    validate_codex_hook_manifest >/dev/null
-    local tmp
-    tmp="$(mktemp)"
-    render_codex_requirements_toml "$tmp"
-    mv "$tmp" "$ROOT_DIR/agents/codex/requirements.toml"
-    chmod 0644 "$ROOT_DIR/agents/codex/requirements.toml"
-    ln -sfnT ../../common/AGENTS.md "$ROOT_DIR/agents/codex/AGENTS.md"
-    ln -sfnT ../../common/skills "$ROOT_DIR/agents/codex/skills"
-    printf '[OK] agents/codex/hooks.manifest.json から agents/codex/requirements.toml を作り直しました\n'
-    printf '[OK] agents/codex/AGENTS.md -> ../../common/AGENTS.md のリンクを張り直しました\n'
-    printf '[OK] agents/codex/skills -> ../../common/skills のリンクを張り直しました\n'
-}
-
-antigravity_hooks_manifest() {
-    printf '%s\n' "$ROOT_DIR/agents/antigravity/hooks.manifest.json"
 }
 
 # agy hooks.json: one named hook "agentrun". Tool events group handlers under a
@@ -1542,133 +1542,7 @@ render_antigravity_hooks_json() {
               [.[].entries[] | handler($event)]
             end)}
         ) | from_entries)}
-    ' "$(antigravity_hooks_manifest)" > "$output"
-}
-
-validate_antigravity_hook_manifest() {
-    local manifest hook failed=0 event
-    manifest="$(antigravity_hooks_manifest)"
-    if [ ! -f "$manifest" ]; then
-        printf '[FAIL] agents/antigravity/hooks.manifest.json\n'
-        return 1
-    fi
-    if ! jq -e '
-      type == "object" and
-      ((.hooks // []) | type == "array" and all(.[];
-        type == "object" and
-        (.event | IN("PreToolUse", "PostToolUse", "Stop", "SessionStart", "PreInvocation", "PostInvocation")) and
-        (.matcher | type == "string" or type == "null") and
-        (.entries | type == "array" and all(.[]; type == "object" and (.script | type == "string" and length > 0)))
-      )) and
-      ((.ignored // []) | type == "array" and all(.[]; type == "string"))
-    ' "$manifest" >/dev/null; then
-        printf '[FAIL] antigravity-hooks-manifest:shape\n'
-        return 1
-    fi
-    while IFS=$'\t' read -r event hook; do
-        [ -n "$hook" ] || continue
-        case "$hook" in
-            ""|*/*|*..*|*[!A-Za-z0-9_.-]*)
-                printf '[FAIL] antigravity-hooks-manifest:invalid-name:%s\n' "$hook"
-                failed=1
-                continue
-                ;;
-        esac
-        if [ -x "$ROOT_DIR/common/hooks/$hook" ]; then
-            printf '[OK] antigravity-hooks-manifest:%s:%s\n' "$event" "$hook"
-        else
-            printf '[FAIL] antigravity-hooks-manifest:%s:%s\n' "$event" "$hook"
-            failed=1
-        fi
-    done < <(jq -r '.hooks[] | .event as $e | .entries[].script | [$e, .] | @tsv' "$manifest")
-    while IFS= read -r hook; do
-        [ -n "$hook" ] || continue
-        case "$hook" in
-            ""|*/*|*..*|*[!A-Za-z0-9_.-]*)
-                printf '[FAIL] antigravity-hooks-manifest:invalid-ignored-name:%s\n' "$hook"
-                failed=1
-                continue
-                ;;
-        esac
-        if [ -e "$ROOT_DIR/common/hooks/$hook" ]; then
-            printf '[OK] antigravity-hooks-ignored:%s\n' "$hook"
-        else
-            printf '[FAIL] antigravity-hooks-ignored:%s\n' "$hook"
-            failed=1
-        fi
-    done < <(jq -r '(.ignored // [])[]' "$manifest")
-    local covered unclassified=0
-    covered="$(jq -r '.hooks[].entries[].script, (.ignored // [])[]' "$manifest")"
-    for hook_path in "$ROOT_DIR"/common/hooks/*.py; do
-        [ -e "$hook_path" ] || continue
-        hook="$(basename "$hook_path")"
-        if ! printf '%s\n' "$covered" | grep -Fxq "$hook"; then
-            printf '[FAIL] antigravity-hooks-unclassified:%s - hooks か ignored に追加してください\n' "$hook"
-            unclassified=1
-            failed=1
-        fi
-    done
-    if [ "$unclassified" -eq 0 ]; then
-        printf '[OK] antigravity-hooks-classified:all-common-hooks\n'
-    fi
-    return "$failed"
-}
-
-command_sync_antigravity() {
-    if [ "$#" -ne 0 ]; then
-        printf 'sync-antigravity に引数は要りません\n' >&2
-        return 2
-    fi
-    if ! command -v jq >/dev/null 2>&1; then
-        printf 'sync-antigravity には jq が必要です\n' >&2
-        return 1
-    fi
-    validate_antigravity_hook_manifest >/dev/null
-    local tmp
-    tmp="$(mktemp)"
-    render_antigravity_hooks_json "$tmp"
-    mv "$tmp" "$ROOT_DIR/agents/antigravity/hooks.json"
-    chmod 0644 "$ROOT_DIR/agents/antigravity/hooks.json"
-    ln -sfnT ../../common/AGENTS.md "$ROOT_DIR/agents/antigravity/GEMINI.md"
-    ln -sfnT ../../common/skills "$ROOT_DIR/agents/antigravity/skills"
-    printf '[OK] agents/antigravity/hooks.manifest.json から agents/antigravity/hooks.json を作り直しました\n'
-    printf '[OK] agents/antigravity/GEMINI.md -> ../../common/AGENTS.md のリンクを張り直しました\n'
-    printf '[OK] agents/antigravity/skills -> ../../common/skills のリンクを張り直しました\n'
-}
-
-validate_antigravity_sync() {
-    local failed=0 tmp
-    if validate_antigravity_hook_manifest; then
-        printf '[OK] antigravity-hooks-manifest\n'
-    else
-        failed=1
-    fi
-    tmp="$(mktemp)"
-    render_antigravity_hooks_json "$tmp"
-    if cmp -s "$tmp" "$ROOT_DIR/agents/antigravity/hooks.json"; then
-        printf '[OK] antigravity-hooks-generated:agents/antigravity/hooks.json\n'
-    else
-        printf '[FAIL] antigravity-hooks-generated:agents/antigravity/hooks.json - agentrun sync-antigravity で直してください\n'
-        failed=1
-    fi
-    rm -f "$tmp"
-    if [ "$(readlink "$ROOT_DIR/agents/antigravity/GEMINI.md" 2>/dev/null || true)" = "../../common/AGENTS.md" ]; then
-        printf '[OK] antigravity-agents-link:agents/antigravity/GEMINI.md\n'
-    else
-        printf '[FAIL] antigravity-agents-link:agents/antigravity/GEMINI.md - agentrun sync-antigravity で直してください\n'
-        failed=1
-    fi
-    if [ "$(readlink "$ROOT_DIR/agents/antigravity/skills" 2>/dev/null || true)" = "../../common/skills" ]; then
-        printf '[OK] antigravity-skills-link:agents/antigravity/skills\n'
-    else
-        printf '[FAIL] antigravity-skills-link:agents/antigravity/skills - agentrun sync-antigravity で直してください\n'
-        failed=1
-    fi
-    return "$failed"
-}
-
-claude_hooks_manifest() {
-    printf '%s\n' "$ROOT_DIR/agents/claude/hooks.manifest.json"
+    ' "$(hooks_manifest antigravity)" > "$output"
 }
 
 render_claude_settings_hooks() {
@@ -1690,166 +1564,85 @@ render_claude_settings_hooks() {
         ]
       }) |
       from_entries
-    ' "$(claude_hooks_manifest)" > "$output"
+    ' "$(hooks_manifest claude)" > "$output"
 }
 
-validate_claude_hook_manifest() {
-    local manifest hook failed=0
-    manifest="$(claude_hooks_manifest)"
-    if [ ! -f "$manifest" ]; then
-        printf '[FAIL] agents/claude/hooks.manifest.json\n'
-        return 1
-    fi
-    if ! jq -e '
-      type == "object" and
-      (.hooks | type == "array" and all(.[]; (
-        .event | type == "string"
-      ) and (
-        .matcher | type == "string"
-      ) and (
-        .entries | type == "array" and all(.[]; (.script | type == "string"))
-      ))) and
-      ((.ignored // []) | type == "array" and all(.[]; type == "string"))
-    ' "$manifest" >/dev/null; then
-        printf '[FAIL] claude-hooks-manifest:shape\n'
-        return 1
-    fi
-    while IFS= read -r hook; do
-        [ -n "$hook" ] || continue
-        case "$hook" in
-            ""|*/*|*..*|*[!A-Za-z0-9_.-]*)
-                printf '[FAIL] claude-hooks-manifest:invalid-name:%s\n' "$hook"
-                failed=1
-                continue
-                ;;
-        esac
-        if [ -x "$ROOT_DIR/common/hooks/$hook" ]; then
-            printf '[OK] claude-hooks-manifest:%s\n' "$hook"
-        else
-            printf '[FAIL] claude-hooks-manifest:%s\n' "$hook"
-            failed=1
-        fi
-    done < <(jq -r '[.hooks[].entries[].script] | unique[]' "$manifest")
-    while IFS= read -r hook; do
-        [ -n "$hook" ] || continue
-        case "$hook" in
-            ""|*/*|*..*|*[!A-Za-z0-9_.-]*)
-                printf '[FAIL] claude-hooks-manifest:invalid-ignored-name:%s\n' "$hook"
-                failed=1
-                continue
-                ;;
-        esac
-        if [ -e "$ROOT_DIR/common/hooks/$hook" ]; then
-            printf '[OK] claude-hooks-ignored:%s\n' "$hook"
-        else
-            printf '[FAIL] claude-hooks-ignored:%s\n' "$hook"
-            failed=1
-        fi
-    done < <(jq -r '(.ignored // [])[]' "$manifest")
-    local covered unclassified=0
-    covered="$(jq -r '[.hooks[].entries[].script, (.ignored // [])[]] | unique[]' "$manifest")"
-    for hook_path in "$ROOT_DIR"/common/hooks/*.py; do
-        [ -e "$hook_path" ] || continue
-        hook="$(basename "$hook_path")"
-        if printf '%s\n' "$covered" | grep -Fxq "$hook"; then
-            :
-        else
-            printf '[FAIL] claude-hooks-unclassified:%s - hooks か ignored に追加してください\n' "$hook"
-            unclassified=1
-            failed=1
-        fi
-    done
-    if [ "$unclassified" -eq 0 ]; then
-        printf '[OK] claude-hooks-classified:all-common-hooks\n'
-    fi
-    return "$failed"
+# What sync-AGENT writes: Codex's and agy's whole file, or the "hooks" of Claude's settings.json.
+render_hooks() {
+    case "$1" in
+        codex) render_codex_requirements_toml "$2" ;;
+        antigravity) render_antigravity_hooks_json "$2" ;;
+        claude) render_claude_settings_hooks "$2" ;;
+    esac
 }
 
-command_sync_claude() {
+command_sync_agent() {
+    local agent="$1"; shift
     if [ "$#" -ne 0 ]; then
-        printf 'sync-claude に引数は要りません\n' >&2
+        printf 'sync-%s に引数は要りません\n' "$agent" >&2
         return 2
     fi
     if ! command -v jq >/dev/null 2>&1; then
-        printf 'sync-claude には jq が必要です\n' >&2
+        printf 'sync-%s には jq が必要です\n' "$agent" >&2
         return 1
     fi
-    validate_claude_hook_manifest >/dev/null
-    local hooks_tmp settings_tmp
-    hooks_tmp="$(mktemp)"
-    settings_tmp="$(mktemp)"
-    render_claude_settings_hooks "$hooks_tmp"
-    jq --slurpfile h "$hooks_tmp" '.hooks = $h[0]' \
-        "$ROOT_DIR/agents/claude/settings.json" > "$settings_tmp"
-    mv "$settings_tmp" "$ROOT_DIR/agents/claude/settings.json"
-    chmod 0644 "$ROOT_DIR/agents/claude/settings.json"
-    rm -f "$hooks_tmp"
-    ln -sfnT ../../common/AGENTS.md "$ROOT_DIR/agents/claude/CLAUDE.md"
-    ln -sfnT ../../common/skills "$ROOT_DIR/agents/claude/skills"
-    printf '[OK] agents/claude/hooks.manifest.json から agents/claude/settings.json のフックを作り直しました\n'
-    printf '[OK] agents/claude/CLAUDE.md -> ../../common/AGENTS.md のリンクを張り直しました\n'
-    printf '[OK] agents/claude/skills -> ../../common/skills のリンクを張り直しました\n'
-}
-
-validate_claude_sync() {
-    local failed=0 hooks_tmp settings_hooks_tmp
-    if validate_claude_hook_manifest; then
-        printf '[OK] claude-hooks-manifest\n'
-    else
-        failed=1
-    fi
-    hooks_tmp="$(mktemp)"
-    settings_hooks_tmp="$(mktemp)"
-    render_claude_settings_hooks "$hooks_tmp"
-    jq '.hooks' "$ROOT_DIR/agents/claude/settings.json" > "$settings_hooks_tmp"
-    if cmp -s "$hooks_tmp" "$settings_hooks_tmp"; then
-        printf '[OK] claude-hooks-generated:agents/claude/settings.json\n'
-    else
-        printf '[FAIL] claude-hooks-generated:agents/claude/settings.json - agentrun sync-claude で直してください\n'
-        failed=1
-    fi
-    rm -f "$hooks_tmp" "$settings_hooks_tmp"
-    if [ "$(readlink "$ROOT_DIR/agents/claude/CLAUDE.md" 2>/dev/null || true)" = "../../common/AGENTS.md" ]; then
-        printf '[OK] claude-agents-link:agents/claude/CLAUDE.md\n'
-    else
-        printf '[FAIL] claude-agents-link:agents/claude/CLAUDE.md - agentrun sync-claude で直してください\n'
-        failed=1
-    fi
-    if [ "$(readlink "$ROOT_DIR/agents/claude/skills" 2>/dev/null || true)" = "../../common/skills" ]; then
-        printf '[OK] claude-skills-link:agents/claude/skills\n'
-    else
-        printf '[FAIL] claude-skills-link:agents/claude/skills - agentrun sync-claude で直してください\n'
-        failed=1
-    fi
-    return "$failed"
-}
-
-validate_codex_sync() {
-    local failed=0 tmp
-    if validate_codex_hook_manifest; then
-        printf '[OK] codex-hooks-manifest\n'
-    else
-        failed=1
-    fi
+    validate_hook_manifest "$agent" >/dev/null
+    local dir="$ROOT_DIR/agents/$agent" generated rules tmp settings_tmp
+    generated="$(hooks_generated "$agent")" rules="$(rules_link "$agent")"
     tmp="$(mktemp)"
-    render_codex_requirements_toml "$tmp"
-    if cmp -s "$tmp" "$ROOT_DIR/agents/codex/requirements.toml"; then
-        printf '[OK] codex-hooks-generated:agents/codex/requirements.toml\n'
+    render_hooks "$agent" "$tmp"
+    if [ "$agent" = claude ]; then
+        settings_tmp="$(mktemp)"
+        jq --slurpfile h "$tmp" '.hooks = $h[0]' "$dir/settings.json" > "$settings_tmp"
+        rm -f "$tmp"
+        tmp="$settings_tmp"
+    fi
+    mv "$tmp" "$dir/$generated"
+    chmod 0644 "$dir/$generated"
+    ln -sfnT ../../common/AGENTS.md "$dir/$rules"
+    ln -sfnT ../../common/skills "$dir/skills"
+    if [ "$agent" = claude ]; then
+        printf '[OK] agents/claude/hooks.manifest.json から agents/claude/settings.json のフックを作り直しました\n'
     else
-        printf '[FAIL] codex-hooks-generated:agents/codex/requirements.toml - agentrun sync-codex で直してください\n'
+        printf '[OK] agents/%s/hooks.manifest.json から agents/%s/%s を作り直しました\n' "$agent" "$agent" "$generated"
+    fi
+    printf '[OK] agents/%s/%s -> ../../common/AGENTS.md のリンクを張り直しました\n' "$agent" "$rules"
+    printf '[OK] agents/%s/skills -> ../../common/skills のリンクを張り直しました\n' "$agent"
+}
+
+validate_sync() {
+    local agent="$1" failed=0 tmp current generated rules
+    local dir="$ROOT_DIR/agents/$agent"
+    generated="$(hooks_generated "$agent")" rules="$(rules_link "$agent")"
+    if validate_hook_manifest "$agent"; then
+        printf '[OK] %s-hooks-manifest\n' "$agent"
+    else
+        failed=1
+    fi
+    tmp="$(mktemp)" current="$dir/$generated"
+    render_hooks "$agent" "$tmp"
+    if [ "$agent" = claude ]; then
+        current="$(mktemp)"
+        jq '.hooks' "$dir/settings.json" > "$current"
+    fi
+    if cmp -s "$tmp" "$current"; then
+        printf '[OK] %s-hooks-generated:agents/%s/%s\n' "$agent" "$agent" "$generated"
+    else
+        printf '[FAIL] %s-hooks-generated:agents/%s/%s - agentrun sync-%s で直してください\n' "$agent" "$agent" "$generated" "$agent"
         failed=1
     fi
     rm -f "$tmp"
-    if [ "$(readlink "$ROOT_DIR/agents/codex/AGENTS.md" 2>/dev/null || true)" = "../../common/AGENTS.md" ]; then
-        printf '[OK] codex-agents-link:agents/codex/AGENTS.md\n'
+    [ "$agent" != claude ] || rm -f "$current"
+    if [ "$(readlink "$dir/$rules" 2>/dev/null || true)" = "../../common/AGENTS.md" ]; then
+        printf '[OK] %s-agents-link:agents/%s/%s\n' "$agent" "$agent" "$rules"
     else
-        printf '[FAIL] codex-agents-link:agents/codex/AGENTS.md - agentrun sync-codex で直してください\n'
+        printf '[FAIL] %s-agents-link:agents/%s/%s - agentrun sync-%s で直してください\n' "$agent" "$agent" "$rules" "$agent"
         failed=1
     fi
-    if [ "$(readlink "$ROOT_DIR/agents/codex/skills" 2>/dev/null || true)" = "../../common/skills" ]; then
-        printf '[OK] codex-skills-link:agents/codex/skills\n'
+    if [ "$(readlink "$dir/skills" 2>/dev/null || true)" = "../../common/skills" ]; then
+        printf '[OK] %s-skills-link:agents/%s/skills\n' "$agent" "$agent"
     else
-        printf '[FAIL] codex-skills-link:agents/codex/skills - agentrun sync-codex で直してください\n'
+        printf '[FAIL] %s-skills-link:agents/%s/skills - agentrun sync-%s で直してください\n' "$agent" "$agent" "$agent"
         failed=1
     fi
     return "$failed"
@@ -1951,14 +1744,28 @@ command_skill_install() {
     fi
 
     if [ "$installed" -gt 0 ]; then
-        command_sync_claude
-        command_sync_codex
-        command_sync_antigravity
+        command_sync_agent claude
+        command_sync_agent codex
+        command_sync_agent antigravity
     fi
 
     printf 'skill-install: 追加 %d 件、スキップ %d 件\n' "$installed" "$skipped"
     [ "$failed" -eq 0 ]
 }
+
+# check_line LABEL COMMAND...: prints "[OK] LABEL" when the command succeeds, else "[FAIL] LABEL" and fails.
+check_line() {
+    local label="$1"; shift
+    if "$@"; then
+        printf '[OK] %s\n' "$label"
+    else
+        printf '[FAIL] %s\n' "$label"
+        return 1
+    fi
+}
+
+json_ok() { jq empty "$1" >/dev/null 2>&1; }
+jsonl_ok() { sed '/^[[:space:]]*$/d' "$1" | jq -c . >/dev/null 2>&1; }
 
 command_validate() {
     local missing=0
@@ -1969,8 +1776,6 @@ command_validate() {
         agents/claude/hooks.manifest.json \
         agents/codex/AGENTS.md \
         agents/codex/config.toml \
-        agents/codex/config.assist.toml \
-        agents/codex/config.experiment.toml \
         agents/codex/hooks.manifest.json \
         agents/codex/requirements.toml \
         agents/antigravity/GEMINI.md \
@@ -1983,6 +1788,7 @@ command_validate() {
         runtime/apptainer/base-system.def \
         runtime/agentrun/sessions.py \
         runtime/agentrun/run_settings.py \
+        runtime/agentrun/common_util.py \
         runtime/agentrun/review_inputs.py \
         runtime/agentrun/history.py \
         runtime/agentrun/history_export.py \
@@ -2018,74 +1824,42 @@ command_validate() {
         runtime/gh-broker/git-remote-agentrun \
         runtime/agentrun/agentrun.bash
     do
-        if [ -e "$ROOT_DIR/$path" ]; then
-            printf '[OK] %s\n' "$path"
-        else
-            printf '[FAIL] %s\n' "$path"
-            missing=1
-        fi
+        check_line "$path" test -e "$ROOT_DIR/$path" || missing=1
     done
     for profile in $PROFILES; do
         local profile_path="$ROOT_DIR/profiles/$profile.yaml"
-        if [ -e "$profile_path" ]; then
-            printf '[OK] profiles/%s.yaml\n' "$profile"
+        if check_line "profiles/$profile.yaml" test -e "$profile_path"; then
             for key in "name:" "resources:" "outputs:" "policy:"; do
-                if grep -q "^$key" "$profile_path"; then
-                    printf '[OK] profiles/%s.yaml:%s\n' "$profile" "$key"
-                else
-                    printf '[FAIL] profiles/%s.yaml:%s\n' "$profile" "$key"
-                    missing=1
-                fi
+                check_line "profiles/$profile.yaml:$key" grep -q "^$key" "$profile_path" || missing=1
             done
         else
-            printf '[FAIL] profiles/%s.yaml\n' "$profile"
             missing=1
         fi
     done
     for hook in "$ROOT_DIR"/common/hooks/*; do
         [ -e "$hook" ] || continue
-        if [ -x "$hook" ]; then
-            printf '[OK] executable:%s\n' "${hook#$ROOT_DIR/}"
-        else
-            printf '[FAIL] executable:%s\n' "${hook#$ROOT_DIR/}"
-            missing=1
-        fi
+        check_line "executable:${hook#$ROOT_DIR/}" test -x "$hook" || missing=1
     done
     if command -v jq >/dev/null 2>&1; then
         while IFS= read -r json_file; do
-            if jq empty "$json_file" >/dev/null 2>&1; then
-                printf '[OK] json:%s\n' "${json_file#$ROOT_DIR/}"
-            else
-                printf '[FAIL] json:%s\n' "${json_file#$ROOT_DIR/}"
-                missing=1
-            fi
+            check_line "json:${json_file#$ROOT_DIR/}" json_ok "$json_file" || missing=1
         done < <(find "$ROOT_DIR/agents" -name '*.json' -type f)
     else
         printf '[FAIL] jq:not-found - jq がないので JSON を検証できません\n'
         missing=1
     fi
     while IFS= read -r toml_file; do
-        if grep -Eq '^\[.+\]' "$toml_file"; then
-            printf '[OK] toml-shape:%s\n' "${toml_file#$ROOT_DIR/}"
-        else
-            printf '[FAIL] toml-shape:%s\n' "${toml_file#$ROOT_DIR/}"
-            missing=1
-        fi
+        check_line "toml-shape:${toml_file#$ROOT_DIR/}" grep -Eq '^\[.+\]' "$toml_file" || missing=1
     done < <(find "$ROOT_DIR/agents" "$ROOT_DIR/tests" -name '*.toml' -type f)
     while IFS= read -r link; do
-        if [ -e "$link" ]; then
-            printf '[OK] symlink:%s\n' "${link#$ROOT_DIR/}"
-        else
-            printf '[FAIL] symlink:%s\n' "${link#$ROOT_DIR/}"
-            missing=1
-        fi
+        check_line "symlink:${link#$ROOT_DIR/}" test -e "$link" || missing=1
     done < <(find "$ROOT_DIR" \
         -path "$ROOT_DIR/.git" -prune -o \
         -path "$ROOT_DIR/.agent-runs" -prune -o \
         -type l -print)
-    validate_claude_sync || missing=1
-    validate_codex_sync || missing=1
-    validate_antigravity_sync || missing=1
+    validate_sync claude || missing=1
+    validate_sync codex || missing=1
+    validate_sync antigravity || missing=1
     return "$missing"
 }
 
@@ -2208,12 +1982,7 @@ command_doctor() {
     check_fuse_support || true
     check_secrets_file || true
     check_gh_broker || true
-    if [ -w "$PWD" ]; then
-        printf '[OK] writable:%s/.agent-runs\n' "$PWD"
-    else
-        printf '[FAIL] writable:%s/.agent-runs\n' "$PWD"
-        failed=1
-    fi
+    check_line "writable:$PWD/.agent-runs" test -w "$PWD" || failed=1
     if [ "$gpus" -gt 0 ]; then
         if command -v nvidia-smi >/dev/null 2>&1; then
             printf '[OK] gpu:nvidia-smi - %s\n' "$(command -v nvidia-smi)"
@@ -2348,18 +2117,22 @@ resolve_secrets_file() {
         return 0
     fi
     SECRETS_FILE="$(cd "$(dirname "$SECRETS_FILE")" && pwd -P)/$(basename "$SECRETS_FILE")"
-    if ! secrets_file_mode_ok "$SECRETS_FILE"; then
-        printf '警告: %s をグループや他人が読めます。chmod 600 %q を実行してください\n' "$SECRETS_FILE" "$SECRETS_FILE" >&2
+    warn_exposed_secret "$SECRETS_FILE" '秘密情報ファイル '
+}
+
+# Warn when a file of secrets can be read by others, or reached through --repo or a --bind:
+# the file itself must never be reachable through a mount. PREFIX names it in the messages.
+warn_exposed_secret() {
+    local file="$1" prefix="${2:-}" bind
+    if ! secrets_file_mode_ok "$file"; then
+        printf '警告: %s をグループや他人が読めます。chmod 600 %q を実行してください\n' "$file" "$file" >&2
     fi
-    # The file itself must never be reachable through a mount.
-    local bind
-    if path_is_within "$SECRETS_FILE" "$REPO"; then
-        printf '警告: 秘密情報ファイル %s は --repo %s の中にあり、/workspace からエージェントに見えます\n' \
-            "$SECRETS_FILE" "$REPO" >&2
+    if path_is_within "$file" "$REPO"; then
+        printf '警告: %s%s は --repo %s の中にあり、/workspace からエージェントに見えます\n' "$prefix" "$file" "$REPO" >&2
     fi
     for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do
-        if path_is_within "$SECRETS_FILE" "${bind%%:*}"; then
-            printf '警告: 秘密情報ファイル %s は --bind %s からエージェントに見えます\n' "$SECRETS_FILE" "$bind" >&2
+        if path_is_within "$file" "${bind%%:*}"; then
+            printf '警告: %s%s は --bind %s からエージェントに見えます\n' "$prefix" "$file" "$bind" >&2
         fi
     done
 }
@@ -2374,18 +2147,16 @@ resolve_gh_broker() {
     [ "$disabled" -eq 0 ] || return 0
     [ -f "$DEFAULT_GH_ENV_FILE" ] && file_sets_key "$DEFAULT_GH_ENV_FILE" GH_TOKEN || return 0
     GH_ENV_FILE="$(cd "$(dirname "$DEFAULT_GH_ENV_FILE")" && pwd -P)/$(basename "$DEFAULT_GH_ENV_FILE")"
-    if ! secrets_file_mode_ok "$GH_ENV_FILE"; then
-        printf '警告: %s をグループや他人が読めます。chmod 600 %q を実行してください\n' "$GH_ENV_FILE" "$GH_ENV_FILE" >&2
-    fi
-    local bind
-    if path_is_within "$GH_ENV_FILE" "$REPO"; then
-        printf '警告: %s は --repo %s の中にあり、/workspace からエージェントに見えます\n' "$GH_ENV_FILE" "$REPO" >&2
-    fi
-    for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do
-        if path_is_within "$GH_ENV_FILE" "${bind%%:*}"; then
-            printf '警告: %s は --bind %s からエージェントに見えます\n' "$GH_ENV_FILE" "$bind" >&2
-        fi
-    done
+    warn_exposed_secret "$GH_ENV_FILE"
+}
+
+dry_run_sbatch() {
+    printf 'launch_method: sbatch\n'
+    printf 'sbatch_args:'
+    slurm_partition_args "$PARTITION"
+    printf ' --nodes=1 --ntasks=1 --time=%s --mem=%s --cpus-per-task=%s' "$TIME_LIMIT" "${MEM:-$(profile_mem "$1")}" "${CPUS:-$(profile_cpus "$1")}"
+    printf ' --gres=gpu:%s' "$GPUS"
+    printf '\n'
 }
 
 command_dry_run() {
@@ -2413,12 +2184,7 @@ command_dry_run() {
         printf 'hold_job: %s\n' "$OVERLAP_SUMMARY"
     elif [ "$mode" = "assist" ]; then
         if [ "$SUBMIT" -eq 1 ]; then
-            printf 'launch_method: sbatch\n'
-            printf 'sbatch_args:'
-            slurm_partition_args "$PARTITION"
-            printf ' --nodes=1 --ntasks=1 --time=%s --mem=%s --cpus-per-task=%s' "$TIME_LIMIT" "${MEM:-$(profile_mem "$mode")}" "${CPUS:-$(profile_cpus "$mode")}"
-            printf ' --gres=gpu:%s' "$GPUS"
-            printf '\n'
+            dry_run_sbatch "$mode"
         elif [ -n "$OVERLAP_JOB" ]; then
             printf 'launch_method: srun --overlap (interactive, inside running Slurm job %s)\n' "$OVERLAP_JOB"
             interactive_srun_args "$mode"
@@ -2434,12 +2200,7 @@ command_dry_run() {
             printf '\n'
         fi
     else
-        printf 'launch_method: sbatch\n'
-        printf 'sbatch_args:'
-        slurm_partition_args "$PARTITION"
-        printf ' --nodes=1 --ntasks=1 --time=%s --mem=%s --cpus-per-task=%s' "$TIME_LIMIT" "${MEM:-$(profile_mem "$mode")}" "${CPUS:-$(profile_cpus "$mode")}"
-        printf ' --gres=gpu:%s' "$GPUS"
-        printf '\n'
+        dry_run_sbatch "$mode"
     fi
     local launch="batch"
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
@@ -2603,7 +2364,7 @@ run_interactive_session() {
         exit 1
     fi
     terminal_state="$(stty -g <&"$terminal_fd")"
-    copy_auth_credentials "$run_dir" "$AGENT"
+    copy_auth_credentials "$run_dir"
     exec 200>"$repo_abs/.agentrun.lock"
     if ! flock -n 200; then
         printf 'このリポジトリ（%s）では既に agentrun が動いています。git の操作がぶつからないよう、起動しません。\n' "$repo_abs" >&2
@@ -2667,10 +2428,10 @@ command_prepare() {
     fi
     printf '投入用スクリプト: %s\n' "$run_dir/submit.sbatch"
     if [ "$SUBMIT" -eq 1 ]; then
-        copy_auth_credentials "$run_dir" "$AGENT"
+        copy_auth_credentials "$run_dir"
         if [ -n "$HOLD_JOB" ]; then history_tool submit "$run_dir" --hold "$HOLD_JOB"
         else history_tool submit "$run_dir"; fi
-    elif is_supported_agent "$AGENT"; then
+    else
         printf '認証情報はまだ配置していません。--submit を付けて実行すると、sbatch の前に配置します\n'
     fi
 }
@@ -2772,8 +2533,7 @@ command_list_runs() {
 
 remember_review_environment() {
     local key
-    for key in AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT AGENT_REVIEW_CLAUDE_MODEL AGENT_REVIEW_CLAUDE_EFFORT AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT \
-        AGENT_REVIEW_ACTIVE_TIMEOUT; do
+    for key in "${REVIEW_ENV_KEYS[@]}"; do
         [ -z "${!key+x}" ] || RESUME_ENV_INPUT["$key"]="${!key}"
     done
 }
@@ -2800,8 +2560,7 @@ load_resume_settings() {
         return 2
     fi
     local key value
-    for key in AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT AGENT_REVIEW_CLAUDE_MODEL AGENT_REVIEW_CLAUDE_EFFORT AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT \
-        AGENT_REVIEW_ACTIVE_TIMEOUT; do
+    for key in "${REVIEW_ENV_KEYS[@]}"; do
         if [ -n "${RESUME_ENV_INPUT[$key]+x}" ]; then export "$key=${RESUME_ENV_INPUT[$key]}"
         else unset "$key"; fi
     done
@@ -2829,8 +2588,7 @@ resume_summary() {
     printf '  目標ファイル: %q\n' "$GOAL" >&2
     if [ "${RESUME_FRESH_CONFIG:-0}" -eq 1 ]; then printf '  エージェント設定: 現在のリポジトリから生成\n' >&2
     else settings_tool describe "$source" >&2 || return $?; fi
-    for key in AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT AGENT_REVIEW_CLAUDE_MODEL AGENT_REVIEW_CLAUDE_EFFORT AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT \
-        AGENT_REVIEW_ACTIVE_TIMEOUT; do
+    for key in "${REVIEW_ENV_KEYS[@]}"; do
         [ -z "${!key:-}" ] || printf '  %s=%q\n' "$key" "${!key}" >&2
     done
     if [ -n "$OVERLAP_JOB" ]; then
@@ -2933,32 +2691,17 @@ command_verify_run() {
     fi
     printf '[OK] run directory: %s\n' "$run_dir"
     for path in capsule.yaml prompt.txt goal.yaml; do
-        if [ -e "$run_dir/$path" ]; then
-            printf '[OK] %s\n' "$path"
-        else
-            printf '[FAIL] %s\n' "$path"
-            failed=1
-        fi
+        check_line "$path" test -e "$run_dir/$path" || failed=1
     done
     for path in artifacts/report.md artifacts/run_title.txt; do
-        if [ -s "$run_dir/$path" ]; then
-            printf '[OK] nonempty:%s\n' "$path"
-        else
-            printf '[FAIL] nonempty:%s\n' "$path"
-            failed=1
-        fi
+        check_line "nonempty:$path" test -s "$run_dir/$path" || failed=1
     done
     local mode
     mode="$(sed -n 's/^mode:[[:space:]]*//p' "$run_dir/capsule.yaml" 2>/dev/null | sed -n '1p')"
     if [ -n "$mode" ] && profile_required_outputs "$mode" >/dev/null 2>&1; then
         while IFS= read -r path; do
             [ -n "$path" ] || continue
-            if [ -e "$run_dir/$path" ]; then
-                printf '[OK] profile_required:%s\n' "$path"
-            else
-                printf '[FAIL] profile_required:%s\n' "$path"
-                failed=1
-            fi
+            check_line "profile_required:$path" test -e "$run_dir/$path" || failed=1
         done < <(profile_required_outputs "$mode")
     else
         printf '[FAIL] profile_required:unknown-mode:%s\n' "${mode:-missing}"
@@ -2966,29 +2709,12 @@ command_verify_run() {
     fi
     if command -v jq >/dev/null 2>&1; then
         for json_file in live/status.json artifacts/metrics.json; do
-            if [ -e "$run_dir/$json_file" ] && jq empty "$run_dir/$json_file" >/dev/null 2>&1; then
-                printf '[OK] json:%s\n' "$json_file"
-            else
-                printf '[FAIL] json:%s\n' "$json_file"
-                failed=1
-            fi
+            # A missing file fails too: jq cannot read it.
+            check_line "json:$json_file" json_ok "$run_dir/$json_file" || failed=1
         done
-        if [ -e "$run_dir/live/command_log.jsonl" ]; then
-            if sed '/^[[:space:]]*$/d' "$run_dir/live/command_log.jsonl" | jq -c . >/dev/null 2>&1; then
-                printf '[OK] jsonl:live/command_log.jsonl\n'
-            else
-                printf '[FAIL] jsonl:live/command_log.jsonl\n'
-                failed=1
-            fi
-        fi
-        if [ -e "$run_dir/live/events.jsonl" ]; then
-            if sed '/^[[:space:]]*$/d' "$run_dir/live/events.jsonl" | jq -c . >/dev/null 2>&1; then
-                printf '[OK] jsonl:live/events.jsonl\n'
-            else
-                printf '[FAIL] jsonl:live/events.jsonl\n'
-                failed=1
-            fi
-        fi
+        for json_file in live/command_log.jsonl live/events.jsonl; do
+            [ ! -e "$run_dir/$json_file" ] || check_line "jsonl:$json_file" jsonl_ok "$run_dir/$json_file" || failed=1
+        done
         if [ -e "$run_dir/live/status.json" ]; then
             local final_status
             final_status="$(jq -r '.status // empty' "$run_dir/live/status.json" 2>/dev/null || true)"
@@ -3124,12 +2850,12 @@ command_auth() {
     [ -n "$subcmd" ] || { printf '使い方: agentrun auth login|import|status|reset\n' >&2; exit 2; }
     shift || true
     case "$subcmd" in
-        login)
-            local agent_arg="" do_all=0
+        login|import)
+            local agent_arg="" do_all=0 a
             AUTH_SYNC_RUNS=()
             while [ "$#" -gt 0 ]; do
                 case "$1" in
-                    --agent) require_auth_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
+                    --agent) require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
                     --all) do_all=1; shift ;;
                     --run) [ -n "${2:-}" ] || { printf -- '--run requires a run directory\n' >&2; exit 2; }
                         AUTH_SYNC_RUNS+=("$2"); shift 2 ;;
@@ -3137,54 +2863,33 @@ command_auth() {
                 esac
             done
             if [ "$do_all" -eq 1 ]; then
-                for a in "${SUPPORTED_AGENTS[@]}"; do _auth_login_agent "$a"; done
+                for a in "${SUPPORTED_AGENTS[@]}"; do "_auth_${subcmd}_agent" "$a"; done
                 auth_sync_running "${SUPPORTED_AGENTS[@]}"
             elif [ -n "$agent_arg" ]; then
-                _auth_login_agent "$agent_arg" && auth_sync_running "$agent_arg"
+                "_auth_${subcmd}_agent" "$agent_arg" && auth_sync_running "$agent_arg"
             else
-                printf '使い方: agentrun auth login --agent NAME|--all [--run RUN]\n' >&2; exit 2
-            fi
-            ;;
-        import)
-            local agent_arg="" do_all=0
-            AUTH_SYNC_RUNS=()
-            while [ "$#" -gt 0 ]; do
-                case "$1" in
-                    --agent) require_auth_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
-                    --all) do_all=1; shift ;;
-                    --run) [ -n "${2:-}" ] || { printf -- '--run requires a run directory\n' >&2; exit 2; }
-                        AUTH_SYNC_RUNS+=("$2"); shift 2 ;;
-                    *) printf '知らないオプションです: %s\n' "$1" >&2; exit 2 ;;
-                esac
-            done
-            if [ "$do_all" -eq 1 ]; then
-                for a in "${AUTH_AGENTS[@]}"; do _auth_import_agent "$a"; done
-                auth_sync_running "${AUTH_AGENTS[@]}"
-            elif [ -n "$agent_arg" ]; then
-                _auth_import_agent "$agent_arg" && auth_sync_running "$agent_arg"
-            else
-                printf '使い方: agentrun auth import --agent NAME|--all [--run RUN]\n' >&2; exit 2
+                printf '使い方: agentrun auth %s --agent NAME|--all [--run RUN]\n' "$subcmd" >&2; exit 2
             fi
             ;;
         status)
             local agent_arg=""
             while [ "$#" -gt 0 ]; do
                 case "$1" in
-                    --agent) require_auth_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
+                    --agent) require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
                     *) printf '知らないオプションです: %s\n' "$1" >&2; exit 2 ;;
                 esac
             done
             if [ -n "$agent_arg" ]; then
                 _auth_status_agent "$agent_arg"
             else
-                for a in "${AUTH_AGENTS[@]}"; do _auth_status_agent "$a"; done
+                for a in "${SUPPORTED_AGENTS[@]}"; do _auth_status_agent "$a"; done
             fi
             ;;
         reset)
             local agent_arg=""
             while [ "$#" -gt 0 ]; do
                 case "$1" in
-                    --agent) require_auth_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
+                    --agent) require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
                     *) printf '知らないオプションです: %s\n' "$1" >&2; exit 2 ;;
                 esac
             done
@@ -3225,9 +2930,9 @@ main() {
     shift || true
     case "$command" in
         agents) command_agents "$@" ;;
-        sync-claude) command_sync_claude "$@" ;;
-        sync-codex) command_sync_codex "$@" ;;
-        sync-antigravity) command_sync_antigravity "$@" ;;
+        sync-claude) command_sync_agent claude "$@" ;;
+        sync-codex) command_sync_agent codex "$@" ;;
+        sync-antigravity) command_sync_agent antigravity "$@" ;;
         validate) command_validate "$@" ;;
         doctor) command_doctor "$@" ;;
         dry-run)

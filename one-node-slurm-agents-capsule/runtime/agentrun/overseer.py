@@ -26,7 +26,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import socketserver
 import sqlite3
 import sys
@@ -37,9 +36,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import sessions
-from history_export import (antigravity_logs, antigravity_transcript, claude_transcript,
-                            codex_transcript, history_root, session_log)
-from history_index import GOAL, spoken, subagent_parent
+from common_util import live, registered_runs, replace_text
+from history_export import (antigravity_transcript, claude_transcript, codex_transcript, history_root,
+                            native_paths, session_log)
+from history_index import GOAL, INTERACTIVE_PROMPT, RUN_TIME, log_time, one_line, spoken, subagent_parent
 from obsidian_note import zone
 
 CONFIG_NAME = "shared.json"
@@ -47,8 +47,6 @@ PROJECTS = "projects"
 WORKSPACE = "overseer"
 MARKER = "overseer.json"
 SOCKET_NAME = "sessions.sock"
-INTERACTIVE_PROMPT = "Wait for the user's first instruction."
-RUN_TIME = re.compile(r"^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})")
 TURN = re.compile(r"^### (User|Assistant) · ([^\n]*)\n\n(.*?)(?=\n### |\n## |\n<details>|\Z)",
                   re.MULTILINE | re.DOTALL)
 TOOL_CALL = re.compile(r"^<details>\n<summary>Tool call: ([^·<]*?) · [^·<]* · ([^<]*)</summary>\n\n(`{3,})json\n(.*?)\n\3\n",
@@ -83,10 +81,8 @@ def shared_dir() -> Path | None:
 
 def write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.chmod(0o600)
-    temporary.replace(path)
+    replace_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+                 path.with_name(f".{path.name}.{os.getpid()}.tmp"), 0o600)
 
 
 def project_file(shared: Path, runs_dir: Path) -> Path:
@@ -123,11 +119,7 @@ def known_runs_dirs() -> list[Path]:
                 db.close()
         except sqlite3.Error:
             pass
-    registry = Path.home() / ".agentrun/active-runs"
-    if registry.is_dir():
-        for link in registry.iterdir():
-            if link.is_symlink():
-                found.append(Path(os.path.realpath(link)).parent)
+    found += [run.parent for run in registered_runs()]
     unique = {}
     for path in found:
         if path.is_dir():
@@ -220,7 +212,7 @@ def register(run_dir: Path) -> int:
     return 0
 
 
-def prepare(agent_dir: Path | None = None) -> int:
+def prepare() -> int:
     """Create the overseer's workspace and print its path; fails when the shared folder is not set."""
     shared = shared_dir()
     if shared is None:
@@ -315,13 +307,6 @@ def stamp_time(stamp: str) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def log_time(text: str | None) -> datetime | None:
-    try:
-        return datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=zone()) if text else None
-    except ValueError:
-        return None
-
-
 def within_window(moment: datetime | None, since: datetime | None, until: datetime | None) -> bool:
     if moment is None:
         return since is None and until is None
@@ -401,7 +386,7 @@ class Run:
         return datetime.fromtimestamp(max(times), timezone.utc) if times else self.started()
 
     def running(self) -> bool:
-        return (self.path / "home").is_dir() and not (self.path / "live/session_finished.txt").exists()
+        return live(self.path)
 
     @once
     def interactive(self) -> bool:
@@ -461,11 +446,6 @@ def find(runs: list[Run], name: str) -> Run:
                      + ", ".join(f"{r.project}/{r.name}" for r in matches))
 
 
-def one_line(text: str, width: int) -> str:
-    text = " ".join(sessions.safe_text(text).split())
-    return text if len(text) <= width else text[:width - 1] + "…"
-
-
 # ---------------------------------------------------------------------------
 # Conversations, converted when asked (cached by file size and time)
 # ---------------------------------------------------------------------------
@@ -478,13 +458,7 @@ CACHE_CHARS = 50_000_000  # converted text kept across requests (about 100-200 M
 
 def transcript_files(run: Run) -> list[tuple[Path, str]]:
     store = run.store
-    if run.agent == "codex":
-        files = sorted({*store.glob(".codex/sessions/**/*.jsonl"), *store.glob(".codex/archived_sessions/**/*.jsonl")})
-    elif run.agent == "antigravity":
-        files = antigravity_logs(store)
-    else:
-        files = sorted(store.glob(".claude/projects/**/*.jsonl"))
-    return [(path, run.agent) for path in files if safe_file(path, store)]
+    return [(path, run.agent) for path in native_paths(store, run.agent) if safe_file(path, store)]
 
 
 def converted(run: Run, path: Path) -> tuple[dict, str]:

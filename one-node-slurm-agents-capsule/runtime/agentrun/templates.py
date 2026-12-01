@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+import common_util
 import run_settings
 import sessions
 
@@ -86,11 +87,8 @@ def save(name, data, force):
         raise FileExistsError("同じ名前のテンプレートがあります: " + name)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = {"version": 1, "name": name, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), **data}
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8") as stream:
-        tmp.chmod(0o600)
-        stream.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    tmp.replace(path)
+    common_util.replace_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                             path.with_name(path.name + ".tmp"), 0o600)
 
 
 def from_run(run):
@@ -145,9 +143,8 @@ def describe(name, data):
 
 
 def running_jobs():
-    import overlap
     try:
-        output = overlap.query(["squeue", "--noheader", "--user", str(os.getuid()), "--states=RUNNING", "--format=%A"])
+        output = common_util.squeue_running("%A")
     except RuntimeError:
         return set()
     return {line.strip() for line in output.splitlines() if line.strip()}
@@ -155,22 +152,12 @@ def running_jobs():
 
 def registered_runs():
     """起動時に登録簿（~/.agentrun/active-runs）へ記録された run。起動したディレクトリを問わない。"""
-    import auth_sync
-    directory = auth_sync.registry(Path.home() / ".agentrun/auth")
-    found = []
-    for link in sorted(directory.iterdir()) if directory.is_dir() else []:
-        run = Path(os.path.realpath(link))
-        if link.is_symlink() and run.is_dir():
-            found.append(run)
-    return found
+    return [run for run in common_util.registered_runs() if run.is_dir()]
 
 
 def all_runs(parent):
     """今いるディレクトリの run と登録簿の run（重複は除く）。"""
-    unique = {}
-    for run in [*sessions.runs(parent), *registered_runs()]:
-        unique.setdefault(run.resolve(), None)
-    return list(unique)
+    return common_util.unique_runs([*sessions.runs(parent), *registered_runs()])
 
 
 def resolve_run(parent, target):
@@ -215,13 +202,6 @@ def candidate_runs(parent):
     return [label for _, label in sorted(rows, key=lambda row: row[0])]
 
 
-def nul(values):
-    for value in values:
-        if "\0" in value:
-            raise ValueError("設定に NUL 文字は使えません")
-        sys.stdout.buffer.write(value.encode() + b"\0")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("list", "show", "load", "save", "from-run", "delete", "runs", "exists"))
@@ -246,8 +226,8 @@ def main():
             return 0 if path_of(options.target).is_file() else 1
         elif options.action == "load":
             data = load(options.target)
-            nul([data["mode"], data["agent"], str(data["submit"]), str(len(data["args"])), *data["args"],
-                 *[part for pair in data["env"].items() for part in pair]])
+            run_settings.nul([data["mode"], data["agent"], str(data["submit"]), str(len(data["args"])), *data["args"],
+                              *[part for pair in data["env"].items() for part in pair]])
         elif options.action == "save":
             env = {key: os.environ[key] for key in run_settings.REVIEW_ENV if os.environ.get(key)}
             save(options.target, {"mode": options.mode, "agent": options.agent, "submit": options.submit,

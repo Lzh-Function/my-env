@@ -6,27 +6,10 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 
-from history import slurm_query
+from common_util import JOB_ID, query
 import sessions
-
-
-JOB_ID = re.compile(r"[0-9]+")
-
-
-def query(args):
-    # Caller display filters must not hide or reshape jobs.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("SQUEUE_")}
-    env["LC_ALL"] = "C"
-    try:
-        result = slurm_query(args, env=env, timeout=10)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError(f"{args[0]} に問い合わせできません: {error}") from error
-    if result.returncode:
-        raise RuntimeError(f"{args[0]} が失敗しました: {result.stderr.strip()[:300]}")
-    return result.stdout
 
 
 def label(text):

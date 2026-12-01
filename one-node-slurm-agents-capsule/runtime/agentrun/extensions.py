@@ -35,6 +35,8 @@ import shlex
 import sys
 from pathlib import Path
 
+from common_util import replace_text
+
 MANIFEST = "agentrun-extension.json"
 MOUNT = "/opt/agentrun-extensions"
 SNAPSHOT = "extensions.json"
@@ -142,9 +144,8 @@ def read_registry() -> list[str]:
 def write_registry(folders: list[str]) -> None:
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name("." + path.name + ".tmp")
-    temporary.write_text(json.dumps({"extensions": folders}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    replace_text(path, json.dumps({"extensions": folders}, ensure_ascii=False, indent=1) + "\n",
+                 path.with_name("." + path.name + ".tmp"))
 
 
 def registered(warn=True) -> list[dict]:

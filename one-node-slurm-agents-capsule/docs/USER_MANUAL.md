@@ -1655,9 +1655,7 @@ Claude Code の設定は実行専用ホーム内の通常ファイルなので�
 | --- | --- |
 | `agents/codex/AGENTS.md` | → `../../common/AGENTS.md` |
 | `agents/codex/skills` | → `../../common/skills` |
-| `agents/codex/config.toml` | 基本設定（現在は [tui] のみ） |
-| `agents/codex/config.assist.toml` | assist 用設定（現在は [tui] のみ） |
-| `agents/codex/config.experiment.toml` | experiment 用設定（現在は [tui] のみ） |
+| `agents/codex/config.toml` | 基本設定（現在は [tui] のみ）。assist か experiment だけ設定を変えたいときは、`config.assist.toml` か `config.experiment.toml` を置くと、そのモードではそちらを使います |
 | `agents/codex/hooks.manifest.json` | フックの定義ファイル |
 | `agents/codex/requirements.toml` | 定義ファイルから生成した管理対象フックの設定 |
 | `agents/codex/rules/` | コマンド実行ルール。通常の `git push` を禁止するルールはありません。共通フックによる制限は別途適用します |

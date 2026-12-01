@@ -7,6 +7,8 @@ import re
 import shlex
 import sys
 
+from common_util import replace_text
+
 
 def main():
     action, filename, *args = sys.argv[1:]
@@ -35,12 +37,8 @@ def main():
             else:
                 data[key] = value
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_name(path.name + ".tmp")
-        with tmp.open("w", encoding="utf-8") as stream:
-            tmp.chmod(0o600)
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        tmp.replace(path)
+        replace_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                     path.with_name(path.name + ".tmp"), 0o600)
 
 
 if __name__ == "__main__":

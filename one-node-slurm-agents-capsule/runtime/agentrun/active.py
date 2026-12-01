@@ -5,7 +5,6 @@ Read-only: nothing here changes runs, jobs or the launch registry.
 """
 
 import argparse
-import os
 import re
 import sys
 import time
@@ -13,8 +12,8 @@ from pathlib import Path
 
 import run_settings
 import sessions
-from auth_sync import live, registry
-from overlap import JOB_ID, label, query
+from common_util import JOB_ID, live, registered_runs, short_path, squeue_running, unique_runs
+from overlap import label
 
 HOLD_NAME = "agentrun-hold"
 
@@ -23,8 +22,7 @@ FIELDS = ("job", "state", "partition", "nodes", "cpus", "elapsed", "limit", "tre
 
 def running_jobs():
     # The job name is last because it may contain the separator.
-    output = query(["squeue", "--noheader", "--user", str(os.getuid()), "--states=RUNNING",
-                    "--format=%A|%T|%P|%N|%C|%M|%l|%b|%Z|%j"])
+    output = squeue_running("%A|%T|%P|%N|%C|%M|%l|%b|%Z|%j")
     jobs = {}
     for line in output.splitlines():
         values = [value.strip() for value in line.split("|", len(FIELDS) - 1)]
@@ -35,18 +33,10 @@ def running_jobs():
 
 def candidate_runs(jobs, scan):
     """Runs from the launch registry, the given directories and each job's working directory."""
-    found = []
-    directory = registry(Path.home() / ".agentrun/auth")
-    for link in sorted(directory.iterdir()) if directory.is_dir() else []:
-        if link.is_symlink():
-            found.append(Path(os.path.realpath(link)))
+    found = registered_runs()
     for root in [*scan, *(Path(job["workdir"]) for job in jobs.values() if job["workdir"])]:
         found.extend(sessions.runs(root / ".agent-runs"))
-    unique = {}
-    for run in found:
-        if run.is_dir():
-            unique.setdefault(run.resolve(), None)
-    return list(unique)
+    return unique_runs(run for run in found if run.is_dir())
 
 
 def read(path):
@@ -94,11 +84,6 @@ def describe(run, now):
 def text(value):
     """Terminal-safe single line that keeps the column spacing (label() would collapse it)."""
     return sessions.safe_text(value).replace("\n", " ")
-
-
-def short_path(path):
-    home = str(Path.home())
-    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
 
 
 def show(jobs, runs, others):

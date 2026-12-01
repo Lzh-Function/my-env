@@ -13,14 +13,14 @@ import socket
 import sqlite3
 import tempfile
 
+from sessions import AGY_REQUEST
+
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 PROVIDERS = ("codex", "claude", "antigravity")
 RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 SECTION_HEAD = re.compile(r"^## (?:Session: |Review: |Archive notes$)", re.MULTILINE)
 SESSION_ROLE = re.compile(r"## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)\n")
-# agy wraps what the person typed with context it adds for the model.
-AGY_REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
 AGY_LOGS = ".gemini/antigravity-cli/brain/*/.system_generated/logs"
 TURN_STAMP = re.compile(r"^### (?:User|Assistant) · (\S+)$", re.MULTILINE)
 # A session log line: "- 2026-11-20 16:40 <what the turn did>" (the time in AGENTRUN_TIMEZONE).
@@ -367,6 +367,16 @@ def antigravity_logs(directory):
     return found
 
 
+def native_paths(directory, provider):
+    """The CLI's own transcript files in a session store."""
+    if provider == "codex":
+        return sorted({*directory.glob(".codex/sessions/**/*.jsonl"),
+                       *directory.glob(".codex/archived_sessions/**/*.jsonl")})
+    if provider == "antigravity":
+        return antigravity_logs(directory)
+    return sorted(directory.glob(".claude/projects/**/*.jsonl"))
+
+
 @contextmanager
 def archive_lock(directory):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -426,13 +436,6 @@ def export_run(run, data, store):
         warnings = set(); transcript_metadata = []; parts = []
         if data["agent"] not in PROVIDERS:
             raise ValueError("Unsupported agent for history export")
-        def native_paths(directory, provider):
-            if provider == "codex":
-                return sorted({*directory.glob(".codex/sessions/**/*.jsonl"),
-                               *directory.glob(".codex/archived_sessions/**/*.jsonl")})
-            if provider == "antigravity":
-                return antigravity_logs(directory)
-            return sorted(directory.glob(".claude/projects/**/*.jsonl"))
         paths = [(p, data["agent"], "worker", store) for p in native_paths(store, data["agent"])]
         for provider in PROVIDERS:
             reviewer_store = store / "reviewers" / provider

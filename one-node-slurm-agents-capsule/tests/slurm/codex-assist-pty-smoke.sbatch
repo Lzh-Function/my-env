@@ -51,8 +51,10 @@ if grep -qF "/home/sandbox/.codex/config.toml:ro" "$EXEC_SCRIPT"; then
     exit 1
 fi
 
-if ! cmp -s "$ENV_ROOT/agents/codex/config.assist.toml" "$RUN_DIR/home/.codex/config.toml"; then
-    printf '[FAIL] Codex assist config does not match agents/codex/config.assist.toml\n' >&2
+codex_config="$ENV_ROOT/agents/codex/config.assist.toml"
+[ -f "$codex_config" ] || codex_config="$ENV_ROOT/agents/codex/config.toml"
+if ! cmp -s "$codex_config" "$RUN_DIR/home/.codex/config.toml"; then
+    printf '[FAIL] Codex assist config does not match %s\n' "$codex_config" >&2
     exit 1
 fi
 

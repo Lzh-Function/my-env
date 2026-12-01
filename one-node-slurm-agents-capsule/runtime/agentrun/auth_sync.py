@@ -14,12 +14,8 @@ import sys
 import tempfile
 
 from agent_cli import CREDENTIALS
-from overlap import JOB_ID, query
+from common_util import JOB_ID, live, registry, squeue_running, unique_runs
 import sessions
-
-
-def registry(store):
-    return Path(store).parent / "active-runs"
 
 
 def register(store, run):
@@ -35,8 +31,7 @@ def register(store, run):
 def running_jobs():
     """Return {job: working directory} for running jobs, or None when Slurm is unavailable."""
     try:
-        output = query(["squeue", "--noheader", "--user", str(os.getuid()), "--states=RUNNING",
-                        "--format=%A|%Z"])
+        output = squeue_running("%A|%Z")
     except (RuntimeError, OSError) as error:
         print(f"[WARN] 実行中のジョブを確認できません（{error}）。--run で指定した run だけを更新します", file=sys.stderr)
         return None
@@ -46,10 +41,6 @@ def running_jobs():
         if JOB_ID.fullmatch(job):
             jobs[job] = workdir
     return jobs
-
-
-def live(run):
-    return (run / "home").is_dir() and not (run / "live/session_finished.txt").exists()
 
 
 def job_of(run):
@@ -72,10 +63,7 @@ def candidates(store, jobs, scan):
     roots = [Path(path) for path in scan] + [Path(path) for path in (jobs or {}).values() if path]
     for root in roots:
         found.extend(sessions.runs(root / ".agent-runs"))
-    unique = {}
-    for run in found:
-        unique.setdefault(run.resolve(), None)
-    return [run for run in unique if live(run) and jobs is not None and job_of(run) in jobs]
+    return [run for run in unique_runs(found) if live(run) and jobs is not None and job_of(run) in jobs]
 
 
 def write(home, relative, raw):

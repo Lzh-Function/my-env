@@ -3,14 +3,12 @@
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
 import sessions
 from history_export import archive_key, history_root
-from auth_sync import live, registry
-from overlap import JOB_ID, query
+from common_util import JOB_ID, live, registered_runs, squeue_running, unique_runs
 
 LOG_FILES = ("slurm.out", "slurm.err", "stdout.log", "stderr.log", "events.jsonl", "command_log.jsonl",
              "history_export.log")
@@ -19,7 +17,7 @@ LOG_FILES = ("slurm.out", "slurm.err", "stdout.log", "stderr.log", "events.jsonl
 def running_jobs():
     """Running job IDs, or None when Slurm cannot be asked (then running state is unknown)."""
     try:
-        output = query(["squeue", "--noheader", "--user", str(os.getuid()), "--states=RUNNING", "--format=%A"])
+        output = squeue_running("%A")
     except (RuntimeError, OSError):
         return None
     return {line.strip() for line in output.splitlines() if JOB_ID.fullmatch(line.strip())}
@@ -49,16 +47,8 @@ def state(run, jobs):
 
 def all_runs(parent):
     """Runs in this directory, then runs launched elsewhere that the launch registry knows about."""
-    found = list(sessions.runs(parent))
-    directory = registry(Path.home() / ".agentrun/auth")
-    for link in sorted(directory.iterdir()) if directory.is_dir() else []:
-        target = Path(os.path.realpath(link))
-        if link.is_symlink() and target.is_dir():
-            found.append(target)
-    unique = {}
-    for run in found:
-        unique.setdefault(run.resolve(), None)
-    return sorted(unique, key=lambda run: run.name, reverse=True)
+    found = [*sessions.runs(parent), *(run for run in registered_runs() if run.is_dir())]
+    return sorted(unique_runs(found), key=lambda run: run.name, reverse=True)
 
 
 def label(run, jobs, here):

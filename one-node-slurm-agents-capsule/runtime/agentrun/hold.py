@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -26,12 +27,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import common_util
 import sessions
-from auth_sync import live, registry
-from history import slurm_query
+from common_util import JOB_ID, live, registered_runs
 
 NAME = "agentrun-hold"
-JOB_ID = re.compile(r"[0-9]+")
 FIELDS = ("job", "state", "partition", "cpus", "tres", "limit", "left", "elapsed", "workdir")
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,16 +46,8 @@ def text(value):
 
 
 def query(args, timeout=10):
-    # Caller display filters must not hide or reshape jobs.
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("SQUEUE_", "SINFO_", "SBATCH_"))}
-    env["LC_ALL"] = "C"
-    try:
-        result = slurm_query(args, env=env, timeout=timeout)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError(f"{args[0]} に問い合わせできません: {error}") from error
-    if result.returncode:
-        raise RuntimeError(f"{args[0]} が失敗しました: {result.stderr.strip()[:300]}")
-    return result.stdout
+    # Caller display filters (and sbatch defaults) must not hide or reshape jobs.
+    return common_util.query(args, timeout, ("SQUEUE_", "SINFO_", "SBATCH_"))
 
 
 def gpus_in(text):
@@ -257,9 +249,8 @@ def enqueue(job, run):
         raise ValueError(f"確保ジョブ {job} のフォルダが見つかりません: {folder}")
     run = run.resolve()
     item = queue / f"{run.name}.json"
-    temporary = queue / f".{run.name}.json.tmp"
-    temporary.write_text(json.dumps({"run": str(run), "queued_at": time.time()}) + "\n")
-    temporary.replace(item)
+    common_util.replace_text(item, json.dumps({"run": str(run), "queued_at": time.time()}) + "\n",
+                             queue / f".{run.name}.json.tmp")
     (run / "live/hold_job.txt").write_text(job + "\n")
     print(f"確保ジョブ {job} に投入しました。空きを待たずに、ジョブの中ですぐ始まります"
           + ("" if record["state"] == "RUNNING" else f"（確保ジョブが動き始めたら始まります: {record['state']}）"))
@@ -366,9 +357,8 @@ def note_sessions(folder):
     """sessions.json: the sessions on this job now. After the job ends it tells which ones it cut off."""
     try:
         runs = [str(run.resolve()) for run in members_of(folder)]
-        temporary = folder / ".sessions.json.tmp"
-        temporary.write_text(json.dumps({"at": time.time(), "runs": runs}) + "\n")
-        temporary.replace(folder / "sessions.json")
+        common_util.replace_text(folder / "sessions.json", json.dumps({"at": time.time(), "runs": runs}) + "\n",
+                                 folder / ".sessions.json.tmp")
     except Exception as error:  # only a record; the dispatcher keeps running
         print(f"sessions.json を書けませんでした: {error!r}", flush=True)
 
@@ -398,9 +388,7 @@ def show_sessions(job, shown, folder):
 def runs_on(job):
     """Sessions that run (or wait to run) in this job: the launch registry and this folder's runs."""
     found = {}
-    directory = registry(Path.home() / ".agentrun/auth")
-    candidates = [Path(os.path.realpath(link)) for link in sorted(directory.iterdir())] if directory.is_dir() else []
-    candidates += sessions.runs(Path.cwd() / ".agent-runs")
+    candidates = registered_runs() + sessions.runs(Path.cwd() / ".agent-runs")
     for run in candidates:
         if not run.is_dir() or run.resolve() in found or not live(run):
             continue
@@ -648,7 +636,6 @@ def window_script(run, job, delay):
     """The script one tmux window runs: this terminal's environment, then agentrun resume in the
     run's launch folder, then a shell. A running tmux server keeps the environment it started with
     (perhaps inside an old allocation), so its Slurm variables are dropped first."""
-    import shlex
     launcher = ROOT / "runtime/agentrun/agentrun"
     lines = ["#!/usr/bin/env bash",
              "for _name in $(compgen -e); do case \"$_name\" in SLURM_*|SRUN_*|SBATCH_*|SALLOC_*) unset \"$_name\" ;; esac; done"]
@@ -747,24 +734,18 @@ def open_windows(folder, record, yes):
         script.write_text(window_script(run, job, index * 3))
         script.chmod(0o700)
         # The window command is short and plain: tmux runs it with the user's login shell (bash, zsh, tcsh, fish).
-        command = "bash " + shlex_quote(str(script))
+        command = "bash " + shlex.quote(str(script))
         args = (["tmux", "new-session", "-d", "-s", name, "-n", window, command] if index == 0 else
                 ["tmux", "new-window", "-d", "-t", f"{name}:", "-n", window, command])
         result = subprocess.run(args, capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(f"tmux の窓を作れませんでした: {result.stderr.strip()}")
         done.add(str(run.resolve()))
-        temporary = folder / ".resumed.json.tmp"
-        temporary.write_text(json.dumps({"runs": sorted(done), "job": job}) + "\n")
-        temporary.replace(folder / "resumed.json")
+        common_util.replace_text(folder / "resumed.json", json.dumps({"runs": sorted(done), "job": job}) + "\n",
+                                 folder / ".resumed.json.tmp")
     print(f"tmux のセッション {name} に {len(interactive)} 個の窓を作りました（窓の切り替えは Ctrl-b n / Ctrl-b w、"
           f"抜けるのは Ctrl-b d、戻るのは tmux attach -t {name}）。")
     return 0, name
-
-
-def shlex_quote(value):
-    import shlex
-    return shlex.quote(value)
 
 
 def main():

@@ -8,8 +8,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
-import tempfile
 import socket
 import sqlite3
 import subprocess
@@ -17,6 +15,7 @@ import sys
 import time
 
 import sessions
+from common_util import slurm_env, slurm_query
 from history_export import archive_key, atomic_text, export_run, history_root, json_text
 
 
@@ -38,31 +37,6 @@ def find_run(parent, run_id):
     return sessions.resolve(parent, run_id)
 
 
-def slurm_query(args, *, env=None, timeout=20):
-    # Descendants may inherit stdout. Files keep timeout cleanup independent
-    # of their pipe lifetime, just as in the foreground Slurm monitor.
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(args, stdout=output, stderr=errors,
-                                   env=env, start_new_session=True, stdin=subprocess.DEVNULL)
-        try:
-            process.wait(timeout=timeout)
-            output.seek(0); errors.seek(0)
-            raw, diagnostic = output.read(1024 * 1024 + 1), errors.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024 or len(diagnostic) > 1024 * 1024:
-                raise ValueError("Slurm query output exceeds size limit")
-            return subprocess.CompletedProcess(args, process.returncode,
-                raw.decode("utf-8", errors="replace"), diagnostic.decode("utf-8", errors="replace"))
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-
-
 def query_active(job_ref):
     job, _, cluster = job_ref.partition(";")
     if not re.fullmatch(r"[0-9]+", job) or (cluster and not re.fullmatch(r"[A-Za-z0-9_.-]+", cluster)):
@@ -70,8 +44,7 @@ def query_active(job_ref):
     args = ["squeue", "--noheader", "--jobs", job, "--states=all", "--format=%i|%T"]
     if cluster:
         args += ["--clusters", cluster]
-    env = {key: value for key, value in os.environ.items() if not key.startswith("SQUEUE_")}
-    env["LC_ALL"] = "C"
+    env = slurm_env()
     result = slurm_query(args, env=env)
     if result.returncode:
         # Some Slurm versions reject an ID once it leaves squeue. Accounting
@@ -153,7 +126,7 @@ def submit(run, hold=None):
     data = sessions.manifest(run)
     control = control_path(run.parent, data["run_id"])
     if hold:
-        import hold as hold_job  # hold imports this module
+        import hold as hold_job  # only needed with a hold job
 
         hold_job.enqueue(hold, run)
         info = {"run_id": data["run_id"], "job_ref": hold, "hold": True, "origin_host": socket.gethostname(),
