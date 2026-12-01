@@ -2103,14 +2103,17 @@ agentrun extension remove agent-procwatch                   # 外す
 - `dry-run`
 - `validate`
 - `doctor`
-- `sync-claude`
-- `sync-codex`
+- `sync-claude`・`sync-codex`・`sync-antigravity`
 - 実行状態・ログ・一覧・保存先・成果物の確認
 - 基本動作確認用のひな型
 - `resume` による会話の再開と、Markdown・SQLite への履歴保存
 - `cross-review` による対話式の相互監査（Antigravity を監査担当に含む複数同時依頼、モデル選択、`agentrun reviews` での確認）
 - 計算ノードの SSD 領域の条件付きマウント
 - `--overlap` による、実行中のジョブ内での別設定のエージェントコンテナの追加起動（対話式）
+- 確保ジョブ（`hold`）：ノードを確保して対話・バッチを載せる、切れたセッションの一括再開（`hold resume`）
+- 監督セッション（`overseer`）：全プロジェクトのセッションの記録を読んで答える
+- 拡張（`extension`）：登録したフォルダのコマンド・フック・ルールをセッションに足す
+- テンプレート：run の設定を保存して再利用する
 
 未実装またはひな型段階:
 

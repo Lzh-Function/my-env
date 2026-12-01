@@ -45,6 +45,17 @@ class RunContractTests(unittest.TestCase):
         (run / "artifacts/run_title.txt").write_text("checked capsule run output contract\n")
         return run
 
+    def test_each_profile_declares_the_launchers_resources(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                profile = (ROOT / "profiles" / f"{mode}.yaml").read_text()
+                for key, function in (("cpus", "profile_cpus"), ("memory", "profile_mem"), ("time", "profile_time")):
+                    result = self.call(function, mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    value = result.stdout.strip()
+                    self.assertIn(f"  {key}: " + (f'"{value}"' if key == "time" else value) + "\n", profile)
+                self.assertNotIn("git_push", profile)  # common/AGENTS.md allows every form of push
+
     def test_each_profile_matches_runtime_and_generated_prompt(self):
         for mode in MODES:
             with self.subTest(mode=mode):

@@ -41,6 +41,10 @@ srun --partition <partition> runtime/apptainer/build-images.sh --run            
 
 `base-system.sif` のみをビルドします。agent CLI は各ジョブの起動時に公式 installer から最新版をインストールします。バージョン更新に image の再ビルドは不要です。
 
+`build-images.sh` は `SLURM_JOB_ID` がない環境（login node）では実行を拒否します。`--force` なしでは、`base-system.def` より古い `.sif` だけを作り直します（`--run --force` で強制的に作り直します）。
+
+image には rustup のビルド時点の stable Rust（`rustc` / `cargo`）と、日本語 LuaLaTeX 環境（LuaTeX-ja、latexmk、Biber、Poppler、IPAex 明朝・ゴシック）を含みます。追加前の image は再ビルドしてください。使い方とビルド時の動作確認は [USER_MANUAL](docs/USER_MANUAL.md#rust--日本語-lualatex) を参照してください。
+
 ### 認証情報のセットアップ（初回必須）
 
 使用する agent CLI を host にインストールした後、`auth login` でログインと store へのインポートを一括実行します。
@@ -136,30 +140,7 @@ No image rebuild or additional Python packages are required.
 
 `agentrun` は run ごとに `.agent-runs/<run_id>/` を作成し、container 固有の config を生成してから bind-mount します。host `$HOME` は書き換えません。
 
-## Image ビルド
-
-Quick Start の「[Image ビルド（初回必須）](#image-ビルド初回必須)」を参照してください。
-
-`build-images.sh` は `SLURM_JOB_ID` が設定されていない環境（login node）での実行を拒否します。`srun` または `sbatch` で compute node に投入してください。
-
-```bash
-runtime/apptainer/build-images.sh [--force]                                # dry-run
-srun --partition <partition> runtime/apptainer/build-images.sh --run                      # system image をビルド
-srun --partition <partition> runtime/apptainer/build-images.sh --run --force              # system image を強制再ビルド
-```
-
-`--force` なしでは、`base-system.def` より古い `.sif` だけを作り直します。
-
-image には rustup のビルド時点の stable Rust（`rustc` / `cargo`）と、日本語 LuaLaTeX 環境（LuaTeX-ja、latexmk、Biber、Poppler、IPAex 明朝・ゴシック）を含みます。追加前の image は再ビルドしてください。使い方とビルド時の動作確認は [USER_MANUAL](docs/USER_MANUAL.md#rust--日本語-lualatex) を参照してください。
-
-## ドキュメント
-
-| ドキュメント                                   | 内容                                                                         |
-| ---------------------------------------------- | ---------------------------------------------------------------------------- |
-| [docs/USER_MANUAL.md](docs/USER_MANUAL.md)     | コマンドリファレンス、run directory 構造、agent 差分、トラブルシューティング |
-| [docs/operations-ja.md](docs/operations-ja.md) | 検証済みステータス、mount レイアウト、認証バインディング詳細                 |
-
-### Wizard の戻る・パス補完・再開
+## Wizard の戻る・パス補完・再開
 
 wizard の各ステップで「← 戻る」または `:back` を使うと前の入力へ戻れます。`:cancel`、Esc、Ctrl+C はキャンセルです。パス入力中は `Alt+←` で戻る、`Ctrl+G` でキャンセルの操作もでき、パス補完と操作案内を併せて表示します。
 CLI の Bash 補完は `install.sh --apply` で登録されます。現在のシェルでは `source runtime/agentrun/agentrun.bash` で有効にできます（`--bind` の source、`--repo`、`--goal`）。
@@ -174,3 +155,11 @@ agentrun resume  # 対話的に選択
 wizard の mode でも `resume` を選べます。会話データは `.agent-runs/.sessions` に保存し、元のログを残して新しい run で再開します。保存前の旧 run は再開対象になりません。
 `resume` は追加bind、資源・GPU・partition、FUSE、秘密情報ファイルの参照先、エージェント設定（実行中に変更した effort など）を引き継ぎ、起動前に確認します。元がバッチでも対話で再開します。引数による上書き、`--no-binds` による追加マウントの解除、`--fresh-config` によるエージェント設定の初期化も可能です。
 起動時の installer ログは `live/agent_install.log`、インストールした CLI の情報は `artifacts/agent-cli.json` に保存します。compute node から公式 installer に接続できる必要があります。
+
+## ドキュメント
+
+| ドキュメント                                   | 内容                                                                         |
+| ---------------------------------------------- | ---------------------------------------------------------------------------- |
+| [docs/USER_MANUAL.md](docs/USER_MANUAL.md)     | コマンドリファレンス、run directory 構造、agent 差分、トラブルシューティング |
+| [docs/HANDOVER.md](docs/HANDOVER.md)           | 開発の引き継ぎ：構成、テスト、実機で確かめること                             |
+| [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計                                                 |

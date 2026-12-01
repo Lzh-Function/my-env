@@ -1,10 +1,12 @@
+# The launcher's own defaults (runtime/agentrun/agentrun profile_cpus, profile_mem, profile_time and
+# profile_required_outputs) are what runs use; tests/test_run_contract.py keeps this file the same.
 name: campaign
 description: Long-running controlled loop. Human approval is required before production use.
 resources:
   gpus: 0
   cpus: 8
-  memory: 64G
-  time: "04:00:00"
+  memory: 64000M
+  time: "08:00:00"
 outputs:
   required:
     - live/status.json
@@ -24,6 +26,5 @@ policy:
   require_human_approval: true
   forbid:
     - direct_resubmission
-    - git_push
     - secret_read
 

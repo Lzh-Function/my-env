@@ -1,9 +1,11 @@
+# The launcher's own defaults (runtime/agentrun/agentrun profile_cpus, profile_mem, profile_time and
+# profile_required_outputs) are what runs use; tests/test_run_contract.py keeps this file the same.
 name: assist
 description: Coding assistance inside a short CPU capsule.
 resources:
   gpus: 0
   cpus: 4
-  memory: 32G
+  memory: 32000M
   time: "01:00:00"
 outputs:
   required:
@@ -20,7 +22,6 @@ outputs:
     - artifacts/run_title.txt
 policy:
   forbid:
-    - git_push
     - pip_install
     - sudo
     - apt
