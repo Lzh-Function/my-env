@@ -110,7 +110,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 - テストは、ほかのテストの実行順や import に頼らずに単独で通るように書く（`run_parallel.py` は 1 件ずつ別のプロセスで動かす）。
 - `mcp` パッケージがない Python では、MCP のテストは skip される。`jq` と `uv` がない場合も、一部のテストが skip される。
-- 疑似クラスタには Docker が必要で、コンテナの中からは実行できない。push して CI に任せる。CI は `one-node-slurm-agents-capsule/**` を変更したときに動く。`gh run list -L 3` で結果を見る。CI のランナーは CPU が少ないので、CPU 数に依存するテストは、ランナーの CPU 数が少なくても通るように書く（`a9477fa` で直した）。
+- 疑似クラスタには Docker が必要で、コンテナの中からは実行できない。push して CI に任せる。CI は `agent-sandbox/**`（と `agent-groupchat/**`）を変更したときに動く。`gh run list -L 3` で結果を見る。CI のランナーは CPU が少ないので、CPU 数に依存するテストは、ランナーの CPU 数が少なくても通るように書く（`a9477fa` で直した）。
 - 実際のクラスタで行う検査は `tests/slurm/` にある（ログインノードで実行するので、ユーザーに頼む）（[tests/slurm/README.md](../tests/slurm/README.md)）。
 - ウィザードのテストは、質問の順番どおりに答えを並べる。質問を 1 つ足したら、`tests/test_wizard.py`、`tests/test_wizard_tools.py`、`tests/slurm/docker/test_cluster.py` の答えも足す。ウィザードの質問文は 1 行にする（テストが質問を行単位で見つけるため）。
 

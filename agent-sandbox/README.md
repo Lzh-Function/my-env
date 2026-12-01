@@ -1,4 +1,6 @@
-# agentrun（one-node-slurm-agents-capsule）
+# agentrun（agent-sandbox）
+
+旧名 `one-node-slurm-agents-capsule`。v1.0.0 から乗り換えるときは [docs/MIGRATION_FROM_V1.md](docs/MIGRATION_FROM_V1.md) を見てください。
 
 Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Apptainer コンテナの中で安全に動かすためのコマンド `agentrun` と、その設定一式です。Slurm のない 1 台のマシン（家の WSL など）でも、同じように使えます（ローカル版）。3 つのエージェントはどれも同じ機能を使えます（省略時は Claude Code）。
 

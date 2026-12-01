@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENTRUN = ROOT.parent / "one-node-slurm-agents-capsule"
+AGENTRUN = ROOT.parent / "agent-sandbox"
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("AGENTRUN_ROOT", str(AGENTRUN))
 

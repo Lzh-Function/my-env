@@ -1,6 +1,6 @@
 # 監督セッションのグループチャットの設計
 
-状態：実装済み（実際のクラスタでの確認は未実施）。作成日：2026-12-01。対象：`my-env/agent-groupchat`（新しい拡張）と `my-env/one-node-slurm-agents-capsule`（本体への汎用の追加）。
+状態：実装済み（実際のクラスタでの確認は未実施）。作成日：2026-12-01。対象：`my-env/agent-groupchat`（新しい拡張）と `my-env/agent-sandbox`（旧 `one-node-slurm-agents-capsule`）（本体への汎用の追加）。
 
 ユーザー・Claude Code・Codex・Antigravity の 4 者で話す監督セッションです。ユーザーが発言すると、代表のモデルが受け取り、ほかの 2 つのモデルと順番に話し合い、最後に代表が結論を返します。ユーザーはそのやり取りを横から眺め、途中で口を挟めます。
 

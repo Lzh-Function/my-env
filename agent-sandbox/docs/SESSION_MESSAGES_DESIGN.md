@@ -1,6 +1,6 @@
 # セッションへの伝言の設計
 
-状態：実装済み（実際のクラスタでの確認は未実施）。作成日：2026-12-01。対象：`my-env/one-node-slurm-agents-capsule` と `my-env/agent-procwatch`。
+状態：実装済み（実際のクラスタでの確認は未実施）。作成日：2026-12-01。対象：`my-env/agent-sandbox`（旧 `one-node-slurm-agents-capsule`） と `my-env/agent-procwatch`。
 
 実行中のエージェントのセッションへ、外から短い文（伝言）を届ける仕組みです。送り手は 3 つあります。
 

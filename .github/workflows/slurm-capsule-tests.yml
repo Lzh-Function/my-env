@@ -2,12 +2,12 @@ name: Slurm capsule tests
 on:
   push:
     paths:
-      - 'one-node-slurm-agents-capsule/**'
+      - 'agent-sandbox/**'
       - 'agent-groupchat/**'
       - '.github/workflows/slurm-capsule-tests.yml'
   pull_request:
     paths:
-      - 'one-node-slurm-agents-capsule/**'
+      - 'agent-sandbox/**'
       - 'agent-groupchat/**'
       - '.github/workflows/slurm-capsule-tests.yml'
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: one-node-slurm-agents-capsule
+        working-directory: agent-sandbox
     steps:
       - uses: actions/checkout@v7
         with:
@@ -54,7 +54,7 @@ jobs:
     timeout-minutes: 35
     defaults:
       run:
-        working-directory: one-node-slurm-agents-capsule
+        working-directory: agent-sandbox
     steps:
       - uses: actions/checkout@v7
         with:

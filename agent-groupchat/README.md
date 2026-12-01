@@ -4,7 +4,7 @@ agentrun の拡張です。あなたと Claude Code・Codex・Antigravity の 4 
 
 あなたが発言すると、代表のモデルが最初に答え、ほかの 2 つのモデルと順番に話し合い、最後に代表が結論を返します。やり取りはすべて画面に流れるので、横から眺めたり、途中で口を挟んだりできます。
 
-各モデルは普段どおりの対話画面（監督セッション）で動きます。発言は agentrun の[伝言](../one-node-slurm-agents-capsule/docs/manual/overseer.md#messages)の仕組みで入力欄に届けるので、各社のサブスクリプションの枠をそのまま使います。API キーは要りません。
+各モデルは普段どおりの対話画面（監督セッション）で動きます。発言は agentrun の[伝言](../agent-sandbox/docs/manual/overseer.md#messages)の仕組みで入力欄に届けるので、各社のサブスクリプションの枠をそのまま使います。API キーは要りません。
 
 ## 導入
 
@@ -56,7 +56,7 @@ tmux のセッション `agentrun-group` には、次の窓ができます。
 
 ## 決まりごと
 
-- **起動の場所**：3 つのモデルと司会は、1 つのジョブの中で動きます。確保ジョブがあればそれを使い、なければ確認のうえ作ります。`--overlap JOBID` で別のジョブを指定できます。agentrun の[ローカル版](../one-node-slurm-agents-capsule/docs/manual/local.md)では、ジョブを使わずにこのマシンで動きます（`--overlap`・`--partition` は使えません）。
+- **起動の場所**：3 つのモデルと司会は、1 つのジョブの中で動きます。確保ジョブがあればそれを使い、なければ確認のうえ作ります。`--overlap JOBID` で別のジョブを指定できます。agentrun の[ローカル版](../agent-sandbox/docs/manual/local.md)では、ジョブを使わずにこのマシンで動きます（`--overlap`・`--partition` は使えません）。
 - **読めるもの**：各モデルは監督セッションなので、全プロジェクトのセッションの記録を読めます。
 - **伝言は送れない**：グループのモデルは、実行中のセッションへ伝言を送れません。送りたいときは、`agentrun send` か普段の監督セッションを使ってください。
 - **枠と時間**：発言 1 回ごとに 1 つのモデルが 1 ターン動きます。3 社の枠を同時に使い、Codex には週の上限があります。周回の上限とパスで抑えます。1 回の返答は 30 分まで待ち、過ぎたらパスとして進めます。
@@ -64,7 +64,7 @@ tmux のセッション `agentrun-group` には、次の窓ができます。
 - **止め方**：`agentrun group stop` を使ってください。各セッションの Slurm の step を止め（`agentrun hold cancel` と同じ）、会話の保存と後片付けが終わるのを待ってから tmux を閉じます。tmux のセッションを直接閉じると、後片付けが途中で終わることがあります（それでも `resume` はできます）。
 - **再開**：確保ジョブの時間切れなどで止まったら、`agentrun group resume` で 3 つのセッションを前の会話の続きから起動し直します。話し合いの途中で止まっていたら、代表にまとめを頼むところから続けます。
 
-設計は [GROUP_CHAT_DESIGN.md](../one-node-slurm-agents-capsule/docs/GROUP_CHAT_DESIGN.md) にあります。
+設計は [GROUP_CHAT_DESIGN.md](../agent-sandbox/docs/GROUP_CHAT_DESIGN.md) にあります。
 
 ## 試験
 
@@ -72,4 +72,4 @@ tmux のセッション `agentrun-group` には、次の窓ができます。
 python3 -m unittest discover -s tests
 ```
 
-Docker の疑似クラスタの試験（`one-node-slurm-agents-capsule/tests/slurm/docker/run.sh`）にも、確保ジョブの中で 3 つのモデルと司会を動かして結論まで進める試験があります。
+Docker の疑似クラスタの試験（`agent-sandbox/tests/slurm/docker/run.sh`）にも、確保ジョブの中で 3 つのモデルと司会を動かして結論まで進める試験があります。
