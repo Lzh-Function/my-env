@@ -393,6 +393,14 @@ def main(argv) -> int:
     if action == "apply" and len(rest) == 3:
         apply(Path(rest[0]), rest[1], Path(rest[2]))
         return 0
+    if action == "launch" and len(rest) == 2:  # path, binds and env of one run in one call
+        extensions = snapshot(rest[0])
+        print("path\t" + path(extensions))
+        for line in binds(extensions):
+            print("bind\t" + line)
+        for line in environment(extensions, rest[1]):
+            print("env\t" + line)
+        return 0
     if action in ("binds", "env", "path") and rest:
         extensions = snapshot(rest[0]) if rest[0] != "-" else registered(warn=False)
         if action == "binds":

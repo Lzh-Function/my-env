@@ -202,13 +202,18 @@ wizard_run_actions() {
     local resume='この run の会話を再開する（設定を確認してから新しいジョブで対話再開）'
     while :; do
         rc=0
-        summary="$(wizard_python run_menu.py summary "$run" 2>&1)" || summary="$run"
+        # One call: a line of flags (resumable, has reviews, batch), then the summary ("-" if unreadable).
+        local menu flags
+        menu="$(wizard_python run_menu.py menu "$run" 2>/dev/null)" || menu=""
+        flags="${menu%%$'\n'*}" summary="${menu#*$'\n'}"
+        [[ "$flags" =~ ^[01]{3}$ ]] && [ "$menu" != "$flags" ] && [ "$summary" != - ] || summary="$run"
+        [[ "$flags" =~ ^[01]{3}$ ]] || flags=000
         local -a options=()
-        if wizard_python run_menu.py resumable "$run"; then options+=("$resume"); fi
+        [ "${flags:0:1}" = 0 ] || options+=("$resume")
         options+=("$logs" "$status" "$verify")
-        if wizard_python run_menu.py has-reviews "$run"; then options+=("$reviews" "$follow"); fi
+        [ "${flags:1:1}" = 0 ] || options+=("$reviews" "$follow")
         options+=("$export")
-        if wizard_python run_menu.py batch "$run"; then options+=("$watch"); fi
+        [ "${flags:2:1}" = 0 ] || options+=("$watch")
         options+=("$template")
         choice="$(wizard_select "${summary}"$'\n\n'"この run で何をしますか？" "${options[@]}")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }

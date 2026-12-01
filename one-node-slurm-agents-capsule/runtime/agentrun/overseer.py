@@ -356,6 +356,18 @@ def read_text(path: Path, root: Path, limit: int = FILE_LIMIT) -> str:
     return text + ("\n…(truncated)\n" if len(raw) > limit else "")
 
 
+def once(method):
+    """Remember a Run method's result: a Run lives for one request, and its files are read once."""
+    name = "_" + method.__name__
+
+    def cached(self):
+        if name not in self.__dict__:
+            self.__dict__[name] = method(self)
+        return self.__dict__[name]
+    cached.__name__, cached.__doc__ = method.__name__, method.__doc__
+    return cached
+
+
 class Run:
     def __init__(self, path: Path, data: dict):
         self.path, self.data = path, data
@@ -367,6 +379,7 @@ class Run:
     def store(self) -> Path:
         return sessions.state_dir(self.path, self.data)
 
+    @once
     def started(self) -> datetime | None:
         created = self.data.get("created_at")
         if isinstance(created, (int, float)):
@@ -376,6 +389,7 @@ class Run:
             return datetime(*map(int, match.groups()), tzinfo=zone())
         return None
 
+    @once
     def updated(self) -> datetime | None:
         times = []
         for folder in ("live", "artifacts"):
@@ -389,19 +403,23 @@ class Run:
     def running(self) -> bool:
         return (self.path / "home").is_dir() and not (self.path / "live/session_finished.txt").exists()
 
+    @once
     def interactive(self) -> bool:
         return "_resume-" in self.name or INTERACTIVE_PROMPT in read_text(self.path / "prompt.txt", self.path)
 
+    @once
     def title(self) -> str:
         lines = read_text(self.path / "artifacts/run_title.txt", self.path, 2000).strip().splitlines()
         return lines[0].strip() if lines else ""
 
+    @once
     def goal(self) -> str:
         if self.interactive():
             return ""
         found = GOAL.search(read_text(self.path / "prompt.txt", self.path))
         return " ".join(found.group(1).split()) if found else ""
 
+    @once
     def log(self) -> list[dict]:
         if not safe_file(self.path / "live/session_log.md", self.path):
             return []

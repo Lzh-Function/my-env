@@ -332,11 +332,11 @@ class Conversation:
         groups = conversation_groups(self.latest["markdown"])
         if len(groups) < 2:
             return [self]
-        found = []
+        found, parts = [], [split_conversations(row["markdown"], groups) for row in self.runs]
         for number, group in enumerate(groups, 1):
             rows, previous = [], None
-            for row in self.runs:
-                text = split_conversations(row["markdown"], groups).get(group[0])
+            for row, part in zip(self.runs, parts):
+                text = part.get(group[0])
                 # A run belongs to this conversation when it added to it (resume, or the run of /clear).
                 if text is not None and text != previous:
                     rows.append({**row, "markdown": text})
@@ -421,13 +421,19 @@ class Conversation:
         return ""
 
     def contains(self, words):
-        log = self.session_log_text.lower()
-        return all(word.lower() in log or any(word.lower() in row["markdown"].lower() for row in self.runs)
-                   for word in words)
+        if not words:
+            return True
+        texts = [self.session_log_text.lower()] + [row["markdown"].lower() for row in self.runs]
+        return all(any(word.lower() in text for text in texts) for word in words)
 
 
 def conversations(db, words, agent, repo, noise=False):
     """Matching conversations, most recently used first; noise=True returns only the hidden ones."""
+    return both_kinds(db, words, agent, repo)[1 if noise else 0]
+
+
+def both_kinds(db, words, agent, repo):
+    """(shown, hidden): the matching conversations, split by noise, each most recently used first."""
     query = ("SELECT archive_id, run_id, run_parent, agent, repo, session_key, markdown_path, metadata_json, "
              "markdown, updated_at FROM conversations WHERE 1=1")
     params = []
@@ -444,11 +450,14 @@ def conversations(db, words, agent, repo, noise=False):
         row = {**dict(row), "markdown": chronological(row["markdown"])}
         groups.setdefault((row["run_parent"], row["session_key"]), []).append(row)
     found = [conversation for group in groups.values() for conversation in Conversation(group).split()
-             if conversation.noise == noise and conversation.contains(words)]
-    # Run IDs start with the launch time: most recently used conversation first.
+             if conversation.contains(words)]
     # Most recently active first; run IDs (launch times) break ties and cover missing times.
-    return sorted(found, key=lambda c: (c.last_active.timestamp() if c.last_active else 0,
-                                        c.latest["run_id"], c.latest["archive_id"]), reverse=True)
+    found.sort(key=lambda c: (c.last_active.timestamp() if c.last_active else 0,
+                              c.latest["run_id"], c.latest["archive_id"]), reverse=True)
+    shown, hidden = [], []
+    for conversation in found:
+        (hidden if conversation.noise else shown).append(conversation)
+    return shown, hidden
 
 
 def show(found, words, limit):
@@ -869,8 +878,9 @@ def main():
         return 0
     words = options.words if options.action == "search" else []
     try:
-        found = conversations(db, words, options.agent, options.repo)
-        hidden = conversations(db, [], options.agent, options.repo, noise=True) if options.action == "export-md" else []
+        found, hidden = both_kinds(db, words, options.agent, options.repo)
+        if options.action != "export-md":
+            hidden = []
     finally:
         db.close()
     if options.action == "export-md":

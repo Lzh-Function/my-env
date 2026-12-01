@@ -641,12 +641,23 @@ file_sets_key() {
 apptainer_env_file_arg() {
     # --env-file is a CSV-parsed StringSlice flag. Shell quoting alone does not
     # preserve a single filename containing commas or literal double quotes.
-    python3 - "$1" <<'PY'
-import csv
-import sys
+    # The same as Python's csv.writer with QUOTE_ALL: wrap in quotes, double every quote.
+    local dq='"'
+    printf '"%s"' "${1//"$dq"/$dq$dq}"
+}
 
-csv.writer(sys.stdout, quoting=csv.QUOTE_ALL, lineterminator="").writerow([sys.argv[1]])
-PY
+# shlex.quote in bash: a word of only safe characters stays as it is; anything else
+# is wrapped in single quotes, each single quote written as '"'"'.
+sh_single_quote() {
+    local LC_ALL=C
+    if [ -z "$1" ]; then
+        printf "''"
+    elif [[ "$1" =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]]; then
+        printf '%s' "$1"
+    else
+        local q="'"
+        printf "'%s'" "${1//"$q"/$q\"$q\"$q}"
+    fi
 }
 
 # Printed into apptainer_exec.sh before the agent's apptainer exec. The socket
@@ -900,7 +911,7 @@ choose_holder() {
             local -a info
             mapfile -t info <<< "$fields"
             if [ "$kind" = interactive ]; then OVERLAP_JOB="${info[0]}"
-            else HOLD_JOB="${info[0]}"; fi
+            else HOLD_JOB="${info[0]}" HOLD_FIELDS="$fields"; fi  # apply_hold_job reuses the fields
             printf '確保ジョブ %s に載せます（専用のジョブで動かすときは --no-hold）\n' "${info[0]}" >&2 ;;
         3) ;;
         4) printf '確保ジョブが複数あります。--overlap JOBID で選ぶか、--no-hold で専用のジョブにしてください:\n' >&2
@@ -922,8 +933,9 @@ note_hold_member() {
 
 # A batch run in a hold job shares the hold job's resources, like an overlapping session.
 apply_hold_job() {
-    local fields
-    fields="$(hold_tool info "$HOLD_JOB")" || return $?
+    local fields="${HOLD_FIELDS:-}"
+    # choose_holder already printed the same fields as `info` for the job it picked.
+    [ "${fields%%$'\n'*}" = "$HOLD_JOB" ] || { fields="$(hold_tool info "$HOLD_JOB")" || return $?; }
     local -a info
     mapfile -t info <<< "$fields"
     CPUS="${info[3]}" GPUS="${info[4]}" PARTITION="${info[2]}"
@@ -1030,8 +1042,17 @@ apptainer_command() {
     local mode="$1" agent="$2" run_dir="$3" gpus="$4" repo="${5:-$PWD}" launch="${6:-batch}"
     local nv="" image="$ROOT_DIR/runtime/apptainer/base-system.sif"
     [ "$gpus" -gt 0 ] && nv=" --nv"
-    local cmd runtime_setup="" extension_path
-    extension_path="$(extension_tool path "$run_dir")" || return $?
+    local cmd runtime_setup="" extension_path="" extensions extension_kind extension_line
+    local -a extension_binds=() extension_env=()
+    # One call for the run's extensions: "path\tP", then "bind\tSPEC" and "env\tKEY=VALUE" lines.
+    extensions="$(extension_tool launch "$run_dir" "$launch")" || return $?
+    while IFS=$'\t' read -r extension_kind extension_line; do
+        case "$extension_kind" in
+            path) extension_path="$extension_line" ;;
+            bind) extension_binds+=("$extension_line") ;;
+            env) extension_env+=("$extension_line") ;;
+        esac
+    done <<< "$extensions"
     cmd="$(agent_command "$agent" "$mode" "$launch")"
     if [ -f "$run_dir/session.json" ] && [ -n "${RESUME_SOURCE:-}" ]; then
         cmd="$(session_tool command "$run_dir")" || return $?
@@ -1050,7 +1071,7 @@ apptainer_command() {
         cmd="${cmd/claude /claude --mcp-config /runs/container_config/review-mcp.json }"
     fi
     local worker_command
-    worker_command="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "$cmd")"
+    worker_command="$(sh_single_quote "$cmd")"
     cmd="${runtime_setup}AGENTRUN_AGENT_BIN=\$(bash /opt/agentrun/install-agent.sh $(printf '%q' "$agent")) || exit \$?; export PATH=\"\$AGENTRUN_AGENT_BIN${extension_path:+:$extension_path}:\$PATH\"; hash -r; unset -f claude codex agy; python3 /opt/agentrun/review_launch.py --agent $(printf '%q' "$agent") -- bash -c ${worker_command}"
     # Do not inherit implicit host mounts or inject GitHub broker credentials.
     printf '%s\n' 'unset APPTAINER_BIND APPTAINER_BINDPATH APPTAINER_MOUNT SINGULARITY_BIND SINGULARITY_BINDPATH SINGULARITY_MOUNT'
@@ -1119,16 +1140,16 @@ apptainer_command() {
     if [ "$agent" = "claude" ]; then
         printf ' --env CLAUDE_CODE_TMPDIR=/scratch/claude'
     fi
-    local extension_line
-    while IFS= read -r extension_line; do
-        [ -z "$extension_line" ] || printf ' --bind %q' "$extension_line"
-    done < <(extension_tool binds "$run_dir")
-    while IFS= read -r extension_line; do
-        [ -z "$extension_line" ] || printf ' --env %q' "$extension_line"
-    done < <(extension_tool env "$run_dir" "$launch")
+    for extension_line in "${extension_binds[@]+"${extension_binds[@]}"}"; do
+        printf ' --bind %q' "$extension_line"
+    done
+    for extension_line in "${extension_env[@]+"${extension_env[@]}"}"; do
+        printf ' --env %q' "$extension_line"
+    done
     home_config_mounts "$agent" "$run_dir" "$mode"
     local session_mounts session_src session_dst
     session_mounts="$(session_tool mounts "$run_dir" "$agent")" || return $?
+    SESSION_MOUNTS="$session_mounts"  # dry-run lists them again
     while IFS=$'\t' read -r session_src session_dst; do
         printf ' --bind %q:%q:rw' "$session_src" "$session_dst"
     done <<< "$session_mounts"
@@ -2084,10 +2105,10 @@ check_fuse_support() {
         printf '[WARN] fuse:image-libs - このホストに apptainer と base-system.sif がないので確認できません\n'
         return 0
     fi
-    local missing=""
-    local lib
+    local missing="" lib libraries
+    libraries="$(apptainer exec "$image" ldconfig -p 2>/dev/null)"  # one container start for both
     for lib in libfuse3 liblzo2; do
-        if ! apptainer exec "$image" ldconfig -p 2>/dev/null | grep -q "$lib"; then
+        if ! grep -q "$lib" <<< "$libraries"; then
             missing="${missing:+$missing }$lib"
         fi
     done
@@ -2230,7 +2251,7 @@ parse_run_args() {
     PROMPT=""
     OVERLAP_JOB=""
     OVERLAP_SUMMARY=""
-    HOLD_JOB=""
+    HOLD_JOB="" HOLD_FIELDS=""
     NO_HOLD=0
     TEMPLATE_NAME=""
     TEMPLATE_MODE=""
@@ -2425,7 +2446,8 @@ command_dry_run() {
         launch="interactive"
     fi
     printf 'apptainer: '
-    apptainer_command "$mode" "$AGENT" "$run_dir" "$GPUS" "$REPO" "$launch"
+    local SESSION_MOUNTS=""
+    apptainer_command "$mode" "$AGENT" "$run_dir" "$GPUS" "$REPO" "$launch" || return $?
     printf '\nbind_mounts:\n'
     printf '  /etc/resolv.conf:/etc/resolv.conf:ro\n  /etc/hosts:/etc/hosts:ro\n'
     printf '  %s/home:/home/sandbox\n' "$run_dir"
@@ -2437,11 +2459,10 @@ command_dry_run() {
     shared_config_bind_specs | sed 's/^/  /'
     printf '  %s:/opt/agentrun:ro\n' "$ROOT_DIR/runtime/agentrun"
     extension_tool binds - | sed '/^$/d; s/^/  /'
-    local session_mounts session_src session_dst
-    session_mounts="$(session_tool mounts "$run_dir" "$AGENT")" || return $?
+    local session_src session_dst
     while IFS=$'\t' read -r session_src session_dst; do
         printf '  %s:%s:rw\n' "$session_src" "$session_dst"
-    done <<< "$session_mounts"
+    done <<< "$SESSION_MOUNTS"
     if fuse_enabled; then
         printf '  %s\n' "$(fuse_bind_spec)"
     fi
@@ -2761,14 +2782,16 @@ load_resume_settings() {
     local source="$1"; shift
     local temporary status=0
     temporary="$(mktemp)" || return $?
-    local -a saved_args=()
-    if settings_tool args "$source" > "$temporary"; then
-        mapfile -d '' -t saved_args < "$temporary"
+    # One call: the broker path, the number of saved arguments, the arguments, then the saved environment.
+    local -a saved=() saved_args=() saved_env=()
+    if settings_tool resume "$source" > "$temporary"; then
+        mapfile -d '' -t saved < "$temporary"
     else status=$?; fi
     rm -f "$temporary"
     [ "$status" -eq 0 ] || return "$status"
-    local broker_path
-    broker_path="$(settings_tool broker "$source")" || return $?
+    local broker_path="${saved[0]}" count="${saved[1]}"
+    saved_args=("${saved[@]:2:count}")
+    saved_env=("${saved[@]:2+count}")
     # The caller keeps this local so it remains available when generating the plan.
     DEFAULT_GH_ENV_FILE="${broker_path:-$_RESUME_DEFAULT_GH_ENV_FILE}"
     parse_run_args "${saved_args[@]}" "$@"
@@ -2782,10 +2805,12 @@ load_resume_settings() {
         if [ -n "${RESUME_ENV_INPUT[$key]+x}" ]; then export "$key=${RESUME_ENV_INPUT[$key]}"
         else unset "$key"; fi
     done
-    while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    local index
+    for ((index = 0; index + 1 < ${#saved_env[@]}; index += 2)); do
+        key="${saved_env[index]}" value="${saved_env[index + 1]}"
         # Explicit environment overrides take precedence over saved reviewer settings.
         if [ -z "${RESUME_ENV_INPUT[$key]+x}" ]; then export "$key=$value"; fi
-    done < <(settings_tool env "$source")
+    done
 }
 
 resume_summary() {

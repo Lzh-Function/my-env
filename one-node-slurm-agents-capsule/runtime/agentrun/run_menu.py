@@ -91,9 +91,53 @@ def summary(run):
     return "\n".join(sessions.safe_text(line) for line in lines)
 
 
+def has_reviews(path):
+    return (path / "reviews").is_dir() and any((path / "reviews").glob("**/state.json"))
+
+
+def resumable(path):
+    """A saved conversation exists and the session is not running any more."""
+    _data, session, _label = sessions.describe(path)
+    return bool(session) and not live(path)
+
+
+def batch(path):
+    """Only `--submit` registers a host-side collector; interactive runs also have submit.sbatch
+    and a job ID, so those alone do not tell them apart. Archived runs need no collector."""
+    data = sessions.manifest(path)
+    control = history_root() / "jobs" / (archive_key(path.parent, data["run_id"]) + ".json")
+    try:
+        status = json.loads(control.read_text(encoding="utf-8")).get("status")
+    except (OSError, ValueError):
+        return False
+    return status != "archived"
+
+
+ERRORS = (ValueError, OSError, KeyError, json.JSONDecodeError)
+
+
+def menu(path):
+    """The wizard's run menu in one call: a line of three flags (resumable, has reviews, batch),
+    then the summary, or a lone "-" when it cannot be read. A check that fails counts as no."""
+    flags = ""
+    for check in (resumable, has_reviews, batch):
+        try:
+            flags += "1" if check(path) else "0"
+        except ERRORS as error:
+            print("run_menu: " + sessions.safe_text(str(error)), file=sys.stderr)
+            flags += "0"
+    try:
+        text = summary(path)
+    except ERRORS as error:
+        print("run_menu: " + sessions.safe_text(str(error)), file=sys.stderr)
+        text = "-"
+    print(flags)
+    print(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("runs", "summary", "logs", "has-reviews", "batch", "resumable"))
+    parser.add_argument("action", choices=("runs", "summary", "logs", "has-reviews", "batch", "resumable", "menu"))
     parser.add_argument("path", type=Path)
     options = parser.parse_args()
     path = options.path.resolve()
@@ -103,29 +147,17 @@ def main():
             print(f"{run}\t{label(run, jobs, path / '.agent-runs')}")
     elif options.action == "summary":
         print(summary(path))
+    elif options.action == "menu":
+        menu(path)
     elif options.action == "logs":
         for name in LOG_FILES:
             file = path / "live" / name
             if file.is_file() and file.stat().st_size:
                 print(f"{name}\t{file.stat().st_size:,} bytes")
-    elif options.action == "has-reviews":
-        return 0 if (path / "reviews").is_dir() and any((path / "reviews").glob("**/state.json")) else 1
-    elif options.action == "resumable":
-        # A saved conversation exists and the session is not running any more.
-        _data, session, _label = sessions.describe(path)
-        return 0 if session and not live(path) else 1
-    elif options.action == "batch":
-        # Only `--submit` registers a host-side collector; interactive runs also have submit.sbatch
-        # and a job ID, so those alone do not tell them apart. Archived runs need no collector.
-        data = sessions.manifest(path)
-        control = history_root() / "jobs" / (archive_key(path.parent, data["run_id"]) + ".json")
-        try:
-            status = json.loads(control.read_text(encoding="utf-8")).get("status")
-        except (OSError, ValueError):
-            return 1
-        return 0 if status != "archived" else 1
+    else:
+        check = {"has-reviews": has_reviews, "resumable": resumable, "batch": batch}[options.action]
+        return 0 if check(path) else 1
     return 0
-
 
 if __name__ == "__main__":
     try:

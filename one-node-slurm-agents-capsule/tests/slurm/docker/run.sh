@@ -29,4 +29,4 @@ trap cleanup EXIT
 "${compose[@]}" exec -T --user capsule controller \
     /opt/test-deps/bin/python /opt/cluster-test/test_cluster.py "$@" 2>&1 | tee "$artifacts/tests.log"
 "${compose[@]}" exec -T --user capsule --workdir /shared/capsule controller \
-    /opt/test-deps/bin/python -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee "$artifacts/unit-tests.log"
+    /opt/test-deps/bin/python tests/run_parallel.py 2>&1 | tee "$artifacts/unit-tests.log"

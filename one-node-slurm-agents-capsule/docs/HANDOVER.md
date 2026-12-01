@@ -91,11 +91,13 @@
 このディレクトリ（`install.sh` があるディレクトリ）で実行します。
 
 ```bash
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # ユニットテスト（引き継ぎ時点で 371 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
-tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト。Docker が必要
+python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 371 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
+tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
 
+- テストは、ほかのテストの実行順や import に頼らずに単独で通るように書く（`run_parallel.py` は 1 件ずつ別のプロセスで動かす）。
 - `mcp` パッケージがない Python では、MCP のテストは skip される。`jq` と `uv` がない場合も、一部のテストが skip される。
 - 疑似クラスタには Docker が必要で、コンテナの中からは実行できない。push して CI に任せる。CI は `one-node-slurm-agents-capsule/**` を変更したときに動く。`gh run list -L 3` で結果を見る。CI のランナーは CPU が少ないので、CPU 数に依存するテストは、ランナーの CPU 数が少なくても通るように書く（`a9477fa` で直した）。
 - 実際のクラスタで行う検査は `tests/slurm/` にある（ログインノードで実行するので、ユーザーに頼む）（[tests/slurm/README.md](../tests/slurm/README.md)）。

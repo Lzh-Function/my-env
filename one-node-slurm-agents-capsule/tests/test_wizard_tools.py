@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,8 @@ from unittest.mock import patch
 
 import test_wizard
 from test_sessions import codex_history, sessions
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime/agentrun"))
 
 MOCK_SQUEUE = r'''#!/usr/bin/env python3
 import sys

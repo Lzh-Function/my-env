@@ -356,7 +356,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=("save", "args", "env", "broker", "describe", "capture", "restore"),
+        choices=("save", "args", "env", "broker", "resume", "describe", "capture", "restore"),
     )
     parser.add_argument("run", type=Path)
     parser.add_argument("destination", nargs="?", type=Path)
@@ -400,6 +400,12 @@ def main():
         nul(args(run))
     elif options.action == "env":
         nul([part for pair in load(run)["review_env"].items() for part in pair])
+    elif options.action == "resume":
+        # broker, args and env in one call, NUL-separated: the broker path, the number of
+        # arguments, the arguments, then the saved environment as key/value pairs.
+        saved, replay = load(run), args(run)
+        env = [part for pair in saved["review_env"].items() for part in pair]
+        nul([saved["gh_env_file"], str(len(replay))] + replay + env)
     elif options.action == "broker":
         print(load(run)["gh_env_file"])
     elif options.action == "describe":

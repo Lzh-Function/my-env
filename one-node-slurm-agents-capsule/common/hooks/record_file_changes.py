@@ -103,12 +103,18 @@ def main() -> int:
             continue  # Git internals and Python's bytecode cache are not edits
         current = target.read_bytes() if target.is_file() and not target.is_symlink() else None
         stored = STORE / "files" / hashlib.sha256(path.encode()).hexdigest()
-        head = head_content(path)
         # seen: "copy" = last content kept in the store, "absent" = last seen deleted.
+        # HEAD is read only when it is needed: an unchanged stored copy needs no `git show`.
         state = seen.get(path)
-        previous = None if state == "absent" else stored.read_bytes() if state == "copy" else head
-        if current == previous:
-            continue
+        if state in ("absent", "copy"):
+            previous = None if state == "absent" else stored.read_bytes()
+            if current == previous:
+                continue
+            head = head_content(path)
+        else:
+            head = previous = head_content(path)
+            if current == previous:
+                continue
         event = {"ts": now, "event": "file_change", "file": path}
         old, new = lines(previous or b""), lines(current or b"")
         if old is None or new is None:
