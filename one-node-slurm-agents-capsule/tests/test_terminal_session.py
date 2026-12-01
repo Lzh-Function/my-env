@@ -17,6 +17,10 @@ GUARD = Path(__file__).resolve().parents[1] / "runtime/agentrun/terminal-session
 
 
 class TerminalSessionTests(unittest.TestCase):
+    """Through the relay (the default on a terminal)."""
+
+    RELAY = "1"
+
     def execute(self, script, action=None, shell=False, ancestor=False):
         with tempfile.TemporaryDirectory() as temp:
             child = Path(temp) / "cli.py"
@@ -40,8 +44,9 @@ class TerminalSessionTests(unittest.TestCase):
                     "bash",
                     *guarded,
                 ]
+            env = {**os.environ, "AGENTRUN_TERMINAL_RELAY": self.RELAY, "AGENTRUN_DIR": temp}
             proc = subprocess.Popen(
-                guarded, stdin=slave, stdout=slave, stderr=slave,
+                guarded, stdin=slave, stdout=slave, stderr=slave, env=env,
                 preexec_fn=terminal,  # noqa: PLW1509 -- this PTY test uses no threads
             )
             output = bytearray()
@@ -166,6 +171,12 @@ print('INPUT_OK', flush=True)
     def test_cli_exit_code_is_preserved(self):
         code, output = self.execute("raise SystemExit(42)")
         self.assertEqual(code, 42, output)
+
+
+class PassThroughTests(TerminalSessionTests):
+    """AGENTRUN_TERMINAL_RELAY=0: the terminal goes straight to the CLI, as before the relay."""
+
+    RELAY = "0"
 
 
 if __name__ == "__main__":
