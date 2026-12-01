@@ -165,7 +165,7 @@ def main():
             "head": None,
             "status": None,
             "recorded_at": time.time(),
-            "error": "No committed Git repository; review requires an explicit committed base",
+            "error": "No committed Git repository; reviews capture only the brief and the included files",
         }
     atomic_json(run / "reviews/worker-start.json", baseline)
     atomic_json(

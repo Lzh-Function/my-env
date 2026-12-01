@@ -1,6 +1,7 @@
 """Observable two-provider dialogue, snapshot, and shared-transport behavior."""
 
 import json
+import shutil
 import os
 import re
 import signal
@@ -738,6 +739,9 @@ class CrossReviewTests(unittest.TestCase):
         result = self.reviews.call("reply", {"review_id": ident, "request_id": "r1", "answers": answers,
                                              "include": [str(notes)]})
         self.assertEqual(result["status"], "running")
+        # A resend of the same request (its answer was lost) returns the same result.
+        self.assertEqual(self.reviews.call("reply", {"review_id": ident, "request_id": "r1", "answers": answers,
+                                                     "include": [str(notes)]}), result)
         evidence = self.reviews.rounds[ident]["pending_message"]["answer"]["answers"][0]["evidence"]
         self.assertTrue(evidence[0].startswith("supplements/") and evidence[0].endswith("-notes.txt"), evidence)
         self.assertEqual(evidence[1], "source/code.py")
@@ -758,6 +762,28 @@ class CrossReviewTests(unittest.TestCase):
         self.assertEqual(review_view.TERMINAL, review.TERMINAL)
         thread = {"rounds": [{"status": "timeout", "error_kind": "timeout"}]}
         self.assertEqual(review_view.activity(thread), "再試行待ち")
+
+    def test_a_workspace_without_git_is_reviewed_from_its_included_files(self):
+        shutil.rmtree(self.repo / ".git")
+        self.reviews.close()
+        self.reviews = review.Reviews(dict(self.config, baseline={"head": None, "status": None}))
+        self.addCleanup(self.reviews.close)
+        self.brief.write_text("plain")
+        with self.assertRaisesRegex(ValueError, "not a Git repository with a commit.*list the files to review in include"):
+            self.reviews.call("run", {"request_id": "start", "brief": str(self.brief)})
+        result = self.reviews.call("run", {"request_id": "start", "brief": str(self.brief),
+                                           "include": [str(self.repo / "code.py")]})
+        self.reviews.tick()
+        state = self.wait(result["review_id"])
+        self.assertEqual(state["status"], "success", state)
+        self.assertEqual(state["applicability"], "valid")
+        manifest = json.loads((self.inputs(result["review_id"]) / "manifest.json").read_text())
+        self.assertIsNone(manifest["base"])
+        self.assertEqual([Path(e["original"]).name for e in manifest["files"]], ["brief.md", "code.py"])
+        self.assertEqual((self.inputs(result["review_id"]) / "diff.patch").read_bytes(), b"")
+        self.assertFalse((self.repo / ".git").exists())
+        (self.repo / "code.py").write_text("value = 2\n")
+        self.assertEqual(self.reviews.call("status", {"review_id": result["review_id"]})["applicability"], "stale")
 
     def test_a_failed_include_never_blocks_the_next_reply(self):
         notes = self.run / "artifacts/notes.txt"

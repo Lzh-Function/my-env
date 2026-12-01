@@ -1261,6 +1261,8 @@ agent-review status REVIEW_ID
 
 回答と応答は、ファイル（`--message-file`・`--response`）でも、その場の JSON（`--message`・`--response-json`）でも渡せます。`--reply-to`（質問の `message_id`）は省略でき、そのとき待っている質問への回答になります。指摘のなかったラウンドの再監査では、応答を省略できます。`events` は既定で新しい出来事を最大 20 秒待ちます（MCP と同じ）。
 
+作業フォルダが git のリポジトリでない（またはコミットが 1 つもない）ときは、brief と `include` に書いたファイルだけを写して監査します（差分はありません）。このとき `include` は必須です。
+
 `--brief` / MCP の `brief` は、本文ではなく既存の UTF-8 ファイルのパスです。本文を渡した場合、存在しないパス、空ファイル、文字コードやサイズの不適合は、レビュワー起動前に検証して理由を返します。
 
 イベント取得で返された `cursor` を、次回の `--after` に指定します。新しい操作には新しい `request_id` を使い、同じ操作を再送する場合だけ同じ ID を使います。形式や中身の誤りで弾かれた操作は記録に残らないので、直して同じ ID のまま送り直せます。エラーには、どの項目（例: `message.answers[0]: missing field(s) answer`）やどの ID・パスが悪いかが入ります。回答（`review_reply`）で必須なのは `answers` の `question_id` と `answer` だけで、`evidence`・`include`・`questions` は省略できます。`evidence` には、スナップショット内のパス（`source/train.py`）のほか、元のパスやリポジトリ内のパス（`train.py`）、同じ回答の `include` に書いたパスも使えます。`include` にはファイルを指定します（フォルダは指定できません）。弾かれた回答の `include` は取り込まれずに残らないので、同じファイルをそのまま付け直せます。再監査（`review_recheck`）の各応答の `evidence` も省略できます。MCP で開始した監査に CLI で回答することもできます。MCP の接続が切れても、実行管理サービスが動いていれば CLI から同じ会話を続けられます。

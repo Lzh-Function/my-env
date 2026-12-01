@@ -1033,7 +1033,8 @@ apptainer_command() {
     local -a extension_binds=() extension_env=()
     # One call for the run's extensions: "path\tP", then "bind\tSPEC" and "env\tKEY=VALUE" lines.
     extensions="$(extension_tool launch "$run_dir" "$launch")" || return $?
-    while IFS=$'\t' read -r extension_kind extension_line; do
+    while IFS= read -r extension_line; do
+        extension_kind="${extension_line%%$'\t'*}" extension_line="${extension_line#*$'\t'}"
         case "$extension_kind" in
             path) extension_path="$extension_line" ;;
             bind) extension_binds+=("$extension_line") ;;

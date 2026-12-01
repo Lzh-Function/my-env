@@ -264,24 +264,23 @@ def capture(
         Path(destination),
     )
     roots = (repo, run / "artifacts", run / "reviews")
-    base = git(repo, "rev-parse", "--verify", base + "^{commit}")
-    head = git(repo, "rev-parse", "HEAD")
-    status = git(
-        repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", binary=True
-    )
-    index_hash = digest(git(repo, "ls-files", "--stage", "-z", binary=True))
-    names = set(git(repo, "ls-files", "-z", binary=True).decode().split("\0")) - {""}
-    changed = set(
-        git(repo, "diff", "--name-only", "-z", "--no-renames", base, binary=True)
-        .decode()
-        .split("\0")
-    ) - {""}
-    # New files the worker has not added yet are part of the work; .gitignore marks what is not.
-    changed.update(
-        set(git(repo, "ls-files", "-z", "--others", "--exclude-standard", binary=True).decode().split("\0"))
-        - {""}
-    )
-    names.update(changed)
+    # Without Git (base None) only the brief and the included files are captured, with no patch.
+    head = status = index_hash = None
+    names, changed = set(), set()
+    if base is not None:
+        base = git(repo, "rev-parse", "--verify", base + "^{commit}")
+        head = git(repo, "rev-parse", "HEAD")
+        status = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", binary=True)
+        index_hash = digest(git(repo, "ls-files", "--stage", "-z", binary=True))
+        names = set(git(repo, "ls-files", "-z", binary=True).decode().split("\0")) - {""}
+        changed = set(git(repo, "diff", "--name-only", "-z", "--no-renames", base, binary=True)
+                      .decode().split("\0")) - {""}
+        # New files the worker has not added yet are part of the work; .gitignore marks what is not.
+        changed.update(
+            set(git(repo, "ls-files", "-z", "--others", "--exclude-standard", binary=True).decode().split("\0"))
+            - {""}
+        )
+        names.update(changed)
     entries, omitted, excluded, total = [], [], [], 0
     # Leave room for the manifest, patch, and subsequent round context.
     payload_limit = MAX_TOTAL - min(MAX_FILE, MAX_TOTAL // 4)
@@ -393,16 +392,16 @@ def capture(
         and not private(Path(e["original"]).relative_to(repo))
     ]
     destination.mkdir(parents=True, exist_ok=True)
-    if head != git(repo, "rev-parse", "HEAD") or status != git(
+    if base is not None and (head != git(repo, "rev-parse", "HEAD") or status != git(
         repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", binary=True
-    ):
+    )):
         raise ValueError("Repository changed during snapshot capture")
     result = {
         "version": 1,
         "repo": str(repo),
         "base": base,
         "head": head,
-        "status": status.decode(),
+        "status": status.decode() if status is not None else None,
         "index_sha256": index_hash,
         "worker_start": baseline,
         "files": entries,
@@ -428,7 +427,7 @@ def capture(
         )
     patch = bounded_patch(
         repo, [base, "--", *selected] if selected else [], patch_limit
-    )
+    ) if base is not None else b""
     if patch is None:
         patch = b""
         omitted.append(
@@ -448,7 +447,7 @@ def capture(
 
 
 def current(manifest, roots):
-    if manifest.get("repo"):
+    if manifest.get("repo") and manifest.get("head") is not None:
         try:
             if (
                 git(manifest["repo"], "rev-parse", "HEAD") != manifest["head"]

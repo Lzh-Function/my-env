@@ -546,9 +546,6 @@ class Reviews:
                 if "message_id" in params:
                     params.setdefault("reply_to", params.pop("message_id"))
                 params["message"] = reply_message(params)
-                pending = self.rounds.get(params.get("review_id"), {})
-                if "reply_to" not in params and pending.get("status") == "waiting_reply" and pending.get("question"):
-                    params["reply_to"] = pending["question"]["message_id"]
             elif action == "recheck":
                 params["response"] = recheck_response(params)
             ident = params.get("request_id", "")
@@ -681,6 +678,9 @@ class Reviews:
                         raise ValueError("No question is waiting for an answer: the review is " + state["status"]
                                          + (" (wait with review_events)" if state["status"] in ("prepared", "running")
                                             else ""))
+                    # Left out, it means the waiting question; it is not part of the request's fingerprint,
+                    # so a resent request without it still matches the one that was answered.
+                    params.setdefault("reply_to", state["question"]["message_id"])
                     if params.get("reply_to") != state["question"]["message_id"]:
                         raise ValueError("reply_to must be the waiting question's message_id: "
                                          + state["question"]["message_id"] + " (or leave reply_to out)")
@@ -827,7 +827,7 @@ class Reviews:
             raise ValueError("one_shot must be a boolean")  # noqa: TRY004 -- invalid wire-schema values
         if (
             not isinstance(params["brief"], str)
-            or not isinstance(params.get("base", ""), str)
+            or not isinstance(params.get("base") or "", str)
             or not isinstance(params.get("include", []), list)
         ):
             raise ValueError("Invalid review input parameters")  # noqa: TRY004 -- invalid wire-schema values
@@ -840,6 +840,9 @@ class Reviews:
         brief_file(params["brief"], self.repo, self.run)
         # Input mistakes are reported to the caller now instead of failing each reviewer later.
         params["base"] = self.resolve_base(params.get("base"))
+        if params["base"] is None and not params.get("include"):
+            raise ValueError("The workspace is not a Git repository with a commit, so nothing is captured from it "
+                             "by itself: list the files to review in include (do not create a repository for it)")
         for name in params.get("include", []):
             check_include(name, self.repo, self.run)
         if not previous:
@@ -1191,7 +1194,12 @@ class Reviews:
                     self.event(state, status, payload={"error": str(error)})
 
     def resolve_base(self, base):
+        """The commit to compare with, or None for a workspace without Git (or without a commit):
+        then only the brief and the included files are reviewed."""
+        explicit = base
         base = base or self.config["baseline"]["head"]
+        if not explicit and not self.has_commit():
+            return None
         try:
             if not base:
                 # The repository had no commit at launch; compare with its first commit instead.
@@ -1202,6 +1210,13 @@ class Reviews:
                 "Review base is not a commit in this repository: "
                 + (base or "HEAD has no commit yet; commit the work to review first")
             ) from None
+
+    def has_commit(self):
+        try:
+            git(self.repo, "rev-parse", "--verify", "HEAD^{commit}")
+            return True
+        except (subprocess.SubprocessError, OSError):
+            return False
 
     def archive_workspace(self, state):
         """Move the reviewer's previous round out of the shared workspace before a new capture."""
@@ -1226,7 +1241,7 @@ class Reviews:
             self.archive_workspace(state)
         request = state["request"]
         base = request.get("base") or self.config["baseline"]["head"]
-        if not base:
+        if not base and self.has_commit():
             raise ValueError(
                 "No worker-start commit; supply an explicit committed base"
             )
