@@ -43,6 +43,7 @@ Usage:
   agentrun history host [set NAME | unset]  # machine name for exported notes (host, host/NAME tag)
   agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]  # read cross-review dialogues
   agentrun extension list | add FOLDER | remove NAME  # tools outside agentrun that new sessions use (agentrun-extension.json)
+  agentrun NAME ...                                   # a command a registered extension adds (e.g. agentrun group)
   agentrun shared [set DIR | unset | scan | add FOLDER]  # folder parent and compute nodes see at one path (project list, overseer)
   agentrun overseer [--agent A] [run options]  # interactive session that reads the sessions of every project
   agentrun overseer resume [RUN_ID] [run options]  # continue an earlier overseer conversation
@@ -54,7 +55,7 @@ Usage:
   agentrun smoke-test [--agent NAME]
   agentrun init-goal
   agentrun ps [--scan DIR]                 # running agentrun sessions by Slurm job, with overlaps
-  agentrun send RUN... "TEXT" | --all | --project NAME  # message a running session (--list, --status)
+  agentrun send RUN... "TEXT" | --all | --project NAME  # message a running session (--list, --status, --wait SECONDS)
   agentrun status
   agentrun logs [--follow]
   agentrun tail
@@ -1152,6 +1153,17 @@ apptainer_command() {
         printf ' %q python3 /opt/agentrun/terminal-session.py bash -l -c %q\n' "$image" "$cmd"
     else
         printf ' %q bash -l -c %q\n' "$image" "$cmd"
+    fi
+}
+
+# AGENTRUN_RUN_DIR_FILE: whoever started this launch (agent-groupchat, for one) learns its run folder.
+report_run_dir() {
+    [ -n "${AGENTRUN_RUN_DIR_FILE:-}" ] || return 0
+    local tmp="$AGENTRUN_RUN_DIR_FILE.tmp.$$"
+    if ! { printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$AGENTRUN_RUN_DIR_FILE"; }; then
+        rm -f "$tmp"
+        printf 'run のフォルダを AGENTRUN_RUN_DIR_FILE（%s）に書けませんでした\n' "$AGENTRUN_RUN_DIR_FILE" >&2
+        return 1
     fi
 }
 
@@ -2371,7 +2383,13 @@ run_interactive_session() {
     fi
     terminal_state="$(stty -g <&"$terminal_fd")"
     copy_auth_credentials "$run_dir"
-    exec 200>"$repo_abs/.agentrun.lock"
+    # An overseer's workspace is a shared notes folder, not a repository with git work: several
+    # overseers (a group chat, for one) may run at once, so each locks only its own run.
+    if [ -f "$run_dir/overseer.json" ]; then
+        exec 200>"$run_dir/live/.session.lock"
+    else
+        exec 200>"$repo_abs/.agentrun.lock"
+    fi
     if ! flock -n 200; then
         printf 'このリポジトリ（%s）では既に agentrun が動いています。git の操作がぶつからないよう、起動しません。\n' "$repo_abs" >&2
         rc=1
@@ -2422,6 +2440,7 @@ command_prepare() {
         launch="interactive"
     fi
     write_plan "$mode" "$AGENT" "$REPO" "$GOAL" "$GPUS" "$TIME_LIMIT" "$PROMPT" "$run_dir" "$PARTITION" "$launch" || return $?
+    report_run_dir "$run_dir" || return $?
     printf '起動の準備をしました: %s\n' "$run_dir"
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
         local repo_abs
@@ -2666,6 +2685,10 @@ command_resume() {
     run_dir="$(mktemp -d "$(dirname "$source")/$(run_id "resume-$mode" "$AGENT")_XXXXXX")" || return $?
     local RESUME_SOURCE="$source"
     write_plan "$mode" "$AGENT" "$REPO" "$GOAL" "$GPUS" "$TIME_LIMIT" "" "$run_dir" "$PARTITION" interactive || return $?
+    report_run_dir "$run_dir" || return $?
+    # A resumed CLI gets no start prompt, so no Stop hook marks it idle: it starts idle, and the
+    # terminal relay (and an inbox message's reply check) may count from now.
+    printf '%s\n' "$(date +%s)" > "$run_dir/live/.agent_stopped_at"
     printf 'resume: %s → %s\n' "$(basename "$source")" "$(basename "$run_dir")"
     local -a SRUN_ARGS
     interactive_srun_args "$mode" "$(basename "$run_dir")"
@@ -2969,7 +2992,12 @@ main() {
         verify-run) command_verify_run "$@" ;;
         auth) command_auth "$@" ;;
         -h|--help|help) usage ;;
-        *) printf '知らないコマンドです: %s\n' "$command" >&2; usage; exit 2 ;;
+        *)
+            # A command of a registered extension (agentrun-extension.json "commands").
+            if python3 "$ROOT_DIR/runtime/agentrun/extensions.py" has-command "$command" 2>/dev/null; then
+                exec python3 "$ROOT_DIR/runtime/agentrun/extensions.py" run "$ROOT_DIR" "$ROOT_DIR/runtime/agentrun/agentrun" "$command" "$@"
+            fi
+            printf '知らないコマンドです: %s\n' "$command" >&2; usage; exit 2 ;;
     esac
 }
 

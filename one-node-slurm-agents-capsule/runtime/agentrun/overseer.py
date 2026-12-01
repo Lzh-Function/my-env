@@ -246,7 +246,11 @@ def write_marker(run_dir: Path) -> int:
     if shared is None:
         print("共有フォルダが設定されていません。", file=sys.stderr)
         return 2
-    write_json(run_dir / MARKER, {"version": 1, "shared": str(shared)})
+    value = {"version": 1, "shared": str(shared)}
+    group = os.environ.get("AGENTRUN_GROUP")
+    if group:
+        value["group"] = group  # a member of a group chat (agent-groupchat): it may not send messages
+    write_json(run_dir / MARKER, value)
     return 0
 
 
@@ -664,6 +668,9 @@ def sent_log(own: Path | None) -> Path | None:
 
 
 def request_send(runs: list[Run], args: dict, own: Path | None) -> str:
+    if own is not None and (marker(own) or {}).get("group"):
+        raise ValueError("this session is a member of a group chat, which does not send messages; "
+                         "tell the user to send it with `agentrun send` or from a plain overseer session")
     text = str(args.get("text") or "")
     check_quote(str(args.get("quote") or ""), last_request(own))
     if args.get("all") or args.get("project"):
@@ -701,13 +708,45 @@ def request_send(runs: list[Run], args: dict, own: Path | None) -> str:
     return "\n".join(lines)
 
 
-def reply_after(run: Run, since: float) -> str:
+def reply_after(run: Run, since: float, limit: int | None = REPLY_CHARS) -> str:
     """What the agent said after a message reached it: its texts since then (the log line's "." left out)."""
     after = datetime.fromtimestamp(since - 2, timezone.utc)
     texts = [text for moment, role, text in turns(run, False)
              if role == "Assistant" and moment is not None and moment >= after and text.strip() != "."]
     text = "\n\n".join(texts)
-    return text if len(text) <= REPLY_CHARS else "…" + text[-REPLY_CHARS:]
+    return text if limit is None or len(text) <= limit else "…" + text[-limit:]
+
+
+REPLY_GRACE = 15.0  # a CLI may write its last words to its record a little after the Stop hook ran
+
+
+def wait_reply(run_path: Path, ident: str, timeout: float, limit: int | None = None, poll: float = 2.0,
+               on_wait=None) -> str:
+    """Wait until the message `ident` reached the run's agent and the agent ended a turn after it;
+    return what it said since (all of it unless `limit`). TimeoutError when `timeout` seconds pass
+    first; ValueError when the message is gone or the session ended before replying. `on_wait` is
+    called between checks (whatever it raises ends the wait)."""
+    run_path = Path(run_path)
+    folder = run_path / "live"
+    deadline = time.monotonic() + timeout
+    replied_at = None
+    while True:
+        message = inbox.state(folder, ident)
+        if message is None:
+            raise ValueError(f"message {ident} is not in {run_path.name}'s inbox")
+        delivered = message.get("delivered_at")
+        if isinstance(delivered, (int, float)) and inbox.stopped_at(folder) > delivered:
+            replied_at = replied_at or time.monotonic()
+            text = reply_after(Run(run_path, sessions.manifest(run_path)), delivered, limit)
+            if text or time.monotonic() - replied_at >= REPLY_GRACE:
+                return text
+        elif not live(run_path):
+            raise ValueError(f"{run_path.name} ended before it replied")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(ident)
+        if on_wait is not None:
+            on_wait()
+        time.sleep(max(0.05, min(poll, deadline - time.monotonic())))
 
 
 def sent_states(own: Path | None, last: int) -> list[dict]:
@@ -797,7 +836,56 @@ def answer(shared: Path, skip: Path | None, request: dict, own: Path | None = No
 # The service
 # ---------------------------------------------------------------------------
 
+SOCKET_FOLDER = "agentrun-overseer."
+STALE_AFTER = 600  # seconds: a folder that never got its socket by then belonged to a service that died
+
+
+def sweep_stale(own_folder: Path) -> list[Path]:
+    """Remove this user's reader-service folders in the same parent whose service is gone.
+
+    A session step killed outright (a time limit, `scancel` of the step) gives its launch script no
+    chance to remove the folder. A folder is stale when its socket refuses connections, or when it
+    has had no socket for STALE_AFTER seconds (a service still starting has a young folder).
+    """
+    import socket
+
+    removed = []
+    try:
+        candidates = [p for p in own_folder.parent.iterdir() if p.name.startswith(SOCKET_FOLDER) and p != own_folder]
+    except OSError:
+        return removed
+    for folder in candidates:
+        try:
+            info = folder.lstat()
+            if folder.is_symlink() or not folder.is_dir() or info.st_uid != os.getuid():
+                continue
+            sock = folder / SOCKET_NAME
+            if sock.exists():
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.settimeout(2)
+                    probe.connect(str(sock))
+                    continue  # a live service
+                except (ConnectionRefusedError, FileNotFoundError):
+                    pass
+                except OSError:
+                    continue  # cannot tell: leave it
+                finally:
+                    probe.close()
+            elif time.time() - info.st_mtime < STALE_AFTER:
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(folder)
+        except OSError:
+            continue
+    return removed
+
+
 def serve(socket_path: Path, shared: Path, skip: Path | None, own: Path | None = None) -> int:
+    if socket_path.parent.name.startswith(SOCKET_FOLDER):
+        for folder in sweep_stale(socket_path.parent):
+            print(f"overseer reader: removed the folder of a service that is gone: {folder}", file=sys.stderr, flush=True)
+
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             line = self.rfile.readline(1024 * 1024)

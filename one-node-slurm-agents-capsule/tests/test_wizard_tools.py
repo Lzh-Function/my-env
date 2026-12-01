@@ -239,6 +239,25 @@ class WizardToolTests(unittest.TestCase):
         registry = json.loads((self.root / "host-home/.agentrun/extensions.json").read_text())
         self.assertEqual(registry, {"extensions": []})
 
+    def test_extension_commands_are_offered_in_the_first_menu(self):
+        output = self.wizard([":back"])
+        self.assertNotIn("拡張の機能", output)  # no extension adds a command
+        folder = self.root / "cmd ext"
+        (folder / "bin").mkdir(parents=True)
+        (folder / "bin/hello").write_text('#!/bin/sh\nprintf "HELLO FROM EXTENSION %s\\n" "$#"\n')
+        (folder / "bin/hello").chmod(0o755)
+        (folder / "agentrun-extension.json").write_text(json.dumps({
+            "name": "cmd-ext", "description": "テスト用",
+            "commands": [{"name": "hello", "run": "bin/hello", "description": "あいさつする"}]}))
+        registry = self.root / "host-home/.agentrun/extensions.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text(json.dumps({"extensions": [str(folder)]}))
+        # extensions → hello → back → back.
+        output = self.wizard(["4", "1", "", ":back", ":back"])
+        self.assertIn("拡張の機能（登録した拡張が足したコマンド）", output)
+        self.assertIn("agentrun hello — あいさつする", output)
+        self.assertIn("HELLO FROM EXTENSION 0", output)
+
     def test_shared_folder_is_set_from_the_wizard_and_the_overseer_needs_it(self):
         shared = self.root / "shared area"
         # overseer without the folder → asked for it → back; tools → checks → shared folder → path → Enter

@@ -4,6 +4,7 @@
 WIZARD_TOP_LAUNCH='agentrun を起動する（新規・会話の再開）'
 WIZARD_TOP_TOOLS='その他の機能（実行中の一覧、ログ、会話履歴、テンプレート、認証、点検など）'
 WIZARD_TOP_OVERSEER='監督セッションを起動・再開する（全プロジェクトのセッションを読んで、進捗などの質問に答える）'
+WIZARD_TOP_EXTENSIONS='拡張の機能（登録した拡張が足したコマンド）'
 WIZARD_DRY_RUN=0 WIZARD_FROM_MENU=0 WIZARD_DONE=0
 WIZARD_EXPORT_DIR_FILE="$HOME/.agentrun/wizard-export-dir"
 
@@ -58,7 +59,10 @@ command_wizard() {
     local choice rc
     while :; do
         WIZARD_DRY_RUN=0 WIZARD_FROM_MENU=1 WIZARD_DONE=0 rc=0
-        choice="$(wizard_select 'agentrun wizard — 何をしますか？' "$WIZARD_TOP_LAUNCH" "$WIZARD_TOP_TOOLS" "$WIZARD_TOP_OVERSEER")" || rc=$?
+        local -a top=("$WIZARD_TOP_LAUNCH" "$WIZARD_TOP_TOOLS" "$WIZARD_TOP_OVERSEER")
+        # Shown only when a registered extension adds commands (agentrun-extension.json "commands").
+        [ -z "$(wizard_python extensions.py commands 2>/dev/null)" ] || top+=("$WIZARD_TOP_EXTENSIONS")
+        choice="$(wizard_select 'agentrun wizard — 何をしますか？' "${top[@]}")" || rc=$?
         case "$rc" in
             0) ;;
             10) trap - INT TERM; printf 'wizard を終了しました\n' >&2; return 0 ;;
@@ -68,6 +72,7 @@ command_wizard() {
         case "$choice" in
             "$WIZARD_TOP_LAUNCH") wizard_launch || rc=$? ;;
             "$WIZARD_TOP_OVERSEER") wizard_overseer || rc=$? ;;
+            "$WIZARD_TOP_EXTENSIONS") wizard_extension_commands || rc=$? ;;
             *) wizard_tools || rc=$? ;;
         esac
         case "$rc" in
@@ -77,6 +82,31 @@ command_wizard() {
         [ "$rc" -eq 0 ] && [ "$WIZARD_DONE" -eq 0 ] && [ "$choice" != "$WIZARD_TOP_LAUNCH" ] && continue
         trap - INT TERM
         return "$rc"
+    done
+}
+
+# Commands that registered extensions add; each runs as `agentrun NAME` and asks what it needs.
+wizard_extension_commands() {
+    local -a names=() labels=()
+    local name description choice rc index
+    while IFS=$'\t' read -r name description; do
+        [ -n "$name" ] || continue
+        names+=("$name")
+        labels+=("agentrun $name — $description")
+    done < <(wizard_python extensions.py commands 2>/dev/null)
+    if [ "${#names[@]}" -eq 0 ]; then
+        wizard_banner 'コマンドを足す拡張は登録されていません。'
+        return 0
+    fi
+    while :; do
+        rc=0
+        choice="$(wizard_select '拡張の機能 — どれを使いますか？' "${labels[@]}")" || rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+        for index in "${!labels[@]}"; do
+            [ "${labels[$index]}" = "$choice" ] || continue
+            wizard_exec "agentrun ${names[$index]}" wizard_cli "${names[$index]}" || rc=$?
+        done
+        wizard_menu_rc "$rc" || return $?
     done
 }
 

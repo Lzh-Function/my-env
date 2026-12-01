@@ -168,6 +168,62 @@ class SupportedAgentTests(unittest.TestCase):
         self.assertIn("拡張を使えないので、今回は外して起動します", result.stderr)
         self.assertNotIn("agentrun-extensions", (run / "apptainer_exec.sh").read_text())
 
+    def test_extension_commands_run_on_this_machine_and_never_shadow_agentrun(self):
+        folder = self.make_extension("helper")
+        (folder / "bin/hello").write_text('#!/bin/sh\nprintf "%s|%s|%s\\n" "$AGENTRUN_ROOT" "$AGENTRUN_LAUNCHER" "$*"\n')
+        (folder / "bin/hello").chmod(0o755)
+        manifest = json.loads((folder / "agentrun-extension.json").read_text())
+        manifest["commands"] = [{"name": "hello", "run": "bin/hello", "description": "say hello"}]
+        (folder / "agentrun-extension.json").write_text(json.dumps(manifest))
+        self.assertEqual(self.run_cli("hello").returncode, 2)  # not registered yet
+        self.assertEqual(self.run_cli("extension", "add", folder).returncode, 0)
+        result = self.run_cli("hello", "a b", "--x")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"{ROOT}|{LAUNCHER}|a b --x")
+        self.assertIn("コマンド agentrun hello: say hello", self.run_cli("extension", "list").stdout)
+        commands = subprocess.run(["python3", str(ROOT / "runtime/agentrun/extensions.py"), "commands"],
+                                  env=self.env, text=True, capture_output=True)
+        self.assertEqual(commands.stdout, "hello\tsay hello\n")
+        # A second extension may not take the same command, and none may take agentrun's own.
+        other = self.make_extension("other")
+        data = json.loads((other / "agentrun-extension.json").read_text())
+        for commands_, words in (([{"name": "hello", "run": "bin/tool"}], "登録済みの拡張 helper"),
+                                 ([{"name": "send", "run": "bin/tool"}], "agentrun のコマンドと同じ"),
+                                 ([{"name": "Bad", "run": "bin/tool"}], "英小文字"),
+                                 ([{"name": "x", "run": "bin/missing"}], "見つかりません")):
+            (other / "agentrun-extension.json").write_text(json.dumps({**data, "commands": commands_}))
+            result = self.run_cli("extension", "add", other)
+            self.assertEqual(result.returncode, 2, commands_)
+            self.assertIn(words, result.stderr)
+        (folder / "bin/hello").chmod(0o644)
+        self.assertIn("実行権限", self.run_cli("hello").stderr)
+        self.assertEqual(self.run_cli("extension", "remove", "helper").returncode, 0)
+        self.assertIn("知らないコマンドです: hello", self.run_cli("hello").stderr)
+
+    def test_extension_commands_know_every_agentrun_command(self):
+        import re
+        import sys
+        sys.path.insert(0, str(ROOT / "runtime/agentrun"))
+        import extensions
+
+        body = LAUNCHER.read_text().split("\nmain() {", 1)[1].split("\n}\n", 1)[0]
+        names = set()
+        for label in re.findall(r"^        ([a-z|-]+)\)", body, re.MULTILINE):
+            names.update(label.split("|"))
+        self.assertEqual(names - {"-h", "--help"}, extensions.BUILTIN_COMMANDS)
+
+    def test_a_launch_can_report_its_run_folder(self):
+        target = self.root / "members/claude.run"
+        target.parent.mkdir()
+        self.env["AGENTRUN_RUN_DIR_FILE"] = str(target)
+        result = self.source('report_run_dir /runs/x/20261201_assist_claude')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_text(), "/runs/x/20261201_assist_claude\n")
+        self.env["AGENTRUN_RUN_DIR_FILE"] = str(self.root / "missing/claude.run")
+        self.assertNotEqual(self.source('report_run_dir /runs/x').returncode, 0)
+        del self.env["AGENTRUN_RUN_DIR_FILE"]
+        self.assertEqual(self.source('report_run_dir /runs/x').returncode, 0)
+
     def test_every_agent_prepares_every_profile_with_shared_assets(self):
         for agent in AGENTS:
             for mode in ("assist", "experiment", "campaign"):

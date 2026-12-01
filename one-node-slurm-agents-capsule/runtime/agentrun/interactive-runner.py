@@ -174,6 +174,8 @@ def supervise(run_dir, command):
     while True:
         code = process.poll()
         if code is not None:
+            if closing_since is None and exited_marker.exists():
+                closing_since = time.monotonic()  # srun closed before the next check saw the agent end
             if closing_since is not None:
                 waited = time.monotonic() - closing_since
                 print(f'  Slurm の{unit}が閉じました（エージェント終了から {waited:.0f} 秒）', file=sys.stderr)

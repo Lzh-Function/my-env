@@ -394,6 +394,77 @@ class OverseerTests(unittest.TestCase):
         shutil.rmtree(agy / "home")
         self.assertIn("not delivered: the session ended", sent(last=1))
 
+    def test_wait_reply_returns_the_whole_reply_after_the_agent_stopped(self):
+        import inbox
+
+        claude, _, _ = self.three_projects()
+        message = inbox.put(claude / "live", "group", "x" * 5000)  # a group turn may be long
+        with self.assertRaises(TimeoutError):
+            overseer.wait_reply(claude, message["id"], 0.2, poll=0.05)
+        inbox.take(claude / "live", "terminal")
+        path = next(self.store(claude).glob(".claude/projects/*/*.jsonl"))
+        later = datetime.now(zone()) + timedelta(seconds=1)
+        long_reply = "長い返答。" * 600
+        with path.open("a") as stream:
+            for text_, uuid in ((long_reply, "r1"), (".", "r2")):
+                stream.write(json.dumps({"sessionId": ID, "type": "assistant", "uuid": uuid, "timestamp": iso(later),
+                                         "message": {"role": "assistant", "content": [{"type": "text", "text": text_}]}}) + "\n")
+        time.sleep(0.05)
+        inbox.mark_stopped(claude / "live")
+        calls = []
+        self.assertEqual(overseer.wait_reply(claude, message["id"], 5, poll=0.05, on_wait=lambda: calls.append(1)),
+                         long_reply)
+        self.assertEqual(len(overseer.wait_reply(claude, message["id"], 5, limit=100)), 101)
+        with self.assertRaises(ValueError):
+            overseer.wait_reply(claude, "20990101T000000000000-abcdef", 1)
+        other = inbox.put(claude / "live", "group", "y")
+        shutil.rmtree(claude / "home")
+        with self.assertRaisesRegex(ValueError, "ended before it replied"):
+            overseer.wait_reply(claude, other["id"], 1, poll=0.05)
+
+    def test_a_starting_service_removes_the_folders_of_services_that_died(self):
+        import socket
+
+        base = Path(tempfile.mkdtemp(prefix="sweep", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, base, True)
+        own, live_, dead, young, old, other = (base / f"agentrun-overseer.{name}" for name in
+                                               ("own", "live", "dead", "young", "old", "x"))
+        for folder in (own, live_, dead, young, old):
+            folder.mkdir()
+        (base / "unrelated").mkdir()
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(live_ / overseer.SOCKET_NAME))
+        server.listen(1)
+        self.addCleanup(server.close)
+        gone = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        gone.bind(str(dead / overseer.SOCKET_NAME))
+        gone.close()  # the socket file stays; nobody listens
+        long_ago = time.time() - overseer.STALE_AFTER - 10
+        os.utime(old, (long_ago, long_ago))
+        removed = overseer.sweep_stale(own)
+        self.assertEqual(sorted(removed), sorted([dead, old]))
+        for folder in (own, live_, young, base / "unrelated"):
+            self.assertTrue(folder.exists(), folder)
+
+    def test_a_group_chat_member_does_not_send(self):
+        import inbox
+
+        claude, _, _ = self.three_projects()
+        own = self.own_session("alpha のセッションに、学習を止めるよう伝えて")
+        with patch.dict(os.environ, {"AGENTRUN_GROUP": "/shared/overseer/groups/1"}):
+            self.assertEqual(overseer.write_marker(own), 0)
+        self.assertEqual(overseer.marker(own)["group"], "/shared/overseer/groups/1")
+        reply = self.send(own, runs=[claude.name], text="止めて", quote="学習を止めるよう伝えて")
+        self.assertIn("group chat", reply["error"])
+        self.assertEqual(inbox.pending(claude / "live"), [])
+        # Group turns typed in by the relay are messages, not the user's words.
+        path = next(self.store(claude).glob(".claude/projects/*/*.jsonl"))
+        with path.open("a") as stream:
+            stream.write(json.dumps({"sessionId": ID, "type": "user", "uuid": "g1", "timestamp": iso(self.now),
+                                     "message": {"role": "user", "content": [{"type": "text", "text":
+                                         "［グループチャット 2026-12-01 10:00］\n参加者：…"}]}}) + "\n")
+        self.assertIn("Message:\n［グループチャット", self.ask("read", run=claude.name)["text"])
+
     def test_relay_typed_messages_show_as_messages_not_as_the_users_words(self):
         claude, _, _ = self.three_projects()
         path = next(self.store(claude).glob(".claude/projects/*/*.jsonl"))

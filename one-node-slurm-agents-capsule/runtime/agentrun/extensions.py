@@ -10,7 +10,9 @@ An extension is a folder with an `agentrun-extension.json` that says what a sess
     "env": {"KEY": "value"},                       for every session
     "env_batch": {...}, "env_interactive": {...},  only for batch runs / interactive sessions
     "hooks": [{"event": "Stop", "command": "bin/tool hook stop", "matcher": "..."}],
-    "rules": "RULES.md"                            appended to the agent's global rules file
+    "rules": "RULES.md",                           appended to the agent's global rules file
+    "commands": [{"name": "group", "run": "bin/tool", "description": "..."}]
+                                                   `agentrun group ...` runs bin/tool on the login node
   }
 
 agentrun mounts the folder read-only at /opt/agentrun-extensions/NAME; relative paths in the
@@ -21,6 +23,10 @@ hooks get each CLI's own payload and answer in its own format. Rules go into a p
 agent's rules file (agents/claude/CLAUDE.md, agents/codex/AGENTS.md, agents/antigravity/GEMINI.md)
 that is mounted in its place, so they stay in force after /clear and compaction. Cross-review reviewers use other
 homes and a filtered environment, so extensions never reach them.
+
+Commands run outside any session, on the machine where agentrun is called, with AGENTRUN_ROOT
+(this checkout) and AGENTRUN_LAUNCHER (the agentrun script) set; the wizard lists them too. A
+command may not take the name of one of agentrun's own commands.
 
 The list lives in ~/.agentrun/extensions.json (AGENTRUN_EXTENSIONS_FILE). Each run keeps what it
 used in RUN/extensions.json, so the launch script and a later resume see the same set.
@@ -45,6 +51,14 @@ KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 EVENTS = {"PreToolUse", "PostToolUse", "Stop"}
 TOOL_EVENTS = {"PreToolUse", "PostToolUse"}
 RESERVED_ENV = {"PATH", "HOME", "AGENTRUN_DIR", "AGENTRUN_ROLE", "AGENTRUN_AGENT"}
+COMMAND_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+# agentrun's own commands (main() in the agentrun script; a test keeps the two in step).
+BUILTIN_COMMANDS = {
+    "agents", "sync-claude", "sync-codex", "sync-antigravity", "validate", "doctor", "dry-run", "assist",
+    "experiment", "campaign", "resume", "hold", "history", "extension", "shared", "overseer", "ps", "send",
+    "reviews", "wizard", "template", "templates", "skill-install", "smoke-test", "init-goal", "status", "logs",
+    "tail", "list-runs", "open-run", "verify-run", "auth", "help",
+}
 
 
 def registry_path() -> Path:
@@ -115,6 +129,23 @@ def load_manifest(folder) -> dict:
     if "prompt" in data:
         raise ValueError(f"{file} の prompt は rules に変わりました（共通ルールに足す文のファイル）")
     rules = data.get("rules")
+    commands = data.get("commands") or []
+    if not isinstance(commands, list):
+        raise ValueError(f"{file} の commands は配列にしてください")
+    checked_commands = []
+    for command in commands:
+        if not isinstance(command, dict) or not isinstance(command.get("name"), str) \
+                or not isinstance(command.get("run"), str):
+            raise ValueError(f"{file} の commands の各項目には name と run が必要です")
+        if not COMMAND_NAME.fullmatch(command["name"]):
+            raise ValueError(f"{file} のコマンド名は英小文字で始まる英小文字・数字・- の 32 文字までにしてください: "
+                             f"{command['name']!r}")
+        if command["name"] in BUILTIN_COMMANDS:
+            raise ValueError(f"{file} のコマンド名 {command['name']} は agentrun のコマンドと同じです")
+        if command["name"] in (c["name"] for c in checked_commands):
+            raise ValueError(f"{file} にコマンド {command['name']} が 2 つあります")
+        checked_commands.append({"name": command["name"], "run": inside(root, command["run"], "command の run"),
+                                 "description": str(command.get("description") or "")})
     return {
         "name": name,
         "description": str(data.get("description") or ""),
@@ -125,6 +156,7 @@ def load_manifest(folder) -> dict:
         "env_interactive": strings(data.get("env_interactive"), "env_interactive"),
         "hooks": checked_hooks,
         "rules": inside(root, rules, "rules") if rules is not None else None,
+        "commands": checked_commands,
     }
 
 
@@ -334,6 +366,8 @@ def show() -> int:
             print(f"[使えません] {folder}\n    {error}")
             continue
         print(f"{extension['name']}: {extension['description']}\n    {extension['source']}")
+        for command in extension["commands"]:
+            print(f"    コマンド agentrun {command['name']}: {command['description']}")
     print("\n登録した拡張は、次に起動するセッションから使われます（実行中のセッションは変わりません）。")
     return 0
 
@@ -342,14 +376,20 @@ def add(folder: str) -> int:
     extension = load_manifest(folder)
     folders = []
     replaced = False
+    mine = {command["name"] for command in extension["commands"]}
     for existing in read_registry():
         try:
-            same = load_manifest(existing)["name"] == extension["name"]
+            other = load_manifest(existing)
+            same = other["name"] == extension["name"]
         except ValueError:
+            other = None
             same = Path(existing).expanduser().resolve() == Path(extension["source"])
         if same:
             replaced = True
             continue
+        clash = mine & {command["name"] for command in other["commands"]} if other else set()
+        if clash:
+            raise ValueError(f"コマンド {', '.join(sorted(clash))} は、登録済みの拡張 {other['name']} にもあります")
         folders.append(existing)
     folders.append(extension["source"])
     write_registry(folders)
@@ -376,6 +416,29 @@ def remove(name: str) -> int:
     return 0
 
 
+def find_command(name: str) -> tuple[dict, dict] | None:
+    for extension in registered(warn=False):
+        for command in extension["commands"]:
+            if command["name"] == name:
+                return extension, command
+    return None
+
+
+def run_command(name: str, args: list[str], root_dir: Path, launcher: Path) -> int:
+    """Run an extension's command in place of this process (`agentrun NAME ARGS`)."""
+    found = find_command(name)
+    if found is None:
+        raise ValueError(f"知らないコマンドです: {name}")
+    extension, command = found
+    program = Path(extension["source"]) / command["run"]
+    if not os.access(program, os.X_OK):
+        raise ValueError(f"拡張 {extension['name']} のコマンドを実行できません（実行権限がありません）: {program}")
+    os.environ["AGENTRUN_ROOT"] = str(root_dir)
+    os.environ["AGENTRUN_LAUNCHER"] = str(launcher)
+    os.execv(str(program), [str(program), *args])
+    return 1  # not reached
+
+
 def main(argv) -> int:
     if not argv:
         raise ValueError("使い方: agentrun extension list | add FOLDER | remove NAME")
@@ -390,6 +453,15 @@ def main(argv) -> int:
         for extension in registered(warn=False):
             print(extension["name"])
         return 0
+    if action == "commands" and not rest:  # for the wizard and the launcher: NAME<TAB>DESCRIPTION
+        for extension in registered(warn=False):
+            for command in extension["commands"]:
+                print(f"{command['name']}\t{command['description'] or extension['description']}")
+        return 0
+    if action == "has-command" and len(rest) == 1:
+        return 0 if find_command(rest[0]) else 1
+    if action == "run" and len(rest) >= 3:  # ROOT_DIR LAUNCHER NAME ARGS...
+        return run_command(rest[2], rest[3:], Path(rest[0]), Path(rest[1]))
     # Internal: the launcher's view of one run (RUN/extensions.json), or of the registry (dry-run).
     if action == "apply" and len(rest) == 3:
         apply(Path(rest[0]), rest[1], Path(rest[2]))

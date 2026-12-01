@@ -57,6 +57,15 @@ class InboxTests(unittest.TestCase):
         with self.assertRaisesRegex(inbox.InboxError, "undelivered"):
             inbox.put(self.live, "user", "one more")
 
+    def test_group_turns_may_be_longer(self):
+        with self.assertRaises(inbox.InboxError):
+            inbox.put(self.live, "user", "x" * (inbox.TEXT_LIMIT + 1))
+        message = inbox.put(self.live, "group", "x" * 15000)
+        self.assertTrue(inbox.render([message]).startswith("［グループチャット "))
+        self.assertTrue(inbox.render([message]).startswith(inbox.PREFIXES))
+        with self.assertRaises(inbox.InboxError):
+            inbox.put(self.live, "group", "x" * 16001)
+
     def test_symlinked_inbox_is_not_written_or_read(self):
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
@@ -248,6 +257,38 @@ class SendCommandTests(unittest.TestCase):
         self.assertIn("（入力欄）", status.stdout)
         self.assertIn("ユーザーからの伝言", status.stdout)
         self.assertEqual(self.send("--status").returncode, 0)
+
+    def test_wait_prints_the_reply(self):
+        import sessions
+        from datetime import datetime, timezone
+
+        run = self.runs["beta/r3"]
+        transcript = sessions.state_dir(run, sessions.manifest(run)) / ".claude/projects/-workspace/s1.jsonl"
+        transcript.parent.mkdir(parents=True)
+
+        def agent():
+            for _ in range(400):
+                if inbox.take(run / "live", "terminal"):
+                    break
+                threading.Event().wait(0.05)
+            stamp = datetime.now(timezone.utc).isoformat()
+            records = [{"sessionId": "s1", "type": "assistant", "uuid": f"a{i}", "timestamp": stamp, "cwd": "/workspace",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+                       for i, text in enumerate(("テストは通りました。", "."))]
+            transcript.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+            threading.Event().wait(0.1)
+            inbox.mark_stopped(run / "live")
+
+        worker = threading.Thread(target=agent)
+        worker.start()
+        result = self.send("r3", "--wait", "30", "テストの結果は？")
+        worker.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("== beta/r3 ==\nテストは通りました。", result.stdout)
+        result = self.send("alpha/r1", "--wait", "1", "返事のない問い")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("時間内に返答がありませんでした", result.stdout)
+        self.assertNotEqual(self.send("r3", "--wait", "0", "x").returncode, 0)
 
     def test_usage_errors(self):
         self.assertEqual(self.send().returncode, 2)

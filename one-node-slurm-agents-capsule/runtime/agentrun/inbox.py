@@ -19,12 +19,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TEXT_LIMIT = 4000
+TEXT_LIMITS = {"group": 16000}  # a group chat turn carries what the other models said
 PENDING_LIMIT = 20
-KINDS = ("overseer", "user", "process")
+KINDS = ("overseer", "user", "process", "group")
 HEADINGS = {
     "overseer": "監督セッション経由のユーザーの依頼",
     "user": "ユーザーからの伝言",
     "process": "プロセス終了の通知",
+    "group": "グループチャット",
 }
 # Delivered messages start with one of these; history counts them as not typed by the user.
 PREFIXES = tuple("［" + heading for heading in HEADINGS.values())
@@ -67,8 +69,9 @@ def put(live: Path, kind: str, text: str, **extra) -> dict:
     text = clean(text)
     if not text:
         raise InboxError("the message is empty")
-    if len(text) > TEXT_LIMIT:
-        raise InboxError(f"the message is {len(text)} characters; the limit is {TEXT_LIMIT}")
+    limit = TEXT_LIMITS.get(kind, TEXT_LIMIT)
+    if len(text) > limit:
+        raise InboxError(f"the message is {len(text)} characters; the limit is {limit}")
     live = Path(live)
     box = folder(live)
     if live.is_symlink() or not live.is_dir():
@@ -249,7 +252,11 @@ def send_command(argv: list[str]) -> int:
     parser.add_argument("--project", help="このプロジェクトの実行中のセッションに送る")
     parser.add_argument("--list", action="store_true", help="送り先にできるセッションの一覧")
     parser.add_argument("--status", action="store_true", help="送った伝言の状態（RUN を省けば実行中のすべて）")
-    options = parser.parse_args(argv)
+    parser.add_argument("--wait", type=float, metavar="SECONDS",
+                        help="送ったあと、返答を最大でこの秒数待って表示する")
+    options = parser.parse_intermixed_args(argv)  # RUN, options and the text in any order
+    if options.wait is not None and options.wait <= 0:
+        parser.error("--wait には正の秒数を指定してください")
     try:
         found = running_sessions()
         if options.list:
@@ -293,6 +300,7 @@ def send_command(argv: list[str]) -> int:
         print(f"agentrun send: {error}", file=sys.stderr)
         return 1
     failed = 0
+    sent = []
     for label, run in chosen:
         try:
             message = put(run / "live", "user", text, **{"from": "user"})
@@ -301,7 +309,32 @@ def send_command(argv: list[str]) -> int:
             failed += 1
             continue
         print(f"送りました: {label}（{message['id']}）")
+        sent.append((label, run, message["id"]))
+    if options.wait is not None and sent:
+        failed += wait_replies(sent, options.wait)
     return 1 if failed else 0
+
+
+def wait_replies(sent: list[tuple[str, Path, str]], seconds: float) -> int:
+    """Print each session's reply to the message sent to it, waiting up to `seconds` in all; returns failures."""
+    import overseer
+
+    deadline = time.monotonic() + seconds
+    print(f"返答を待っています（最大 {seconds:g} 秒）…", flush=True)
+    failed = 0
+    for label, run, ident in sent:
+        try:
+            reply = overseer.wait_reply(run, ident, max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            print(f"\n== {label} ==\n（時間内に返答がありませんでした。agentrun send --status {label} で確かめられます）")
+            failed += 1
+            continue
+        except ValueError as error:
+            print(f"\n== {label} ==\n（返答を読めません: {error}）")
+            failed += 1
+            continue
+        print(f"\n== {label} ==\n{reply or '（返答の本文がありません）'}")
+    return failed
 
 
 if __name__ == "__main__":
