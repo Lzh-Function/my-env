@@ -124,7 +124,8 @@ def call(*args):
     return json.loads(value.stdout)
 state=call('run','--request-id','start','--brief',{str(fixture.brief)!r})
 if {crash!r}:
-    for _ in range(300):
+    deadline=time.monotonic()+30  # the reviewer starts slowly on a loaded machine (CI, the pseudo-cluster)
+    while time.monotonic()<deadline:
         records=list((Path({str(fixture.run)!r})/'reviews'/state['review_thread_id']/state['review_id']/'turns').glob('*/status.json'))
         active=[json.loads(p.read_text()) for p in records if json.loads(p.read_text()).get('pid')]
         if active:
@@ -169,7 +170,7 @@ sys.exit(42)
             env=env,
             text=True,
             capture_output=True,
-            timeout=15,
+            timeout=60,
             check=False,
         )
         self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
