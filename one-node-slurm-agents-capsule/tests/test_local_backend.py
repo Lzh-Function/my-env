@@ -126,9 +126,10 @@ class LocalBackendTests(unittest.TestCase):
     def test_the_backend_is_chosen_by_env_then_machine_setting_then_sbatch(self):
         env = dict(self.env)
         del env["AGENTRUN_BACKEND"]
-        plain_path = f"{self.root / 'nobin'}:/usr/bin:/bin"
+        # A PATH without sbatch (the Docker cluster has a real one in /usr/bin): only python3.
         (self.root / "nobin").mkdir()
-        shutil.copy(self.bin / "apptainer", self.root / "nobin/apptainer")
+        (self.root / "nobin/python3").symlink_to(sys.executable)
+        plain_path = str(self.root / "nobin")
         run = lambda *a, **kw: subprocess.run([sys.executable, str(ROOT / "runtime/agentrun/backend.py"), *a],
                                               env=kw.get("env", env), capture_output=True, text=True)
         self.assertTrue(run("resolve").stdout.startswith("slurm\t"))  # sbatch (a tripwire here) is on PATH
@@ -141,8 +142,10 @@ class LocalBackendTests(unittest.TestCase):
         self.assertEqual(run("auto").returncode, 0)
         self.assertTrue(run("resolve").stdout.startswith("slurm\t"))
         self.assertEqual(run("bogus").returncode, 2)
-        shown = subprocess.run([str(LAUNCHER), "backend"], env=dict(env, PATH=plain_path), capture_output=True, text=True)
+        shown = subprocess.run([str(LAUNCHER), "backend"], env=dict(env, AGENTRUN_BACKEND="local"),
+                               capture_output=True, text=True)
         self.assertIn("ローカル（このマシンで直接起動）", shown.stdout)
+        self.assertIn("環境変数 AGENTRUN_BACKEND", shown.stdout)
         self.assert_no_slurm()
 
     # -- preparing --------------------------------------------------------------

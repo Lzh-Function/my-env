@@ -328,7 +328,8 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
         )
     raise SystemExit(0)
 
-assert Path("/workspace").is_dir() and os.getuid() == 1000
+# The cluster runs as uid 1000; a local machine runs as whoever its user is.
+assert Path("/workspace").is_dir() and (os.getuid() == 1000 or os.environ.get("AGENTRUN_BACKEND") == "local")
 assert os.environ.get("AGENTRUN_ROLE") == "worker"
 if os.environ.get("AGENTRUN_BACKEND") == "local":
     # The local backend: no Slurm job, nothing bound to CPUs, no Slurm variables leaking in.
