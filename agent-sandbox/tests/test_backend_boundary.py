@@ -33,7 +33,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_core_shell_never_runs_a_slurm_command(self):
         found = []
-        for path in [CORE / "agentrun", *sorted(CORE.glob("*.sh"))]:
+        for path in [CORE / "agentrun", *sorted(CORE.glob("*.sh")), *sorted(CORE.glob("lib/*.sh"))]:
             heredoc = None
             for number, line in enumerate(path.read_text().splitlines(), 1):
                 if heredoc:  # text for people (usage), not commands
