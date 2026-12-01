@@ -16,6 +16,8 @@ from pathlib import Path
 
 from test_sessions import codex_history, sessions
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "runtime/agentrun/agentrun"
 HELPER = ROOT / "runtime/agentrun/run_settings.py"

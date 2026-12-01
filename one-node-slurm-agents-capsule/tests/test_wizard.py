@@ -18,6 +18,8 @@ import unittest
 
 from test_sessions import LAUNCHER, MOCK_SRUN, codex_history, sessions
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 
 MOCK_GUM = r'''#!/usr/bin/env python3
 import json

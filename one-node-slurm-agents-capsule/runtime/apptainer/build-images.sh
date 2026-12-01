@@ -26,12 +26,20 @@ printf 'apptainer build --disable-cache base-system.sif base-system.def\n'
 [ "$FORCE" -eq 0 ] || printf 'force rebuild enabled (target: system)\n'
 
 if [ "$RUN" -ne 1 ]; then
-    printf 'dry-run complete; rerun inside a Slurm allocation with --run to build images\n'
+    printf 'dry-run complete; rerun inside a Slurm allocation (or on a local-backend machine) with --run to build images\n'
     exit 0
 fi
 
-if [ -z "${SLURM_JOB_ID:-}" ]; then
+# On a cluster the build belongs on a compute node (inside an allocation). The local backend
+# (agentrun backend: this machine runs the containers itself) builds where it is.
+backend="${AGENTRUN_BACKEND:-}"
+case "$backend" in
+    slurm|local) ;;
+    *) backend="$(python3 "$SCRIPT_DIR/../agentrun/backend.py" resolve | cut -f1)" ;;
+esac
+if [ -z "${SLURM_JOB_ID:-}" ] && [ "$backend" != local ]; then
     printf 'error: refusing to build images outside a Slurm allocation\n' >&2
+    printf '(on a machine without Slurm, the local backend builds here: agentrun backend local)\n' >&2
     exit 2
 fi
 
@@ -40,7 +48,7 @@ if [ "$FORCE" -eq 0 ] && [ -e base-system.sif ] && [ base-system.sif -nt base-sy
     exit 0
 fi
 
-tmp="base-system.${SLURM_JOB_ID}.sif"
+tmp="base-system.${SLURM_JOB_ID:-local-$$}.sif"
 trap 'rm -f "$tmp"' EXIT
 apptainer build --disable-cache "$tmp" base-system.def
 mv -f "$tmp" base-system.sif

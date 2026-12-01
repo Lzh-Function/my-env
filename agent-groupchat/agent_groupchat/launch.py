@@ -56,8 +56,18 @@ def hold_module():
 # The job everything runs in
 # ---------------------------------------------------------------------------
 
+def local_backend() -> bool:
+    """agentrun's local backend: the sessions and the moderator run on this machine, without Slurm."""
+    return os.environ.get("AGENTRUN_BACKEND") == "local"
+
+
 def choose_job(overlap: str, partition: str, yes: bool) -> str:
-    """The job to run in: --overlap, else the hold job (made after asking when there is none)."""
+    """The job to run in: --overlap, else the hold job (made after asking when there is none).
+    On the local backend there is none ("")."""
+    if local_backend():
+        if overlap or partition:
+            raise ValueError("--overlap と --partition は Slurm 用です（ローカル版ではこのマシンで動かします）")
+        return ""
     if overlap:
         if not re.fullmatch(r"\d+", overlap):
             raise ValueError(f"--overlap にはジョブ ID を指定してください: {overlap}")
@@ -110,11 +120,12 @@ def script(group: Group, name: str, body: list[str], after: str) -> Path:
 
 def member_script(group: Group, agent: str, job: str, delay: int, resume_run: Path | None) -> Path:
     command = shlex.quote(launcher())
+    place = f" --overlap {job}" if job else ""  # no job on the local backend: this machine
     if resume_run is not None:
-        start = f"_AGENTRUN_RESUME_CONFIRMED=1 {command} overseer resume {shlex.quote(resume_run.name)} --overlap {job}"
+        start = f"_AGENTRUN_RESUME_CONFIRMED=1 {command} overseer resume {shlex.quote(resume_run.name)}{place}"
     else:
         # An overseer has no repository to push: the GitHub broker would only add a container.
-        start = f"{command} overseer --agent {agent} --overlap {job} --no-gh-broker"
+        start = f"{command} overseer --agent {agent}{place} --no-gh-broker"
     body = [f"export AGENTRUN_RUN_DIR_FILE={shlex.quote(str(group.run_file(agent)))}",
             "export AGENTRUN_INBOX_QUIET=2",  # nobody types here as a rule: type the chat's turns soon
             f"sleep {delay}", start]
@@ -122,8 +133,11 @@ def member_script(group: Group, agent: str, job: str, delay: int, resume_run: Pa
 
 
 def moderator_script(group: Group, job: str) -> Path:
-    body = [f"srun --jobid={job} --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 --job-name=agentrun-group "
-            f"{shlex.quote(str(TOOL))} moderate {shlex.quote(str(group.folder))} </dev/null"]
+    moderate = f"{shlex.quote(str(TOOL))} moderate {shlex.quote(str(group.folder))} </dev/null"
+    if job:
+        body = [f"srun --jobid={job} --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 --job-name=agentrun-group {moderate}"]
+    else:
+        body = [moderate]  # local backend: a process on this machine
     return script(group, "moderator", body, "司会が止まりました。続けるには agentrun group resume を実行します。")
 
 
@@ -212,7 +226,12 @@ def step_of(run: Path) -> str:
 
 
 def step_gone(run: Path) -> bool:
-    """The run's Slurm step has ended, even if its launcher never cleaned up (its terminal was closed)."""
+    """The run's Slurm step has ended, even if its launcher never cleaned up (its terminal was closed).
+    A run of the local backend says itself whether it still runs on this machine."""
+    if (run / "live/local_job.json").is_file():
+        from common_util import local_state
+
+        return local_state(run) != "running"
     try:
         job = (run / "live/slurm_job_id.txt").read_text().strip()
         step = (run / "live/slurm_step_id.txt").read_text().strip()
@@ -263,7 +282,7 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
 
     from common_util import live
 
-    hold = hold_module()
+    hold = None if local_backend() else hold_module()
     settings = group.settings()
     name = settings.get("tmux", "")
     alive = running_members(group)
@@ -280,9 +299,19 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
             print("止めませんでした。")
             return 0
     runs = [group.member_run(agent) for agent in alive]
+    local_runs = [run for run in runs if (run / "live/local_job.json").is_file()]
+    runs_on_slurm = [run for run in runs if run not in local_runs]
+    # Local sessions: their runner stops the whole session (TERM, then KILL after 30 s).
+    for run in local_runs:
+        subprocess.run([launcher(), "stop", str(run)], capture_output=True)
+    if moderator.startswith("local:") and moderator[6:].isdigit() and group.moderated():
+        try:
+            os.kill(int(moderator[6:]), 15)
+        except ProcessLookupError:
+            pass
     # SIGTERM first: each session ends through its own traps (the overseer's reader service removes its
     # folder in /tmp). A plain scancel of a step kills at once; it is only the fallback.
-    for run in runs:
+    for run in runs_on_slurm:
         step = step_of(run)
         if step:
             subprocess.run(["scancel", "--signal=TERM", step], capture_output=True)
@@ -291,7 +320,7 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
     gentle = time.monotonic() + 10
     while time.monotonic() < gentle and any(live(run) and not step_gone(run) for run in runs):
         time.sleep(1)
-    for run in runs:
+    for run in runs_on_slurm:
         if live(run) and not step_gone(run):
             try:
                 hold.cancel(run)

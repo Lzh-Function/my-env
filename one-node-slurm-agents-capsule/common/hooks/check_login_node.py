@@ -34,7 +34,9 @@ def main() -> int:
     if not cmd:
         return 0
 
-    if os.environ.get("SLURM_JOB_ID"):
+    # Inside a Slurm job, or in a capsule on the user's own machine (agentrun's local backend),
+    # commands already run where the work belongs.
+    if os.environ.get("SLURM_JOB_ID") or os.environ.get("AGENTRUN_BACKEND") == "local":
         return 0
 
     if re.match(r"^\s*(srun|sbatch)\b", cmd):

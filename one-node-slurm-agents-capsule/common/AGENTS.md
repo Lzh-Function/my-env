@@ -4,17 +4,17 @@ These rules apply to Claude Code, Codex and Antigravity launched through `agentr
 
 ## Execution Boundary
 
-- You are running inside an Apptainer capsule on a Slurm compute node.
+- You are running inside an Apptainer capsule: on a Slurm compute node, or on the user's own machine when `backend: local` is in `/runs/capsule.yaml` (there is no Slurm there).
 - The workspace repository is mounted at `/workspace`. Work only within `/workspace`.
 - Run directory (logs and outputs) is mounted at `/runs`. Write all live state and artifacts there.
-- Submitting new Slurm jobs (`sbatch`, `salloc`) from inside the capsule is blocked. To propose a follow-up job, write `/runs/artifacts/proposed_train.sbatch` instead.
+- Do not submit Slurm jobs (`sbatch`, `salloc`) from inside the capsule (it is blocked on Slurm, and the local backend has no Slurm). To propose a follow-up job, write `/runs/artifacts/proposed_train.sbatch` instead.
 
 ## Python and Environment
 
 - Python environments are managed with `uv`. Do not use `pip install` directly; use `uv add` or `uv run`.
 - System Python is reserved for capsule infrastructure (hooks, agent startup, and the GitHub broker). Run project code through `uv run` or the project venv.
 - For standard-library utilities such as research-latex, use `uv run --no-project python ...`; no additional Python packages are required.
-- You are already on a compute node. Run Python through uv locally; do not wrap commands in `srun` or `sbatch`.
+- You are already where the work runs (the compute node, or the user's machine). Run Python through uv locally; do not wrap commands in `srun` or `sbatch`.
 
 ## Git Safety
 

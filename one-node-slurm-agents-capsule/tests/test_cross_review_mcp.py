@@ -11,6 +11,8 @@ import unittest
 
 import test_cross_review as fixtures
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 
 class ServiceTests(unittest.TestCase):
     """A real review service on a socket, with fake provider processes."""

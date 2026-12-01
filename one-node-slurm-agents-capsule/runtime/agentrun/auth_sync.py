@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from agent_cli import CREDENTIALS
-from common_util import JOB_ID, live, registry, squeue_running, unique_runs
+from common_util import JOB_ID, backend, live, local_state, registry, squeue_running, unique_runs
 import sessions
 
 
@@ -30,6 +30,8 @@ def register(store, run):
 
 def running_jobs():
     """Return {job: working directory} for running jobs, or None when Slurm is unavailable."""
+    if backend() == "local":
+        return {}  # no Slurm here: the local runs are found through the registry
     try:
         output = squeue_running("%A|%Z")
     except (RuntimeError, OSError) as error:
@@ -63,7 +65,8 @@ def candidates(store, jobs, scan):
     roots = [Path(path) for path in scan] + [Path(path) for path in (jobs or {}).values() if path]
     for root in roots:
         found.extend(sessions.runs(root / ".agent-runs"))
-    return [run for run in unique_runs(found) if live(run) and jobs is not None and job_of(run) in jobs]
+    return [run for run in unique_runs(found) if live(run) and (
+        (jobs is not None and job_of(run) in jobs) or local_state(run) == "running")]
 
 
 def write(home, relative, raw):

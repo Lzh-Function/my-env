@@ -8,7 +8,7 @@ from pathlib import Path
 
 import sessions
 from history_export import archive_key, history_root
-from common_util import JOB_ID, live, registered_runs, squeue_running, unique_runs
+from common_util import JOB_ID, backend, live, local_state, registered_runs, squeue_running, unique_runs
 
 LOG_FILES = ("slurm.out", "slurm.err", "stdout.log", "stderr.log", "events.jsonl", "command_log.jsonl",
              "history_export.log")
@@ -16,6 +16,8 @@ LOG_FILES = ("slurm.out", "slurm.err", "stdout.log", "stderr.log", "events.jsonl
 
 def running_jobs():
     """Running job IDs, or None when Slurm cannot be asked (then running state is unknown)."""
+    if backend() == "local":
+        return set()  # no Slurm here; local runs answer for themselves (local_state)
     try:
         output = squeue_running("%A")
     except (RuntimeError, OSError):
@@ -35,6 +37,13 @@ def state(run, jobs):
     job = first_line(run / "live/slurm_job_id.txt")
     status = sessions.read_json(run / "live/status.json")
     status = status.get("status", "") if isinstance(status, dict) else ""
+    local = local_state(run)  # started by the local backend
+    if local == "running" and live(run):
+        return "実行中（このマシン）"
+    if local == "unknown" and live(run):
+        return "別のマシンで起動（実行状態は不明）"
+    if local != "none":
+        return "終了" + (f": {status}" if status in ("success", "failed", "cancelled", "timeout") else "")
     if job and live(run):
         if jobs is None:
             return f"job {job}（実行状態は不明）"

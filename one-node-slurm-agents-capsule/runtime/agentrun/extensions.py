@@ -57,7 +57,7 @@ BUILTIN_COMMANDS = {
     "agents", "sync-claude", "sync-codex", "sync-antigravity", "validate", "doctor", "dry-run", "assist",
     "experiment", "campaign", "resume", "hold", "history", "extension", "shared", "overseer", "ps", "send",
     "reviews", "wizard", "template", "templates", "skill-install", "smoke-test", "init-goal", "status", "logs",
-    "tail", "list-runs", "open-run", "verify-run", "auth", "help",
+    "tail", "list-runs", "open-run", "verify-run", "auth", "help", "stop", "backend",
 }
 
 

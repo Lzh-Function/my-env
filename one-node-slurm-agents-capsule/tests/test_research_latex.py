@@ -14,6 +14,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "common/skills/research-latex"
 CLI = SKILL / "scripts/research_latex.py"

@@ -8,6 +8,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import os
+
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "runtime/agentrun/review_inputs.py"
 

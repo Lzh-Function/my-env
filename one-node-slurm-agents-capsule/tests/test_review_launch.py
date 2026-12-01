@@ -13,6 +13,8 @@ from pathlib import Path
 import test_cross_review as fixtures
 from review_launch import update_antigravity_mcp_environment, update_codex_mcp_environment
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 
 class ReviewLaunchTests(unittest.TestCase):
     def test_antigravity_mcp_server_is_replaced_without_losing_other_servers(self):

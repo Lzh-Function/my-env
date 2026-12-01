@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('interactive_runner', ROOT / 'runtime/agentrun/interactive-runner.py')

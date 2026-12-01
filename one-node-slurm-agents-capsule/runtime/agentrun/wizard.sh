@@ -252,6 +252,7 @@ wizard_place_kind() {
 # Where to run is asked for every launch that starts something; Slurm is queried once.
 wizard_overlap_available() {
     local kind lines
+    [ "$BACKEND" = slurm ] || return 1  # the local backend runs everything on this machine
     kind="$(wizard_place_kind)" || return 1
     if [ "$WIZARD_OVERLAP_LOADED" -eq 0 ]; then
         WIZARD_OVERLAP_LOADED=1
@@ -596,13 +597,19 @@ wizard_step() {
                 wizard_banner "$preview" || return $?
             else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; fi ;;
         launch)
+            local interactive_label='対話で起動する（srun --pty）' batch_label='バッチで投入する（sbatch）'
+            local submit_question='今すぐ sbatch で投入しますか？（いいえ：起動に必要なファイルを準備するだけ）'
+            if [ "$BACKEND" = local ]; then
+                interactive_label='対話で起動する（このマシン）' batch_label='バッチで実行する（このマシンで。端末を閉じても続く）'
+                submit_question='今すぐこのマシンで実行しますか？（いいえ：起動に必要なファイルを準備するだけ）'
+            fi
             if [ "$mode" = assist ]; then
-                local -a launches=('対話で起動する（srun --pty）' 'バッチで投入する（sbatch）')
-                [ "$SUBMIT" -eq 0 ] || launches=('バッチで投入する（sbatch）' '対話で起動する（srun --pty）')
+                local -a launches=("$interactive_label" "$batch_label")
+                [ "$SUBMIT" -eq 0 ] || launches=("$batch_label" "$interactive_label")
                 choice="$(wizard_select '起動方法を選んでください' "${launches[@]}")" || return $?
-                case "$choice" in 'バッチで投入する（sbatch）') SUBMIT=1 ;; *) SUBMIT=0 ;; esac
+                if [ "$choice" = "$batch_label" ]; then SUBMIT=1; else SUBMIT=0; fi
             else
-                if wizard_confirm '今すぐ sbatch で投入しますか？（いいえ：起動に必要なファイルを準備するだけ）' "$SUBMIT"; then SUBMIT=1
+                if wizard_confirm "$submit_question" "$SUBMIT"; then SUBMIT=1
                 else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; SUBMIT=0; fi
             fi ;;
         repo) wizard_ask REPO '作業リポジトリのパス（コンテナの /workspace になります）' "$REPO" wizard_valid_repo ;;
@@ -646,7 +653,8 @@ wizard_finish() {
     elif [ "$WIZARD_PLACE" = new ]; then :  # the hold job made at launch is chosen by itself
     else
         [ "$WIZARD_PLACE" != own ] || args+=(--no-hold)
-        args+=(--mem "$MEM" --cpus "$CPUS" --time "$TIME_LIMIT" --partition "$PARTITION" --gpus "$GPUS")
+        if [ "$BACKEND" = local ]; then args+=(--gpus "$GPUS")  # nothing else is enforced on this machine
+        else args+=(--mem "$MEM" --cpus "$CPUS" --time "$TIME_LIMIT" --partition "$PARTITION" --gpus "$GPUS"); fi
     fi
     local arg
     for arg in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do args+=(--bind "$arg"); done
@@ -685,11 +693,15 @@ wizard_finish() {
             summary+="overlap 先: ${WIZARD_OVERLAP_INFO:-job $OVERLAP_JOB}"$'\n'
             summary+="  CPU・メモリ・GPU・制限時間は元のジョブと共有し、元のジョブが終わるとこのコンテナも終了します"$'\n' ;;
         *)
-            [ "$WIZARD_PLACE" != own ] || summary+="実行先: 専用の Slurm ジョブ"$'\n'
-            summary+="メモリ / CPU / 制限時間: $MEM / $CPUS / $TIME_LIMIT"$'\n' ;;
+            if [ "$BACKEND" = local ]; then summary+="実行先: このマシン（ローカル版。資源の上限はかけません）"$'\n'
+            else
+                [ "$WIZARD_PLACE" != own ] || summary+="実行先: 専用の Slurm ジョブ"$'\n'
+                summary+="メモリ / CPU / 制限時間: $MEM / $CPUS / $TIME_LIMIT"$'\n'
+            fi ;;
     esac
     [ "$mode" != resume ] || summary+="再開対象: $selected"$'\n'"$(settings_tool describe "$source")"$'\n'
     if wizard_uses_job_resources; then summary+="FUSE: $([ "$ALLOW_FUSE" -eq 1 ] && printf 渡す || printf 渡さない)"$'\n'
+    elif [ "$BACKEND" = local ]; then summary+="GPU: $GPUS / FUSE: $([ "$ALLOW_FUSE" -eq 1 ] && printf 渡す || printf 渡さない)"$'\n'
     else summary+="パーティション: ${PARTITION:-（クラスタの既定）} / GPU: $GPUS / FUSE: $([ "$ALLOW_FUSE" -eq 1 ] && printf 渡す || printf 渡さない)"$'\n'; fi
     summary+="秘密情報ファイル: ${SECRETS_FILE:-（渡さない）} / GitHub 仲介: ${GH_ENV_FILE:-（使わない）}"$'\n'
     summary+="追加の bind mount:"$'\n'
@@ -698,6 +710,7 @@ wizard_finish() {
     if wizard_uses_job_resources && [ "$(wizard_place_kind)" = batch ]; then summary+="起動方法: 確保ジョブに投入（確保ジョブがステップとして起動します）"$'\n'
     elif [ "$WIZARD_PLACE" = new ]; then summary+="起動方法: agentrun hold start で確保ジョブを作り、動き始めたらその中で$([ "$mode" = resume ] && printf '対話再開' || printf '対話起動')（srun --overlap --pty）"$'\n'
     elif [ -n "$OVERLAP_JOB" ]; then summary+="起動方法: srun --jobid=$OVERLAP_JOB --overlap --pty（$([ "${WIZARD_PLACE%%:*}" = hold ] && printf '確保ジョブの中で' || printf '実行中のジョブに重ねて')$([ "$mode" = resume ] && printf '対話再開' || printf '対話起動')）"$'\n'
+    elif [ "$BACKEND" = local ]; then summary+="起動方法: $(if [ "$mode" = resume ]; then printf 'このマシンで対話再開'; elif [ "$SUBMIT" -eq 1 ]; then printf 'このマシンでバッチ実行（端末から切り離す）'; elif [ "$mode" = assist ]; then printf 'このマシンで対話'; else printf '準備のみ（起動しない）'; fi)"$'\n'
     elif [ "$mode" = resume ]; then summary+="起動方法: srun --pty（対話再開）"$'\n'
     else summary+="起動方法: $(if [ "$SUBMIT" -eq 1 ]; then printf 'sbatch（バッチ投入）'; elif [ "$mode" = assist ]; then printf 'srun --pty（対話）'; else printf '準備のみ（投入しない）'; fi)"$'\n'; fi
     summary+=$'\n'"wizard を使わずに同じ起動をするコマンド:"$'\n'"$command_line"$'\n'
@@ -794,7 +807,9 @@ wizard_launch() {
             steps+=(confirm)
         else
         [ "$mode" = resume ] || steps+=(repo)
-        if ! wizard_uses_job_resources; then
+        if [ "$BACKEND" = local ]; then
+            [ "$mode" = resume ] || steps+=(gpus)  # no partition, and no limits to ask for
+        elif ! wizard_uses_job_resources; then
             [ "$mode" = resume ] || steps+=(partition gpus)
             steps+=(mem cpus time)
         fi

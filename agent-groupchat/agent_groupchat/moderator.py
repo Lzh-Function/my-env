@@ -388,6 +388,8 @@ def moderate(folder: Path) -> int:
     if os.environ.get("SLURM_JOB_ID") and os.environ.get("SLURM_STEP_ID"):
         # `agentrun group stop` cancels this step.
         (group.folder / "moderator.step").write_text(f"{os.environ['SLURM_JOB_ID']}.{os.environ['SLURM_STEP_ID']}\n")
+    else:  # the local backend: a process on this machine
+        (group.folder / "moderator.step").write_text(f"local:{os.getpid()}\n")
     moderator = Moderator(group, None)
     moderator.ask = SessionAsker(group, status=moderator.status)
     members = "、".join(m + ("（代表）" if m == group.state()["lead"] else "") for m in group.members)

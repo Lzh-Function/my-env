@@ -9,6 +9,8 @@ from pathlib import Path
 
 from test_sessions import LAUNCHER, sessions
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 TOOLS = LAUNCHER.parent
 
 # Fields follow the --format the caller asks for, so the mock checks that too.

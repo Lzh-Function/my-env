@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Show the agentrun sessions that are running now, grouped by the Slurm job they run in.
+"""Show the agentrun sessions that are running now, grouped by the Slurm job they run in
+(on the local backend: the sessions running on this machine).
 
 Read-only: nothing here changes runs, jobs or the launch registry.
 """
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import run_settings
 import sessions
-from common_util import JOB_ID, live, registered_runs, short_path, squeue_running, unique_runs
+from common_util import JOB_ID, backend, live, local_state, registered_runs, short_path, squeue_running, unique_runs
 from overlap import label
 
 HOLD_NAME = "agentrun-hold"
@@ -133,11 +134,48 @@ def show(jobs, runs, others):
                         f"CPU={job['cpus']}  経過 {job['elapsed']}/{job['limit']}"))
 
 
+def show_local(scan):
+    """The local backend: the sessions running on this machine (live/local_job.json)."""
+    import socket
+
+    now = time.time()
+    items = []
+    for run in candidate_runs({}, scan):
+        if not live(run) or local_state(run) != "running":
+            continue
+        try:
+            item = describe(run, now)
+        except (ValueError, OSError, UnicodeError, KeyError) as error:
+            print(f"ps: {run.name} を読めません: {label(str(error))}", file=sys.stderr)
+            continue
+        try:
+            item["batch"] = '"batch"' in (run / "live/local_job.json").read_text()
+        except OSError:
+            pass
+        items.append(item)
+    if not items:
+        print("このマシンで実行中の agentrun はありません。")
+        return 0
+    print(text(f"このマシン（{socket.gethostname()}、ローカル版）で実行中の agentrun: {len(items)} 件（止めるのは agentrun stop RUN）"))
+    for index, item in enumerate(sorted(items, key=lambda entry: entry["run"].name)):
+        last = index == len(items) - 1
+        kind = "バッチ" if item["batch"] else "対話"
+        print(text(f"{'└─' if last else '├─'} {item['run'].name}  {item['agent']} {item['mode']}  {kind}  "
+                   f"repo={short_path(item['repo'])}" + (f"  最終更新 {item['updated']}" if item["updated"] else "")))
+        details = [f"作業: {item['task']}"] if item["task"] else []
+        details.append(short_path(str(item["run"])))
+        for detail in details:
+            print(("   " if last else "│  ") + "  " + text(detail))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scan", action="append", default=[], type=Path,
                         help="also look for runs in DIR/.agent-runs (the current directory is always included)")
     options = parser.parse_args()
+    if backend() == "local":
+        return show_local([Path.cwd(), *options.scan])
     jobs = running_jobs()
     now = time.time()
     runs = {}

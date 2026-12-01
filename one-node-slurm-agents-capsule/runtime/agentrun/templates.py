@@ -143,6 +143,8 @@ def describe(name, data):
 
 
 def running_jobs():
+    if common_util.backend() == "local":
+        return set()
     try:
         output = common_util.squeue_running("%A")
     except RuntimeError:
@@ -195,9 +197,10 @@ def candidate_runs(parent):
             job = (run / "live/slurm_job_id.txt").read_text().strip()
         except OSError:
             job = ""
-        active = job in running
-        label = "  ".join(sessions.safe_text(part) for part in (
-            run.name, manifest["agent"], "repo=" + manifest["repo"], f"[実行中 job {job}]" if active else "[終了]"))
+        here = common_util.local_state(run) == "running"
+        active = here or job in running
+        state = "[実行中（このマシン）]" if here else f"[実行中 job {job}]" if active else "[終了]"
+        label = "  ".join(sessions.safe_text(part) for part in (run.name, manifest["agent"], "repo=" + manifest["repo"], state))
         rows.append((not active, label))
     return [label for _, label in sorted(rows, key=lambda row: row[0])]
 

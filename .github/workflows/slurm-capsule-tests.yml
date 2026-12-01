@@ -14,6 +14,41 @@ on:
 permissions:
   contents: read
 jobs:
+  local-backend:
+    # The local backend end to end: real Apptainer on the runner, no Slurm, the offline fake CLIs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: one-node-slurm-agents-capsule
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Allow unprivileged user namespaces for Apptainer
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Install Apptainer, tmux and jq
+        env:
+          APPTAINER_VERSION: 1.5.3
+          APPTAINER_SHA256: 82b0bdddf459087d202383360b8318d526ad6826c748a2f669913cc6aef9ee40
+        run: |
+          curl -fLSs --retry 2 -o /tmp/apptainer.deb \
+            "https://github.com/apptainer/apptainer/releases/download/v${APPTAINER_VERSION}/apptainer_${APPTAINER_VERSION}_amd64.deb"
+          echo "${APPTAINER_SHA256}  /tmp/apptainer.deb" | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends /tmp/apptainer.deb tmux jq
+      - name: Build the image with the fake CLIs
+        run: |
+          docker build --target agent-root -t agentrun-local-test:agent-root -f tests/slurm/docker/Dockerfile \
+            --build-context groupchat=../agent-groupchat .
+          apptainer build "$RUNNER_TEMP/test-system.sif" docker-daemon://agentrun-local-test:agent-root
+      - name: Local backend unit and end-to-end tests
+        run: |
+          python3 -m unittest discover -s tests -p 'test_local_backend.py' -v
+          AGENTRUN_LOCAL_E2E_IMAGE="$RUNNER_TEMP/test-system.sif" python3 tests/local/test_local_e2e.py -v
   slurm-docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 35

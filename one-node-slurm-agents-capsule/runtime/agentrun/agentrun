@@ -3,6 +3,16 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
 source "$ROOT_DIR/runtime/agentrun/process-cleanup.sh"
+# The backend starts the containers: slurm (srun/sbatch) or local (apptainer on this machine).
+# AGENTRUN_BACKEND, else this machine's setting (agentrun backend), else slurm when sbatch exists.
+case "${AGENTRUN_BACKEND:-}" in
+    slurm|local) BACKEND="$AGENTRUN_BACKEND" BACKEND_REASON="環境変数 AGENTRUN_BACKEND" ;;
+    *) _agentrun_backend="$(python3 "$ROOT_DIR/runtime/agentrun/backend.py" resolve)" || exit $?
+       BACKEND="${_agentrun_backend%%$'\t'*}" BACKEND_REASON="${_agentrun_backend#*$'\t'}"
+       unset _agentrun_backend ;;
+esac
+export AGENTRUN_BACKEND="$BACKEND"  # for the Python helpers and extension commands this launcher runs
+source "$ROOT_DIR/runtime/backends/$BACKEND/backend.sh"
 DEFAULT_AGENT="claude"
 SUPPORTED_AGENTS=(codex claude antigravity)
 PROFILES="assist experiment campaign"
@@ -235,26 +245,8 @@ profile_required_outputs() {
     esac
 }
 
-slurm_partition_args() {
-    local partition="${1-${AGENTRUN_SLURM_PARTITION:-}}"
-    [ -n "$partition" ] || return 0
-    printf '#SBATCH --partition=%s\n' "$partition"
-}
 
-srun_partition_args() {
-    local partition="${1-${AGENTRUN_SLURM_PARTITION:-}}"
-    [ -n "$partition" ] || return 0
-    printf ' --partition=%s' "$partition"
-}
 
-slurm_log_directives() {
-    # SBATCH parses its own arguments; do not use Bash's $'...' quoting here.
-    local path="$1"
-    path="${path//\\/\\\\}"
-    path="${path//\"/\\\"}"
-    printf '#SBATCH --output="%s/live/slurm.out"\n' "$path"
-    printf '#SBATCH --error="%s/live/slurm.err"\n' "$path"
-}
 
 run_id() {
     date +"%Y%m%d_%H%M%S_$1_$2"
@@ -459,10 +451,8 @@ home_config_mounts() {
 write_prompt() {
     local path="$1" mode="$2" agent="$3" repo="$4" prompt="$5" launch="${6:-batch}" \
         mem="${7:-}" cpus="${8:-}" gpus="${9:-}" time_limit="${10:-}" partition="${11:-}"
-    local resources="mem=$mem, cpus=$cpus, time=$time_limit, gpus=$gpus, partition=${partition:-<cluster default>}"
-    if [ -n "${OVERLAP_JOB:-}${HOLD_JOB:-}" ]; then
-        resources="shared with ${OVERLAP_SUMMARY:-Slurm job $OVERLAP_JOB}; other sessions in this allocation use the same CPUs, memory and GPUs"
-    fi
+    local resources
+    resources="$(backend_resources "$mem" "$cpus" "$gpus" "$time_limit" "$partition")"
 
     if [ "$mode" = "assist" ] && [ "$launch" = "interactive" ]; then
         cat > "$path" <<EOF
@@ -859,108 +849,17 @@ command_template() {
     esac
 }
 
-# A step started with `srun --jobid --overlap` lives inside the running job's
-# allocation: CPU and GPU counts come from that job, and its end stops the step.
-# Repository, mounts, secrets and agent settings remain those of this run.
-apply_overlap_job() {
-    local fields
-    fields="$(overlap_tool info "$OVERLAP_JOB")" || return $?
-    local -a info
-    mapfile -t info <<< "$fields"
-    CPUS="${info[1]}" GPUS="${info[2]}" PARTITION="${info[3]}"
-    OVERLAP_SUMMARY="Slurm job $OVERLAP_JOB${info[7]:+ (${info[7]})} on ${info[4]}: cpus=${info[1]}, gpus=${info[2]}, partition=${info[3]}, time limit=${info[5]}, elapsed=${info[6]}"
-    printf 'overlap: %s の割り当て内で起動します。CPU・メモリ・GPU・制限時間はそのジョブと共有します。\n' "$OVERLAP_SUMMARY" >&2
-}
 
-require_overlap_launch() {
-    [ -n "$OVERLAP_JOB" ] || return 0
-    [ "$1" != assist ] || [ "$SUBMIT" -eq 1 ] || return 0
-    # A batch run can join a hold job: the hold job starts it as a step.
-    if [ "$SUBMIT" -eq 1 ] && hold_tool is-holder "$OVERLAP_JOB" 2>/dev/null; then
-        HOLD_JOB="$OVERLAP_JOB" OVERLAP_JOB=""
-        return 0
-    fi
-    printf -- '--overlap は対話式の assist と resume で使えます。--submit と使えるのは確保ジョブ（agentrun hold）だけです\n' >&2
-    return 2
-}
 
-# While a hold job exists, launches go into it unless --no-hold or --overlap says otherwise.
-# kind: interactive (the hold job must be running) or batch (it may still wait for its node).
-choose_holder() {
-    local kind="$1" fields rc=0 errors
-    [ -z "$OVERLAP_JOB" ] && [ -z "$HOLD_JOB" ] && [ "$NO_HOLD" -eq 0 ] || return 0
-    command -v squeue >/dev/null 2>&1 || return 0
-    local -a args=(select)
-    [ -z "$PARTITION" ] || args+=(--partition "$PARTITION")
-    [ "$kind" = interactive ] || args+=(--any)
-    errors="$(mktemp)" || return $?
-    fields="$(hold_tool "${args[@]}" 2>"$errors")" || rc=$?
-    case "$rc" in
-        0)
-            local -a info
-            mapfile -t info <<< "$fields"
-            if [ "$kind" = interactive ]; then OVERLAP_JOB="${info[0]}"
-            else HOLD_JOB="${info[0]}" HOLD_FIELDS="$fields"; fi  # apply_hold_job reuses the fields
-            printf '確保ジョブ %s に載せます（専用のジョブで動かすときは --no-hold）\n' "${info[0]}" >&2 ;;
-        3) ;;
-        4) printf '確保ジョブが複数あります。--overlap JOBID で選ぶか、--no-hold で専用のジョブにしてください:\n' >&2
-           sed 's/^/  /' "$errors" >&2 ;;
-        5) printf '確保ジョブがまだ割り当て待ちです。動き始めてから起動するか（agentrun hold status）、--no-hold で専用のジョブにしてください:\n' >&2
-           sed 's/^/  /' "$errors" >&2 ;;
-        *) printf '確保ジョブを確認できませんでした（専用のジョブで起動します）: %s\n' "$(tr '\n' ' ' < "$errors")" >&2; rc=3 ;;
-    esac
-    rm -f "$errors"
-    case "$rc" in 0|3) return 0 ;; *) return 2 ;; esac
-}
 
-# An interactive session in a hold job is noted in the hold job's folder, so the dispatcher on
-# the node can list it in the job's comment. Only a convenience: never stop the launch over it.
-note_hold_member() {
-    [ -n "$OVERLAP_JOB" ] || return 0
-    hold_tool join "$OVERLAP_JOB" "$1" 2>/dev/null || true
-}
 
-# A batch run in a hold job shares the hold job's resources, like an overlapping session.
-apply_hold_job() {
-    local fields="${HOLD_FIELDS:-}"
-    # choose_holder already printed the same fields as `info` for the job it picked.
-    [ "${fields%%$'\n'*}" = "$HOLD_JOB" ] || { fields="$(hold_tool info "$HOLD_JOB")" || return $?; }
-    local -a info
-    mapfile -t info <<< "$fields"
-    CPUS="${info[3]}" GPUS="${info[4]}" PARTITION="${info[2]}"
-    OVERLAP_SUMMARY="hold job $HOLD_JOB: cpus=${info[3]}, gpus=${info[4]}, partition=${info[2]}, time limit=${info[5]}"
-    printf '確保ジョブ %s の中で実行します。CPU・メモリ・GPU・制限時間は確保ジョブのものを、ほかのセッションと共有します。\n' "$HOLD_JOB" >&2
-}
 
 repo_lock_busy() {
     local lock="$1/.agentrun.lock"
     [ -e "$lock" ] && ! flock -n "$lock" true 2>/dev/null
 }
 
-# The original session usually holds this repository's lock; refuse before
-# creating a run directory rather than after the step has been requested.
-require_overlap_repo() {
-    [ -n "$OVERLAP_JOB" ] || return 0
-    if repo_lock_busy "$1"; then
-        printf 'このリポジトリ（%s）では既に agentrun が動いています。overlap では別のリポジトリか git worktree を --repo に指定してください。\n' "$1" >&2
-        return 1
-    fi
-}
 
-# Fills SRUN_ARGS for an interactive launch in a new or an existing allocation. With a run
-# name, the job or step is named after it (squeue --steps and sacct show which session it is).
-interactive_srun_args() {
-    local mode="$1" name="${2:+agentrun-$2}"
-    if [ -n "$OVERLAP_JOB" ]; then
-        SRUN_ARGS=("--jobid=$OVERLAP_JOB" "--overlap" "--nodes=1" "--ntasks=1" "--cpus-per-task=$CPUS" "--pty")
-        [ -z "$name" ] || SRUN_ARGS+=("--job-name=${name:0:120}")
-        return 0
-    fi
-    SRUN_ARGS=("--nodes=1" "--ntasks=1" "--time=$TIME_LIMIT" "--mem=${MEM:-$(profile_mem "$mode")}" "--cpus-per-task=${CPUS:-$(profile_cpus "$mode")}" "--pty")
-    [ -z "$name" ] || SRUN_ARGS+=("--job-name=${name:0:120}")
-    [ -z "$PARTITION" ] || SRUN_ARGS+=("--partition=$PARTITION")
-    SRUN_ARGS+=("--gres=gpu:$GPUS")
-}
 
 command_history_schedule() {
     local directory="" at="04:00" off=0
@@ -1029,8 +928,8 @@ command_reviews() {
 
 apptainer_command() {
     local mode="$1" agent="$2" run_dir="$3" gpus="$4" repo="${5:-$PWD}" launch="${6:-batch}"
-    local nv="" image="$ROOT_DIR/runtime/apptainer/base-system.sif"
-    [ "$gpus" -gt 0 ] && nv=" --nv"
+    local nv image="$ROOT_DIR/runtime/apptainer/base-system.sif"
+    nv="$(backend_gpu_flags "$gpus")"
     local cmd runtime_setup="" extension_path="" extensions extension_kind extension_line
     local -a extension_binds=() extension_env=()
     # One call for the run's extensions: "path\tP", then "bind\tSPEC" and "env\tKEY=VALUE" lines.
@@ -1072,9 +971,7 @@ apptainer_command() {
     submit_user="$(id -un)" || return $?
     printf 'source %q\n' "$ROOT_DIR/runtime/agentrun/node-scratch.sh"
     printf '_agentrun_node_scratch_setup %q\n' "/scratch/$submit_user"
-    printf 'printf "%%s\\n" "${SLURM_JOB_ID:-}" > %q\n' "$run_dir/live/slurm_job_id.txt"
-    # A session that is a step of a shared (hold or overlapped) job is stopped by its step ID.
-    printf 'printf "%%s\\n" "${SLURM_STEP_ID:-}" > %q\n' "$run_dir/live/slurm_step_id.txt"
+    backend_job_lines "$run_dir"
     # The overseer's service first: the broker's EXIT trap replaces its trap and stops it too.
     if [ -f "$run_dir/overseer.json" ]; then
         overseer_launch_lines "$run_dir" || return $?
@@ -1082,14 +979,7 @@ apptainer_command() {
     if gh_broker_enabled; then
         gh_broker_launch_lines "$run_dir" "$image"
     fi
-    printf 'export APPTAINERENV_SLURM_JOB_ID="${SLURM_JOB_ID:-}"\n'
-    printf 'export APPTAINERENV_SLURMD_NODENAME="${SLURMD_NODENAME:-}"\n'
-    printf 'export APPTAINERENV_SLURM_CPUS_PER_TASK="${SLURM_CPUS_PER_TASK:-}"\n'
-    printf 'export APPTAINERENV_SLURM_MEM_PER_NODE="${SLURM_MEM_PER_NODE:-}"\n'
-    printf 'export APPTAINERENV_SLURM_GPUS="${SLURM_GPUS:-}"\n'
-    printf 'export APPTAINERENV_SLURM_JOB_END_TIME="${SLURM_JOB_END_TIME:-}"\n'
-    # The session is one step of a job other sessions share; closing it leaves the job running.
-    [ -z "${OVERLAP_JOB:-}${HOLD_JOB:-}" ] || printf 'export APPTAINERENV_AGENTRUN_SHARED_JOB=1\n'
+    backend_container_env "$gpus"
     printf 'apptainer exec%s --containall --cleanenv --no-mount hostfs,bind-paths,cwd --pwd /workspace --home %q:%q --bind %q:%q --bind %q:%q --bind %q:%q --bind %q:%q' \
         "$nv" \
         "$run_dir/home" "/home/sandbox" \
@@ -1235,23 +1125,11 @@ gh_broker: $(gh_broker_enabled && printf 'true' || printf 'false')
 overlap_job: ${OVERLAP_JOB:-}
 hold_job: ${HOLD_JOB:-}
 overseer: $([ "${OVERSEER:-0}" -eq 1 ] && printf 'true' || printf 'false')
+backend: $BACKEND
 EOF
     apptainer_command "$mode" "$agent" "$run_dir" "$gpus" "$repo" "$launch" > "$run_dir/apptainer_exec.sh" || return $?
     sed -i '1i#!/usr/bin/env bash\nset -euo pipefail' "$run_dir/apptainer_exec.sh"
-    cat > "$run_dir/submit.sbatch" <<EOF
-#!/usr/bin/env bash
-#SBATCH --job-name=agentrun-$mode-$agent
-EOF
-    slurm_partition_args "$partition" >> "$run_dir/submit.sbatch"
-    cat >> "$run_dir/submit.sbatch" <<EOF
-#SBATCH --time=$time_limit
-#SBATCH --mem=$mem
-#SBATCH --cpus-per-task=$cpus
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-EOF
-    printf '#SBATCH --gres=gpu:%s\n' "$gpus" >> "$run_dir/submit.sbatch"
-    slurm_log_directives "$run_dir" >> "$run_dir/submit.sbatch"
+    backend_batch_header "$run_dir" "$mode" "$agent" "$partition" "$time_limit" "$mem" "$cpus" "$gpus" > "$run_dir/submit.sbatch"
     cat >> "$run_dir/submit.sbatch" <<EOF
 
 set -euo pipefail
@@ -1964,21 +1842,9 @@ command_doctor() {
             *) shift ;;
         esac
     done
-    for cmd in sinfo squeue srun sbatch jq python3; do
-        if command -v "$cmd" >/dev/null 2>&1; then
-            printf '[OK] command:%s - %s\n' "$cmd" "$(command -v "$cmd")"
-        else
-            printf '[FAIL] command:%s - 見つかりません\n' "$cmd"
-            failed=1
-        fi
-    done
-    for cmd in apptainer uv; do
-        if command -v "$cmd" >/dev/null 2>&1; then
-            printf '[OK] command:%s - %s\n' "$cmd" "$(command -v "$cmd")"
-        else
-            printf '[WARN] command:%s - このホストにはありません（計算ノードかイメージの中にあれば問題ありません）\n' "$cmd"
-        fi
-    done
+    local DOCTOR_FAILED=0
+    backend_doctor_tools
+    [ "$DOCTOR_FAILED" -eq 0 ] || failed=1
     if [ "$all" -eq 1 ]; then
         command_agents
     else
@@ -2002,12 +1868,9 @@ command_doctor() {
     check_gh_broker || true
     check_line "writable:$PWD/.agent-runs" test -w "$PWD" || failed=1
     if [ "$gpus" -gt 0 ]; then
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            printf '[OK] gpu:nvidia-smi - %s\n' "$(command -v nvidia-smi)"
-        else
-            printf '[FAIL] gpu:nvidia-smi - 見つかりません\n'
-            failed=1
-        fi
+        DOCTOR_FAILED=0
+        backend_doctor_gpu
+        [ "$DOCTOR_FAILED" -eq 0 ] || failed=1
     fi
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         printf '[OK] git:repo\n'
@@ -2168,58 +2031,27 @@ resolve_gh_broker() {
     warn_exposed_secret "$GH_ENV_FILE"
 }
 
-dry_run_sbatch() {
-    printf 'launch_method: sbatch\n'
-    printf 'sbatch_args:'
-    slurm_partition_args "$PARTITION"
-    printf ' --nodes=1 --ntasks=1 --time=%s --mem=%s --cpus-per-task=%s' "$TIME_LIMIT" "${MEM:-$(profile_mem "$1")}" "${CPUS:-$(profile_cpus "$1")}"
-    printf ' --gres=gpu:%s' "$GPUS"
-    printf '\n'
-}
 
 command_dry_run() {
     local mode="$1"; shift
     parse_run_args "$@"
-    require_overlap_launch "$mode" || return $?
+    backend_check_options "$mode" || return $?
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
         [ -z "$PROMPT" ] || printf '警告: 対話の assist では PROMPT を使いません\n' >&2
         PROMPT=""
     else
         [ -n "$PROMPT" ] || { printf '作業の指示（PROMPT）を指定してください\n' >&2; exit 2; }
     fi
-    local id run_dir
+    local id run_dir kind=none
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
     REPO="$(cd "$REPO" && pwd)"
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then choose_holder interactive || return $?
-    elif [ "$SUBMIT" -eq 1 ]; then choose_holder batch || return $?; fi
-    [ -z "$OVERLAP_JOB" ] || apply_overlap_job || return $?
-    [ -z "$HOLD_JOB" ] || apply_hold_job || return $?
+    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then kind=interactive
+    elif [ "$SUBMIT" -eq 1 ]; then kind=batch; fi
+    backend_prepare "$mode" "$kind" dry || return $?
     id="$(run_id "$mode" "$AGENT")"
     run_dir="$PWD/.agent-runs/$id"
     printf 'run_id: %s\nselected_profile: %s\nselected_agent: %s\nrepo: %s\nhost_run_directory: %s\n' "$id" "$mode" "$AGENT" "$REPO" "$run_dir"
-    if [ -n "$HOLD_JOB" ]; then
-        printf 'launch_method: hold job %s (queued; the hold job starts it as a step with srun --overlap)\n' "$HOLD_JOB"
-        printf 'hold_job: %s\n' "$OVERLAP_SUMMARY"
-    elif [ "$mode" = "assist" ]; then
-        if [ "$SUBMIT" -eq 1 ]; then
-            dry_run_sbatch "$mode"
-        elif [ -n "$OVERLAP_JOB" ]; then
-            printf 'launch_method: srun --overlap (interactive, inside running Slurm job %s)\n' "$OVERLAP_JOB"
-            interactive_srun_args "$mode"
-            printf 'slurm_command: srun'
-            printf ' %s' "${SRUN_ARGS[@]}"
-            printf '\noverlap_job: %s\n' "$OVERLAP_SUMMARY"
-        else
-            printf 'launch_method: srun --pty (interactive)\n'
-            printf 'slurm_command: srun'
-            srun_partition_args "$PARTITION"
-            printf ' --nodes=1 --ntasks=1 --time=%s --mem=%s --cpus-per-task=%s --pty' "$TIME_LIMIT" "${MEM:-$(profile_mem "$mode")}" "${CPUS:-$(profile_cpus "$mode")}"
-            printf ' --gres=gpu:%s' "$GPUS"
-            printf '\n'
-        fi
-    else
-        dry_run_sbatch "$mode"
-    fi
+    backend_dry_run_launch "$mode"
     local launch="batch"
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
         launch="interactive"
@@ -2234,7 +2066,7 @@ command_dry_run() {
     printf '  %s:/runs:rw\n' "$run_dir"
     printf '  %s/scratch:/scratch:rw\n' "$run_dir"
     printf '  %s/cache:/cache:rw\n' "$run_dir"
-    printf '  /scratch/%s:/node-scratch:rw (if directory exists on compute node)\n' "$(id -un)"
+    printf '  /scratch/%s:/node-scratch:rw %s\n' "$(id -un)" "$(backend_node_scratch_note)"
     shared_config_bind_specs | sed 's/^/  /'
     printf '  %s:/opt/agentrun:ro\n' "$ROOT_DIR/runtime/agentrun"
     extension_tool binds - | sed '/^$/d; s/^/  /'
@@ -2291,8 +2123,9 @@ _post_step_end() {
     fi
 }
 
+# Usage: run_interactive_session RUN_DIR REPO LABEL COMMAND... (the backend's runner command).
 run_interactive_session() {
-    local run_dir="$1" repo_abs="$2"; shift 2
+    local run_dir="$1" repo_abs="$2" launch_label="$3"; shift 3
     local history_rc=0
     local terminal_fd="" terminal_state="" runner_pid="" session_started=0 agent_started=0 rc=0 cleanup_done=0
 
@@ -2359,7 +2192,7 @@ run_interactive_session() {
         if [ -n "$runner_pid" ]; then
             kill -TERM "$runner_pid" 2>/dev/null || true
             # 監視processへの停止要求も無期限には待たない。
-            for _stop_wait in {1..100}; do
+            for ((_stop_wait = 0; _stop_wait < ${BACKEND_STOP_WAIT:-100}; _stop_wait++)); do
                 kill -0 "$runner_pid" 2>/dev/null || break
                 sleep 0.1 200>&-
             done
@@ -2394,11 +2227,11 @@ run_interactive_session() {
         printf 'このリポジトリ（%s）では既に agentrun が動いています。git の操作がぶつからないよう、起動しません。\n' "$repo_abs" >&2
         rc=1
     else
-        printf '対話セッションを起動します: srun %s\n' "$*"
+        printf '対話セッションを起動します: %s\n' "$launch_label"
         session_started=1
         agent_started=1
         # ロックを持つlauncher/監視processと、FDを継承しないsrunを分ける。
-        python3 "$ROOT_DIR/runtime/agentrun/interactive-runner.py" "$run_dir" srun "$@" bash "$run_dir/apptainer_exec.sh" <&0 &
+        "$@" <&0 &
         runner_pid=$!
         wait "$runner_pid" || rc=$?
         runner_pid=""
@@ -2417,7 +2250,7 @@ command_prepare() {
     if [ -n "$TEMPLATE_MODE" ] && [ "$TEMPLATE_MODE" != "$mode" ]; then
         printf '警告: テンプレート %s は %s 用に保存したものですが、%s として起動します\n' "$TEMPLATE_NAME" "$TEMPLATE_MODE" "$mode" >&2
     fi
-    require_overlap_launch "$mode" || return $?
+    backend_check_options "$mode" || return $?
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
         [ -z "$PROMPT" ] || printf '警告: 対話の assist では PROMPT を使いません\n' >&2
         PROMPT=""
@@ -2425,15 +2258,11 @@ command_prepare() {
     else
         [ -n "$PROMPT" ] || { printf '作業の指示（PROMPT）を指定してください\n' >&2; exit 2; }
     fi
-    local run_dir
+    local run_dir kind=none
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then choose_holder interactive || return $?
-    elif [ "$SUBMIT" -eq 1 ]; then choose_holder batch || return $?; fi
-    if [ -n "$OVERLAP_JOB" ]; then
-        require_overlap_repo "$(cd "$REPO" && pwd)" || return $?
-        apply_overlap_job || return $?
-    fi
-    [ -z "$HOLD_JOB" ] || apply_hold_job || return $?
+    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then kind=interactive
+    elif [ "$SUBMIT" -eq 1 ]; then kind=batch; fi
+    backend_prepare "$mode" "$kind" || return $?
     run_dir="$(allocate_run_dir "$mode" "$AGENT")" || return $?
     local launch="batch"
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
@@ -2445,19 +2274,15 @@ command_prepare() {
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
         local repo_abs
         repo_abs="$(cd "$REPO" && pwd)"
-        local -a SRUN_ARGS
-        interactive_srun_args "$mode" "$(basename "$run_dir")"
-        note_hold_member "$run_dir"
-        run_interactive_session "$run_dir" "$repo_abs" "${SRUN_ARGS[@]}"
+        backend_run_interactive "$run_dir" "$repo_abs" "$mode"
         return $?
     fi
     printf '投入用スクリプト: %s\n' "$run_dir/submit.sbatch"
     if [ "$SUBMIT" -eq 1 ]; then
         copy_auth_credentials "$run_dir"
-        if [ -n "$HOLD_JOB" ]; then history_tool submit "$run_dir" --hold "$HOLD_JOB"
-        else history_tool submit "$run_dir"; fi
+        backend_submit "$run_dir"
     else
-        printf '認証情報はまだ配置していません。--submit を付けて実行すると、sbatch の前に配置します\n'
+        backend_prepared_note
     fi
 }
 
@@ -2479,24 +2304,12 @@ command_smoke_test() {
     id="$(basename "$run_dir")"
     make_layout "$run_dir"
     cat > "$run_dir/live/status.json" <<EOF
-{"status":"prepared","agent":"$agent","mode":"smoke-test","note":"submit.sbatch must run on a Slurm compute node to complete this smoke test"}
+{"status":"prepared","agent":"$agent","mode":"smoke-test","note":"$(backend_smoke_note)"}
 EOF
     printf 'run_id: %s\nagent: %s\nmode: smoke-test\n' "$id" "$agent" > "$run_dir/capsule.yaml"
     printf 'Write {"smoke_test": true, "status": "passed"} to /runs/artifacts/metrics.json.\n' > "$run_dir/prompt.txt"
     printf 'mode: smoke-test\nagent: %s\n' "$agent" > "$run_dir/goal.yaml"
-    cat > "$run_dir/submit.sbatch" <<EOF
-#!/usr/bin/env bash
-#SBATCH --job-name=agentrun-smoke-$agent
-EOF
-    slurm_partition_args "$partition" >> "$run_dir/submit.sbatch"
-    cat >> "$run_dir/submit.sbatch" <<EOF
-#SBATCH --time=$time_limit
-#SBATCH --mem=$mem
-#SBATCH --cpus-per-task=1
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-EOF
-    slurm_log_directives "$run_dir" >> "$run_dir/submit.sbatch"
+    backend_smoke_header "$run_dir" "$agent" "$partition" "$time_limit" "$mem" > "$run_dir/submit.sbatch"
     cat >> "$run_dir/submit.sbatch" <<EOF
 
 set -euo pipefail
@@ -2525,7 +2338,7 @@ EOF
     printf 'smoke-test の準備をしました: %s\n' "$run_dir"
     printf '投入用スクリプト: %s\n' "$run_dir/submit.sbatch"
     if [ "$submit" -eq 1 ]; then
-        sbatch --nodes=1 --ntasks=1 "$run_dir/submit.sbatch"
+        backend_smoke_submit "$run_dir"
     fi
 }
 
@@ -2600,12 +2413,7 @@ load_resume_settings() {
 resume_summary() {
     local source="$1" bind key
     printf '\n再開する設定\n  元の実行: %q\n  エージェント / モード: %s / %s\n  作業リポジトリ: %q\n' "$source" "$AGENT" "$mode" "$REPO" >&2
-    if [ -n "$OVERLAP_JOB" ]; then
-        printf '  overlap: %s\n' "$OVERLAP_SUMMARY" >&2
-    else
-        printf '  メモリ / CPU / 制限時間: %q / %q / %q\n  パーティション: %q / GPU: %q\n' \
-            "${MEM:-$(profile_mem "$mode")}" "${CPUS:-$(profile_cpus "$mode")}" "$TIME_LIMIT" "${PARTITION:-（クラスタの既定）}" "$GPUS" >&2
-    fi
+    backend_resume_resources "$mode"
     printf '  FUSE: %s\n  秘密情報ファイル: %s\n  GitHub 仲介: %s\n' "$([ "$ALLOW_FUSE" -eq 1 ] && printf 渡す || printf 渡さない)" "${SECRETS_FILE:-（渡さない）}" "${GH_ENV_FILE:-（使わない）}" >&2
     printf '  追加の bind mount:\n' >&2
     for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do printf '    %q\n' "$bind" >&2; done
@@ -2616,11 +2424,7 @@ resume_summary() {
     for key in "${REVIEW_ENV_KEYS[@]}"; do
         [ -z "${!key:-}" ] || printf '  %s=%q\n' "$key" "${!key}" >&2
     done
-    if [ -n "$OVERLAP_JOB" ]; then
-        printf '  実行中の Slurm job %s に overlap して対話再開します。そのジョブが終わるとこの再開も終了します。\n' "$OVERLAP_JOB" >&2
-    else
-        printf '  新しい Slurm ジョブで対話再開します。/node-scratch は割当先ノードで再確認します。\n' >&2
-    fi
+    backend_resume_note
 }
 
 command_resume() {
@@ -2667,11 +2471,8 @@ command_resume() {
     AGENT="${values[0]}"
     [ -d "$REPO" ] || { printf '再開先の repo がありません: %s\n' "$REPO" >&2; return 2; }
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
-    choose_holder interactive || return $?
-    if [ -n "$OVERLAP_JOB" ]; then
-        require_overlap_repo "$(cd "$REPO" && pwd)" || return $?
-        apply_overlap_job || return $?
-    fi
+    backend_check_options assist || return $?
+    backend_prepare "$mode" interactive || return $?
     resume_summary "$source" || return $?
     if [ "${_AGENTRUN_RESUME_CONFIRMED:-0}" -ne 1 ]; then
         # Confirmation precedes run allocation, auth staging, and all scheduler calls.
@@ -2690,10 +2491,7 @@ command_resume() {
     # terminal relay (and an inbox message's reply check) may count from now.
     printf '%s\n' "$(date +%s)" > "$run_dir/live/.agent_stopped_at"
     printf 'resume: %s → %s\n' "$(basename "$source")" "$(basename "$run_dir")"
-    local -a SRUN_ARGS
-    interactive_srun_args "$mode" "$(basename "$run_dir")"
-    note_hold_member "$run_dir"
-    run_interactive_session "$run_dir" "$REPO" "${SRUN_ARGS[@]}"
+    backend_run_interactive "$run_dir" "$REPO" "$mode"
 }
 
 command_open_run() {
@@ -2953,6 +2751,22 @@ command_hold() {
     esac
 }
 
+# agentrun stop RUN: stop one running session, on either backend.
+command_stop() {
+    case "${1:-}" in
+        -h|--help|"") printf '使い方: agentrun stop RUN_ID|RUN_DIR（動いているセッションを 1 つ止める）\n'; [ -n "${1:-}" ]; return $? ;;
+    esac
+    [ "$#" -eq 1 ] || { printf 'stop には止める run を 1 つ指定してください（RUN_ID か run ディレクトリ）\n' >&2; return 2; }
+    local run="$1"
+    [ -d "$run" ] || run="$(session_tool resolve "$PWD/.agent-runs" "$1")" || return $?
+    # A run started by the local backend is stopped on this machine, whatever the current backend is.
+    if [ -f "$run/live/local_job.json" ]; then
+        python3 "$ROOT_DIR/runtime/backends/local/local_session.py" stop "$run"
+    else
+        backend_stop "$run"
+    fi
+}
+
 main() {
     local command="${1:-}"
     [ -n "$command" ] || { usage; exit 2; }
@@ -2971,7 +2785,9 @@ main() {
             ;;
         assist|experiment|campaign) command_prepare "$command" "$@" ;;
         resume) command_resume "$@" ;;
-        hold) command_hold "$@" ;;
+        hold) backend_hold "$@" ;;
+        stop) command_stop "$@" ;;
+        backend) python3 "$ROOT_DIR/runtime/agentrun/backend.py" "$@" ;;
         history) command_history "$@" ;;
         extension) python3 "$ROOT_DIR/runtime/agentrun/extensions.py" "$@" ;;
         shared) overseer_tool shared "$@" ;;

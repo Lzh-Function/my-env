@@ -101,3 +101,26 @@ def replace_text(path, text, temporary, mode=None, encoding="utf-8"):
 def short_path(path):
     home = str(Path.home())
     return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+# --- runs started by the local backend (live/local_job.json) ---------------------------
+
+LOCAL_SESSION = Path(__file__).resolve().parents[1] / "backends" / "local" / "local_session.py"
+
+
+def local_state(run):
+    """running, ended, unknown (another machine) or none (not started by the local backend)."""
+    if not (Path(run) / "live/local_job.json").is_file():
+        return "none"
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("agentrun_local_session", LOCAL_SESSION)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.state(Path(run))
+
+
+def backend():
+    """The backend the launcher chose for this machine (it exports AGENTRUN_BACKEND to its helpers)."""
+    return os.environ.get("AGENTRUN_BACKEND") or "slurm"
+

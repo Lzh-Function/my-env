@@ -18,6 +18,8 @@ import unittest
 
 from test_sessions import LAUNCHER, codex_history, sessions
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 
 HELPER = LAUNCHER.with_name("overlap.py")
 JOB = "9001"

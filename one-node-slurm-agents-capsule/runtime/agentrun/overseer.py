@@ -71,7 +71,8 @@ def config_file() -> Path:
 
 
 def shared_dir() -> Path | None:
-    """The shared folder: AGENTRUN_SHARED_DIR, else the saved setting, else None (not set up)."""
+    """The shared folder: AGENTRUN_SHARED_DIR, else the saved setting, else on the local backend
+    ~/.agentrun/shared, else None (not set up)."""
     configured = os.environ.get("AGENTRUN_SHARED_DIR")
     if configured is None:
         try:
@@ -80,6 +81,11 @@ def shared_dir() -> Path | None:
         except (OSError, ValueError, UnicodeError):
             configured = None
     if not configured or not isinstance(configured, str):
+        if os.environ.get("AGENTRUN_BACKEND") == "local" and "AGENTRUN_SHARED_DIR" not in os.environ:
+            # One machine: every path is seen the same way, so a folder in the home just works.
+            folder = Path.home() / ".agentrun" / "shared"
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return folder
         return None
     return Path(configured).expanduser()
 
@@ -143,7 +149,12 @@ def shared_command(words: list[str]) -> int:
         if shared is None:
             print("共有フォルダは設定されていません（agentrun shared set DIR で設定します）。")
             return 0
-        source = "環境変数 AGENTRUN_SHARED_DIR" if os.environ.get("AGENTRUN_SHARED_DIR") is not None else str(config_file())
+        if os.environ.get("AGENTRUN_SHARED_DIR") is not None:
+            source = "環境変数 AGENTRUN_SHARED_DIR"
+        elif config_file().is_file():
+            source = str(config_file())
+        else:
+            source = "ローカル版の既定。agentrun shared set DIR で変えられます"
         print(f"共有フォルダ: {shared}（{source}）")
         print(f"  プロジェクトの一覧: {len(list((shared / PROJECTS).glob('*.json')))} 件（{shared / PROJECTS}）")
         print(f"  監督セッションの作業フォルダ: {workspace(shared)}")

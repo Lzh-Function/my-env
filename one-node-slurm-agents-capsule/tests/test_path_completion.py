@@ -15,6 +15,8 @@ import termios
 import time
 import unittest
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 

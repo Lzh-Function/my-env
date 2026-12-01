@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "runtime/agentrun"
 sys.path.insert(0, str(RUNTIME))

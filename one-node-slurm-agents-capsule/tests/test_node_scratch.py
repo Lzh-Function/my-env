@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "runtime/agentrun/agentrun"
 HELPER = ROOT / "runtime/agentrun/node-scratch.sh"

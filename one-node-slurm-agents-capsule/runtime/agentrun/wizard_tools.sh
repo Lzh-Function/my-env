@@ -112,6 +112,7 @@ wizard_extension_commands() {
 
 wizard_tools() {
     local ps='実行中の agentrun を見る（ジョブごと、overlap 関係つき）'
+    [ "$BACKEND" = slurm ] || ps='実行中の agentrun を見る（このマシン）'
     local hold='確保ジョブ（ノードを確保して、その中でセッションを動かす：作る・状態・1 つ止める・解放）'
     local runs='run を選んで、状態・ログ・成果物・相互監査を見る'
     local history='会話履歴（一覧・検索・Obsidian などへの書き出し）'
@@ -123,7 +124,9 @@ wizard_tools() {
     local choice rc
     while :; do
         rc=0
-        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend" "$hold")" || rc=$?
+        local -a items=("$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend")
+        [ "$BACKEND" != slurm ] || items+=("$hold")  # hold jobs are Slurm's; kept last so the others keep their numbers
+        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "${items[@]}")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$ps") wizard_exec '実行中の agentrun' wizard_python active.py || rc=$? ;;
@@ -476,7 +479,10 @@ wizard_auth() {
 wizard_checks() {
     local doctor='起動に必要なものを点検する（doctor）' agents='エージェント CLI があるか確認する（agents）'
     local validate='このリポジトリの設定ファイルを検証する（validate）'
-    local smoke='Slurm で最小のテストジョブを動かす（smoke-test）'
+    local smoke='Slurm で最小のテストジョブを動かす（smoke-test）' smoke_question='sbatch で投入しますか？（No なら投入用ファイルを作るだけ）'
+    if [ "$BACKEND" = local ]; then
+        smoke='このマシンで最小のテストを動かす（smoke-test）' smoke_question='このマシンで実行しますか？（No なら実行用ファイルを作るだけ）'
+    fi
     local sync='フックとスキルの設定を同期し直す（sync-claude / sync-codex / sync-antigravity）'
     local shared='共有フォルダを設定する（監督セッション用。parent と計算ノードで同じパスに見える場所）'
     local choice rc which
@@ -497,7 +503,7 @@ wizard_checks() {
             "$smoke")
                 which="$(wizard_select 'どのエージェントで試しますか？' claude codex antigravity)" || rc=$?
                 if [ "$rc" -eq 0 ]; then
-                    if wizard_confirm 'sbatch で投入しますか？（No なら投入用ファイルを作るだけ）' 1; then
+                    if wizard_confirm "$smoke_question" 1; then
                         wizard_exec "smoke-test（$which）" wizard_cli smoke-test --agent "$which" --submit || rc=$?
                     else
                         rc=$?

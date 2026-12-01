@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 LAUNCHER = Path(__file__).resolve().parents[1] / 'runtime/agentrun/agentrun'
 
 

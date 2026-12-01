@@ -18,6 +18,8 @@ from unittest import mock
 from test_overlap import JOB, LAUNCHER, OverlapBase
 from test_sessions import sessions
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 sys.path.insert(0, str(LAUNCHER.parent))
 import history  # noqa: E402
 

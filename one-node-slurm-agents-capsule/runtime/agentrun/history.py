@@ -15,7 +15,7 @@ import sys
 import time
 
 import sessions
-from common_util import slurm_env, slurm_query
+from common_util import local_state, slurm_env, slurm_query
 from history_export import archive_key, atomic_text, export_run, history_root, json_text
 
 
@@ -86,7 +86,13 @@ def watch(parent, run_id, poll_interval=5):
         except BlockingIOError:
             return
         empty_queries = 0
-        while True:
+        while info.get("backend") == "local":
+            # A local batch run archives itself when it ends; this only covers a runner that died.
+            run = find_run(parent, run_id)
+            if local_state(run) != "running":
+                break
+            time.sleep(poll_interval)
+        while info.get("backend") != "local":
             try:
                 active = query_active(info["job_ref"])
                 empty_queries = 0 if active else empty_queries + 1
@@ -191,6 +197,9 @@ def main():
     elif args.action == "collect":
         data = sessions.manifest(path)
         control = control_path(path.parent, data["run_id"])
+        if not control.is_file() and (path / "live/local_job.json").is_file():
+            atomic_text(control, json_text({"run_id": data["run_id"], "job_ref": "local", "backend": "local",
+                                            "origin_host": socket.gethostname(), "status": "watching"}) + "\n")
         if not control.is_file():
             hold_file = path / "live/hold_job.txt"
             hold = hold_file.read_text().strip() if hold_file.is_file() else ""

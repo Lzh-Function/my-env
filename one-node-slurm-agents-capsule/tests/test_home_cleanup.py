@@ -8,6 +8,8 @@ import tempfile
 import time
 import unittest
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 
 HELPER = Path(__file__).resolve().parents[1] / 'runtime/agentrun/process-cleanup.sh'
 

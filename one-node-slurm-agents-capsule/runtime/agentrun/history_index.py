@@ -809,15 +809,22 @@ def choices(found, limit):
 
 def running_runs(parent):
     """Runs whose session is still open: this directory's runs and those the launch registry knows."""
-    from common_util import live
+    from common_util import live, local_state
     from run_menu import all_runs, first_line, running_jobs
     jobs = running_jobs()
     if jobs is None:
         print("[注意] Slurm に問い合わせできないため、終了の記録がない run をすべて実行中とみなします。", file=sys.stderr)
     found = []
     for run in all_runs(parent):
+        if not live(run):
+            continue
+        local = local_state(run)  # started by the local backend: it says itself whether it runs here
+        if local != "none":
+            if local == "running":
+                found.append(run)
+            continue
         job = first_line(run / "live/slurm_job_id.txt")  # none yet: only prepared, never started
-        if job and live(run) and (jobs is None or job in jobs):
+        if job and (jobs is None or job in jobs):
             found.append(run)
     return found
 

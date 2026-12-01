@@ -13,6 +13,8 @@ import time
 import unittest
 from pathlib import Path
 
+os.environ.setdefault("AGENTRUN_BACKEND", "slurm")  # these tests describe the Slurm backend (agentrun backend)
+
 GUARD = Path(__file__).resolve().parents[1] / "runtime/agentrun/terminal-session.py"
 
 
