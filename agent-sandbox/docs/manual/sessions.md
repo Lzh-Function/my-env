@@ -290,6 +290,51 @@ agentrun resume  # 対話的に選択
 
 起動時のインストーラログは `live/agent_install.log`、インストールした CLI の情報は `artifacts/agent-cli.json` に保存します。計算ノードから公式インストーラに接続できる必要があります。
 
+<a id="host-conversations"></a>
+
+## ホストで直接使った会話を続ける
+
+agentrun を使わずに、このマシンで `claude`・`codex`・`agy` を直接起動して話した会話も、agentrun（コンテナの中）で続けられます。続けた分はホストに書き戻すので、その後はまたホストの CLI でそのまま続けられます。行き来しても会話は 1 本のままです。
+
+```bash
+cd ~/my-project                  # 会話をしたリポジトリで
+agentrun resume --list           # agentrun の会話の後に「ホストで直接使った会話」も並ぶ
+agentrun resume --host           # ホストの会話を一覧から選んで続ける
+agentrun resume --host 3eee4816  # 会話 ID（先頭だけでよい）で指定
+```
+
+ウィザードでも、モードで `resume` を選ぶと、会話の一覧の最後に「＋ ホストの claude・codex・agy で直接使った会話から選ぶ」が出ます（そういう会話があるときだけ）。
+
+**対象になる会話**：今いるリポジトリで始めた会話です。各 CLI の `--resume`（`claude --resume`、`codex resume`、`agy` の会話一覧）がそのフォルダで出すものと同じ範囲です。
+
+**仕組み**
+
+| いつ | 何が起きるか |
+| --- | --- |
+| 初めて選んだとき | 会話のファイルを `.agent-runs/.sessions/` に写し、run を 1 つ作ります（名前は `日時_import-assist_エージェント`）。会話の中に記録された作業フォルダは、ホストのパスからコンテナの `/workspace` に書き換えます |
+| 起動する前 | ホスト側だけで会話が進んでいたら、その分を取り込みます |
+| セッションが終わった後 | agentrun 側だけで会話が進んでいたら、ホストに書き戻します（作業フォルダはホストのパスに戻します）。「会話をホストに書き戻しました。ホストの … でも続きから再開できます」と表示します |
+| 両方で進んでいたとき | どちらも上書きしません。agentrun 側はそこから別の続きとして残り、以後ホストとは同期しません。もう一度 `agentrun resume --host ID` とすると、ホストの会話を新しく取り込み直します |
+
+2 回目からは、`agentrun resume --host ID` でも、`agentrun resume RUN_ID`（一覧に出る agentrun の会話として選ぶ）でも、同じように同期します。他の再開と同じく、マウントや資源などの起動オプションも指定できます。
+
+**写すもの**
+
+| エージェント | ホストのファイル |
+| --- | --- |
+| Claude Code | `~/.claude/projects/<リポジトリのパス>/<ID>.jsonl` と同名のフォルダ、`~/.claude/file-history/<ID>` |
+| Codex | `~/.codex/sessions/…/rollout-…-<ID>.jsonl`（どのファイルかは `~/.codex/state_*.sqlite` で調べます） |
+| Antigravity | `~/.gemini/antigravity-cli/` の `conversations/<ID>.db`（と `-wal`・`-shm`）、`brain/<ID>`、`annotations/<ID>.pbtxt`、`implicit/<ID>` |
+
+認証ファイルや CLI の設定は写しません（今までどおり、認証ストアから配置します）。ホストの `~/.claude` などをコンテナにマウントすることもありません。
+
+**注意**
+
+- 同じ会話を、ホストと agentrun で同時に開かないでください。両方で進むと、上の「両方で進んでいたとき」になります。
+- 最初に開いたとき、Claude Code と Codex は `/workspace` を信頼するか聞くことがあります（agentrun の普通の起動と同じです）。「はい」で進めてください。
+- Antigravity は会話を「プロジェクト」（ふつうは `default-cli-project`）に紐づけていて、再開にはその設定ファイルが要ります。agentrun は、ホストの `~/.gemini/config/projects/*.json`（なければ既定のもの）を run のホームに置きます。
+- Slurm 版でも使えます。会話の写しと書き戻しは、`agentrun` を実行したマシン（ログインノード）のホームとの間で行います。
+
 ---
 
 [← 準備する（初回セットアップ）](setup.md) ・ [← 目次](../USER_MANUAL.md) ・ [ウィザードで操作する →](wizard.md)

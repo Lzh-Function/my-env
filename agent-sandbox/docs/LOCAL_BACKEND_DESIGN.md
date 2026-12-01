@@ -116,3 +116,14 @@ agent-sandbox/                    ← 旧 one-node-slurm-agents-capsule（旧名
 - **ローカルの結合試験**：本物の Apptainer で、疑似クラスタと同じ偽の CLI 入りのイメージを使い、対話・バッチ・再開・停止・監督セッション・グループチャットを通す。手元（この WSL）と CI の両方で動かす。
 - **実物**：手元で本物のイメージを作り、実際の 3 つの CLI を対話で起動して、伝言と相互監査まで確かめる。
 - **疑似クラスタ**：Slurm 版が変わらないこと（全試験）。
+
+## 9. ホストで直接使った会話（`agentrun resume --host`）
+
+ローカル版を使い始める前に、同じマシンで CLI を直接起動して話した会話も続けられるようにする。ホストの `~/.claude` などをコンテナにマウントすると、認証情報や CLI の設定まで見えてしまい、run ごとのホームという作りとも合わないので、マウントはしない。代わりに「写して、終わったら書き戻す」（`runtime/agentrun/host_sessions.py`）。
+
+- **取り込み**：会話を構成するファイルを session store（`.agent-runs/.sessions/KEY/`）の、そのエージェントが普段使う場所に写す。JSONL（Claude・Codex）の中の `"cwd"` は、リポジトリのホストのパスから `/workspace` に書き換える（Claude は加えて、フォルダ名をホストのパスから `-workspace` にする）。run を 1 つ作り（`日時_import-assist_エージェント`、`session.json` に `native_id`・`imported_from: host`）、以後は普通の再開と同じ経路で起動する。
+- **結び付き**：store の `host-link.json` に、エージェント、会話 ID、ファイルの対応（ホスト側・store 側）、前回同期したときの両側のダイジェストを持つ。同じ会話を再開した run は同じ store を使うので、どの run から再開しても同期する。
+- **同期**：起動前（`sync-in`）は、ホスト側だけ変わっていれば取り込む。終了後（`sync-out`、`_cleanup_interactive_session` の最後、最大 60 秒）は、store 側だけ変わっていれば書き戻す（`/workspace` をホストのパスに戻す）。両側とも変わっていたら、どちらも上書きせず `branched` にして、以後は同期しない。`--host ID` を再び指定すると、ホストの会話を新しい run として取り込み直す。
+- **Codex**：会話のファイル（rollout）の場所は `~/.codex/state_*.sqlite` の `threads`（`cwd`・`rollout_path`）で調べ、store では同じ相対パスに置く。
+- **Antigravity**：会話の一覧は `conversation_summaries.db` の `workspace_uris`（`file://` の URI の JSON）で絞る。会話は `conversations/<ID>.db`（SQLite。`-wal`・`-shm` があれば一緒に、なければ相手側でも消す）、`brain/<ID>`、`annotations/<ID>.pbtxt`、`implicit/<ID>`。agy は会話を `default-cli-project` などのプロジェクトに紐づけ、再開時に `~/.gemini/config/projects/<ID>.json` を読むので、run のホームにはホストのその設定（なければ既定のもの）を置く（`stage_agy_projects`。agentrun 自身が作った会話も同じプロジェクトに紐づくので、その再開にも効く）。
+- **試験**：`tests/test_host_sessions.py`（3 つのエージェントの取り込み・書き戻し・取り込み直し・衝突・ランチャーとの連携）。実物の claude・codex・agy で、ホストの会話をコンテナで続け、書き戻した会話をホストの CLI で続けられることを確かめた。

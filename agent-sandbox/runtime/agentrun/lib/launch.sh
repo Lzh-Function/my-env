@@ -274,6 +274,15 @@ run_interactive_session() {
             _post_step_end "$step_rc"
             [ "$step_rc" -eq 0 ] || \
                 printf 'セッションの終了記録を完了できませんでした。保存済みの会話はresume時に再検出します（詳細: %s）。\n' "$run_dir/live/post_exit.log" >&2
+            # A conversation continued from the host's own copy goes back there (agentrun resume --host).
+            if python3 "$ROOT_DIR/runtime/agentrun/host_sessions.py" linked "$run_dir" 2>/dev/null 200>&-; then
+                _post_step_begin "ホストの会話に書き戻しています（最大 60 秒）"
+                step_rc=0
+                { timeout --kill-after=2s 60s python3 "$ROOT_DIR/runtime/agentrun/host_sessions.py" sync-out "$run_dir" 200>&-; } \
+                    2>>"$run_dir/live/post_exit.log" || step_rc=$?
+                _post_step_end "$step_rc"
+                tail -n 3 "$run_dir/live/post_exit.log" 2>/dev/null | grep -E '書き戻しました|上書きはしません|同期しません' >&2 || true
+            fi
             # Archiving must not hold the repository lock after the agent exits.
             exec 200>&-
             history_rc=0
@@ -542,7 +551,7 @@ resume_summary() {
 }
 
 command_resume() {
-    local target="" list=0 preview=0 source fields run_dir mode status=0
+    local target="" list=0 preview=0 source fields run_dir mode status=0 host=0 host_id=""
     local RESUME_FRESH_CONFIG=0 DEFAULT_GH_ENV_FILE="$DEFAULT_GH_ENV_FILE"
     local _RESUME_DEFAULT_GH_ENV_FILE="$DEFAULT_GH_ENV_FILE"
     local -A RESUME_ENV_INPUT=()
@@ -554,6 +563,9 @@ command_resume() {
             --list) list=1; shift ;;
             --preview) preview=1; shift ;;
             --fresh-config) RESUME_FRESH_CONFIG=1; shift ;;
+            --host)
+                host=1; shift
+                if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; then host_id="$1"; shift; fi ;;
             --time|--mem|--cpus|--bind|--partition|--gpus|--repo|--goal|--secrets-file|--overlap)
                 [ "$#" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; return 2; }
                 overrides+=("$1" "$2"); shift 2 ;;
@@ -566,11 +578,22 @@ command_resume() {
     done
     if [ "$list" -eq 1 ]; then
         [ -z "$target" ] && [ "$preview" -eq 0 ] || { printf '--list は単独で指定してください\n' >&2; return 2; }
-        session_tool list "$PWD/.agent-runs"
-        return $?
+        session_tool list "$PWD/.agent-runs" || status=$?
+        local host_lines
+        host_lines="$(host_tool list "$PWD" 2>/dev/null)" || host_lines=""
+        if [ -n "$host_lines" ]; then
+            printf '\nホストで直接使った会話（agentrun resume --host ID で、ホストと同期したまま続けられます）:\n'
+            printf '%s\n' "$host_lines" | awk -F '\t' '{printf "%s  %s  %s  %s\n", $1, $2, $3, $4}'
+        fi
+        return "$status"
     fi
-    if [ -n "$target" ]; then source="$(session_tool resolve "$PWD/.agent-runs" "$target")" || return $?
+    if [ "$host" -eq 1 ]; then
+        [ -z "$target" ] || { printf -- '--host と run の指定は同時に使えません\n' >&2; return 2; }
+        source="$(pick_host_conversation "$host_id")" || return $?
+    elif [ -n "$target" ]; then source="$(session_tool resolve "$PWD/.agent-runs" "$target")" || return $?
     else source="$(session_tool pick "$PWD/.agent-runs")" || return $?; fi
+    # A conversation linked to the host's own copy takes what the host added since (agentrun resume --host).
+    if host_tool linked "$source" 2>/dev/null; then host_tool sync-in "$source" || return $?; fi
     if [ "$preview" -eq 1 ]; then session_tool preview "$source"; return $?; fi
     # An overseer conversation resumes as one (with its reader service), from wherever it is resumed.
     if overseer_tool is-overseer "$source"; then OVERSEER=1; fi

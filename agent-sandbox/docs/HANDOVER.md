@@ -103,7 +103,7 @@
 
 ```bash
 python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 453 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 460 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
@@ -133,6 +133,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
+| `v1.0.0` の次（ブランチ `local-backend`）、ホストの会話 | **ホストで直接使った会話を agentrun で続ける**（`agentrun resume --host [ID]`、`runtime/agentrun/host_sessions.py`、wizard の再開の一覧の最後）。ホストの `~/.claude`・`~/.codex`・`~/.gemini/antigravity-cli` にある、このリポジトリの会話を session store に写し（作業フォルダを `/workspace` に書き換え）、起動前にホストだけの進みを取り込み、終了後に agentrun だけの進みを書き戻す。両方進んだら上書きせず分岐（`host-link.json` の `branched`）。3 つとも実際の CLI で往復を確かめた。あわせて、agy の再開に要る `~/.gemini/config/projects/*.json` を run のホームに置くようにした（ないと「Invalid Project」）。[sessions.md](manual/sessions.md#host-conversations) |
 | `v1.0.0` の次（ブランチ `local-backend`） | **ローカル版、core と backend の分離、改名**。Slurm のないマシンで直接起動するローカル版（`runtime/backends/local/`）を足し、起動の部分を backend として分けた（`runtime/backends/slurm/` に `srun`・`sbatch`・確保ジョブ・`--overlap`・その wizard の手順）。core（`runtime/agentrun/`、入口 `agentrun` と `lib/*.sh`）は Slurm の命令を使わない。起動方法は `AGENTRUN_BACKEND`、`agentrun backend`、`sbatch` の有無の順で決まり、クラスタでは何もしなくても Slurm 版。`agentrun stop` を新設。フォルダを `one-node-slurm-agents-capsule` から `agent-sandbox` に改名し、乗り換えは `tools/migrate-from-v1.sh`（旧名は新しいフォルダへのリンク）。[LOCAL_BACKEND_DESIGN.md](LOCAL_BACKEND_DESIGN.md)・[MIGRATION_FROM_V1.md](MIGRATION_FROM_V1.md) |
 | `8d18877` の次 | **グループチャットと、その部品**。拡張 `agent-groupchat`（`agentrun group`）で、ユーザーと 3 つの監督セッションが話し合う。司会は確保ジョブの step、各モデルは tmux の窓の対話セッションで、発言は受信箱の種類 `group` で届け、返答は会話の記録から読む。本体には汎用の部品を足した：拡張のコマンド（`commands`。`agentrun NAME` と wizard の「拡張の機能」）、`agentrun send --wait`（`overseer.wait_reply`）、`AGENTRUN_RUN_DIR_FILE`、監督セッションの印の `group`（伝言を送れない）、監督セッションはリポジトリのロックを取らない（同時に複数動かせる）、再開した対話セッションは起動直後から入力待ちとして扱う。あわせて利用マニュアルを `docs/manual/` の 11 の章に分け、`USER_MANUAL.md` を入口（やりたいことから探す表）にし、README を概要だけにした。[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md) |
 | `1de95ae`・`8d18877` | **セッションへの伝言**。実行中のセッションの受信箱（`live/inbox/`）に伝言を置き、作業中はフック（`session_log.py`）が、入力待ちの対話セッションには端末の中継（`terminal-session.py`）が届ける。送り手はユーザー（`agentrun send`、wizard）、監督セッション（`agentrun-sessions send`。ユーザーの直前の発言からの引用を照合し、頼まれたときしか送れない。`sent --wait` で返答を集める）、procwatch（対話セッションで、起動したプロセスの終了を知らせる。引き継ぎ文書にあった「プロセスの終了でエージェントを起こす」）。中継は人の入力が 60 秒なく、書きかけの文がない（キーの数と画面の両方で確かめる）ときだけ貼り付ける。[SESSION_MESSAGES_DESIGN.md](SESSION_MESSAGES_DESIGN.md)、[USER_MANUAL.md の伝言の節](manual/overseer.md#messages) |
@@ -158,6 +159,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | --- | --- |
 | `runtime/agentrun/agentrun` | 入口（bash）。起動方法（backend）を選び、core の `lib/*.sh` と backend の `backend.sh` を読み込んで各コマンドへ振り分ける |
 | `runtime/agentrun/lib/` | core の bash（`basics`・`container`・`checks`・`launch`・`commands`）。Slurm の命令は使わない（`tests/test_backend_boundary.py`） |
+| `runtime/agentrun/host_sessions.py` | ホストで直接使った会話の一覧・取り込み・同期（`sync-in` は起動前、`sync-out` は終了後に `lib/launch.sh` から呼ぶ） |
 | `runtime/agentrun/backend.py` | 起動方法の選択（`AGENTRUN_BACKEND`、`agentrun backend`、`sbatch` の有無）と、backend の Python の読み込み |
 | `runtime/backends/` | 起動方法ごとの部品。境界と関数の一覧は [runtime/backends/README.md](../runtime/backends/README.md) |
 | `runtime/backends/slurm/` | `srun`・`sbatch`・確保ジョブ（`hold.py`）・`--overlap`（`overlap.py`）・`srun` の見張り（`interactive-runner.py`）・キューへの問い合わせ・wizard の起動先の手順 |

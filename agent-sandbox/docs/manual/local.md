@@ -53,6 +53,7 @@ agentrun backend auto     # 固定をやめる（自動に戻す）
 | `--gpus N` | N が 1 以上なら GPU を見せます（[GPU を使う](#gpu-を使う)） |
 | 確保ジョブ（`agentrun hold`）・`--overlap` | ありません。このマシンでは、セッションをいくつでも並べて起動できます |
 | 再開（`agentrun resume`）・テンプレート | 同じです。Slurm 版で作った run やテンプレートも、ローカル版で使えます |
+| これまでホストで直接使った会話 | `agentrun resume --host` で、ホストと同期したまま続けられます（[ホストで直接使った会話を続ける](sessions.md#host-conversations)） |
 | 監督セッション | 共有フォルダを設定していなければ `~/.agentrun/shared` を使います（設定なしで使えます。`agentrun shared set` で変えられます） |
 | [グループチャット](overseer.md#group-chat) | 確保ジョブを使わず、このマシンで 3 つのセッションと司会を動かします |
 | wizard | 「どこで起動しますか？」とパーティション、資源の上限を尋ねません |

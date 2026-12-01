@@ -22,6 +22,7 @@ Usage:
                                                   # interactive sessions resumed with their settings, one tmux window each
   agentrun experiment|campaign [options] PROMPT  # prepare, or batch with --submit
   agentrun resume [RUN_ID|RUN_DIR] [run options] [--no-binds] [--fresh-config] [--overlap JOBID]
+  agentrun resume --host [ID] [run options]   # continue a conversation had with claude/codex/agy directly in this repo, kept in step with it
   agentrun resume --list
   agentrun resume RUN_ID --preview
   agentrun history [RUN_ID|RUN_DIR] [--watch]  # export now, or recover a host-side batch collector

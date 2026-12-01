@@ -452,9 +452,12 @@ wizard_step() {
             AGENT="$choice" ;;
         session)
             local choices
-            choices="$(session_tool choices "$PWD/.agent-runs")" || return $?
+            local host_entry='＋ ホストの claude・codex・agy で直接使った会話から選ぶ（ホストと同期したまま続ける）'
+            choices="$(session_tool choices "$PWD/.agent-runs" 2>/dev/null)" || choices=''
             local -a options values
-            mapfile -t options <<< "$choices"
+            [ -z "$choices" ] || mapfile -t options <<< "$choices"
+            if [ -n "$(host_tool list "$PWD" 2>/dev/null | head -1)" ]; then options+=("$host_entry")
+            elif [ -z "$choices" ]; then session_tool choices "$PWD/.agent-runs" >/dev/null || return $?; fi
             default="${selected%% *}"
             if [ -n "$default" ]; then
                 local -a ordered=()
@@ -463,6 +466,10 @@ wizard_step() {
                 options=("${ordered[@]}")
             fi
             choice="$(wizard_select '再開する run を選択（run ID / agent / 最後の発言）' "${options[@]}")" || return $?
+            if [ "$choice" = "$host_entry" ]; then
+                source="$(pick_host_conversation)" || return $?
+                choice="$(basename "$source")"
+            fi
             source="$(session_tool resolve "$PWD/.agent-runs" "${choice%% *}")" || return $?
             fields="$(session_tool fields "$source")" || return $?
             mapfile -t values <<< "$fields"

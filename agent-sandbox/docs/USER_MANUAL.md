@@ -37,6 +37,7 @@ Slurm のない 1 台のマシン（家の WSL など）でも、同じように
 | ノードを押さえて、複数のセッションを並べる | `agentrun hold start` | [確保ジョブ](manual/sessions.md#hold) |
 | 動いているジョブの中でもう 1 つ起動する | `agentrun assist --overlap JOBID` | [ジョブに重ねて起動する](manual/sessions.md#overlap) |
 | 前の会話の続きから始める | `agentrun resume` | [セッションの再開](manual/sessions.md#セッションの再開と入力補完) |
+| ホストで直接 claude・codex・agy と話した会話を続ける | `agentrun resume --host` | [ホストで直接使った会話を続ける](manual/sessions.md#host-conversations) |
 | 同じ設定で何度も起動する | `agentrun template` | [起動設定のテンプレート](manual/sessions.md#起動設定のテンプレート) |
 | 今動いているものを見る | `agentrun ps` | [状態・ログ・成果物の確認](manual/outputs.md#状態ログ成果物の確認) |
 | 全プロジェクトの進み具合を聞く | `agentrun overseer` | [監督セッション](manual/overseer.md#overseer) |

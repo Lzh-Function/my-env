@@ -60,6 +60,23 @@ codex_config_source() {
     fi
 }
 
+# agy files every conversation under a project (default-cli-project unless the person made others)
+# and reads ~/.gemini/config/projects/<id>.json when it resumes one. A run's home starts empty, so a
+# resumed conversation (agentrun's own or one taken from the host) would open as "Invalid Project".
+# The host's project files are copied (names and resources, no credentials); the default is written
+# as agy itself writes it on first start.
+stage_agy_projects() {
+    local run_dir="$1" target="$1/home/.gemini/config/projects" file
+    mkdir -p "$target"
+    for file in "$HOME/.gemini/config/projects/"*.json; do
+        [ -f "$file" ] || continue
+        [ -e "$target/$(basename "$file")" ] || cp "$file" "$target/"
+    done
+    [ -e "$target/default-cli-project.json" ] || printf '%s\n' \
+        '{' '  "id":  "default-cli-project",' '  "name":  "CLI Project",' '  "projectResources":  {}' '}' \
+        > "$target/default-cli-project.json"
+}
+
 link_codex_shared_assets() {
     local run_dir="$1"
     local skill skill_name
@@ -343,6 +360,28 @@ session_tool() {
         return 2
     }
     python3 "$ROOT_DIR/runtime/agentrun/sessions.py" "$@"
+}
+
+# Conversations had with the CLIs directly on this machine: list, import, keep in step (host_sessions.py).
+host_tool() {
+    python3 "$ROOT_DIR/runtime/agentrun/host_sessions.py" "$@"
+}
+
+# The run to resume for a host conversation in this repository: chosen from a list, or by ID.
+pick_host_conversation() {
+    local wanted="${1:-}" lines choice
+    if [ -z "$wanted" ]; then
+        lines="$(host_tool list "$PWD")" || return $?
+        if [ -z "$lines" ]; then
+            printf 'このリポジトリ（%s）で、ホストの claude・codex・agy を直接使った会話はありません\n' "$PWD" >&2
+            return 2
+        fi
+        local -a options=()
+        mapfile -t options < <(printf '%s\n' "$lines" | awk -F '\t' '{printf "%s  %s  %s  %s\n", $1, $2, $3, $4}')
+        choice="$(WIZARD_UI="${WIZARD_UI:-plain}" wizard_select 'ホストで直接使った会話から、agentrun で続けるものを選択（ID / エージェント / 最終更新 / 最初の依頼）' "${options[@]}")" || return $?
+        wanted="${choice%% *}"
+    fi
+    host_tool import "$PWD" "$PWD/.agent-runs" "$wanted"
 }
 
 history_tool() {
@@ -734,6 +773,7 @@ write_plan() {
         # and /mcp edits mcp_config.json, so both are copies rather than file mounts.
         cp "$run_dir/container_config/settings.json" "$run_dir/home/.gemini/antigravity-cli/settings.json"
         cp "$run_dir/container_config/mcp_config.json" "$run_dir/home/.gemini/config/mcp_config.json"
+        stage_agy_projects "$run_dir"
     fi
     if [ -n "${RESUME_SOURCE:-}" ] && [ "${RESUME_FRESH_CONFIG:-0}" -ne 1 ]; then
         settings_tool restore "$RESUME_SOURCE" "$run_dir" || return $?

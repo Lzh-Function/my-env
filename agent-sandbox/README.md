@@ -14,7 +14,7 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 | 対話セッション | 計算ノードのコンテナの中で、画面で指示しながら作業させる | [セッションを起動する](docs/manual/sessions.md) |
 | バッチ実行 | 指示を渡して任せ、報告書などの成果物を残させる | [バッチで実行する](docs/manual/sessions.md#バッチで実行する) |
 | 確保ジョブ | ノードを押さえ、その中で複数のセッションを独立に動かす | [確保ジョブ](docs/manual/sessions.md#hold) |
-| 再開 | 前の会話の続きから、同じ設定で起動し直す | [セッションを再開する](docs/manual/sessions.md#セッションを再開する) |
+| 再開 | 前の会話の続きから、同じ設定で起動し直す。ホストで直接 claude・codex・agy と話した会話も、ホストと同期したまま続けられる（`--host`） | [セッションを再開する](docs/manual/sessions.md#セッションを再開する) |
 | ウィザード | 質問に答えながら起動・操作する（`agentrun wizard`） | [ウィザードで操作する](docs/manual/wizard.md) |
 | 監督セッション | 全プロジェクトのセッションの記録を読んで、進み具合などに答える | [監督セッション](docs/manual/overseer.md#overseer) |
 | 伝言 | 動いているセッションに外から一言伝える（`agentrun send`） | [伝言を送る](docs/manual/overseer.md#messages) |

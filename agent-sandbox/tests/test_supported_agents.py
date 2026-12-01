@@ -264,6 +264,9 @@ class SupportedAgentTests(unittest.TestCase):
                                       shlex.split(command.splitlines()[-1])[-1])
                         store = run.parent / ".sessions" / run.name / ".gemini/antigravity-cli/cache"
                         self.assertTrue(json.loads((store / "onboarding.json").read_text())["onboardingComplete"])
+                        # agy resumes a conversation only when its project file is there ("Invalid Project").
+                        project = json.loads((home / "config/projects/default-cli-project.json").read_text())
+                        self.assertEqual(project["id"], "default-cli-project")
 
     def test_unknown_names_fail_before_creating_runs_or_resetting_auth(self):
         for agent in (*UNKNOWN_AGENTS, "unknown"):

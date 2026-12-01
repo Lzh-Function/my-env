@@ -44,6 +44,7 @@ agentrun experiment|campaign [options] PROMPT
 agentrun wizard [options] [PROMPT]
 agentrun resume [RUN_ID|RUN_DIR] [起動オプション] [--no-binds] [--fresh-config] [--overlap JOBID]
 agentrun resume --list
+agentrun resume --host [ID] [起動オプション]   # ホストで直接使った会話を、ホストと同期したまま続ける
 agentrun resume RUN_ID --preview
 agentrun smoke-test [--agent NAME] [--submit]
 agentrun init-goal
