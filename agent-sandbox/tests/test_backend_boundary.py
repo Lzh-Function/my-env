@@ -71,6 +71,22 @@ class BoundaryTests(unittest.TestCase):
         self.assertIn("backends/slurm/hold.py", result.stdout)
         self.assertIn("backends/slurm/overlap.py", result.stdout)
 
+    def test_every_file_the_launcher_sources_is_in_git(self):
+        inside = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+        if inside.returncode:
+            self.skipTest("not a git checkout (the Docker cluster copies files without .git)")
+        sources = [CORE / "agentrun", *sorted(BACKENDS.glob("*/backend.sh"))]
+        wanted = set()
+        for path in sources:
+            for match in re.finditer(r'source "\$ROOT_DIR/([^"$]+)"', path.read_text()):
+                wanted.add(match.group(1))
+        for backend in ("slurm", "local"):
+            wanted.add(f"runtime/backends/{backend}/backend.sh")
+        self.assertTrue(any(name.startswith("runtime/agentrun/lib/") for name in wanted), wanted)
+        for name in sorted(wanted):
+            tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--error-unmatch", name], capture_output=True)
+            self.assertEqual(tracked.returncode, 0, f"{name} is not tracked by git (an ignore rule?)")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 # ローカル版と、共通部分の分離の設計
 
-状態：設計。作成日：2026-12-02。対象：`my-env/agent-sandbox`（旧 `one-node-slurm-agents-capsule`）、`agent-groupchat`、`agent-procwatch`。基準：タグ `v1.0.0`。
+状態：実装済み（GPU と実際のクラスタでの確認は未実施）。作成日：2026-12-02。対象：`my-env/agent-sandbox`（旧 `one-node-slurm-agents-capsule`）、`agent-groupchat`、`agent-procwatch`。基準：タグ `v1.0.0`。
 
 agentrun を、Slurm のない 1 台のマシン（家の WSL など）でも使えるようにします。コンテナの中のエージェントから見えるもの（`/workspace`・`/runs`、フック、共通の指示、伝言、相互監査）は変えず、コンテナを起動する部分だけを差し替えます。そのあと、Slurm にも 1 台のマシンにも依存しない共通部分（core）と、起動の部分（backend）を分けます。
 

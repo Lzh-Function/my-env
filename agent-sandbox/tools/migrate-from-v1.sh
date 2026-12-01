@@ -120,6 +120,14 @@ else
     fi
     rm -rf -- "$OLD"
     relink_old_name
+    for rel in "${moves[@]+"${moves[@]}"}"; do
+        case "$rel" in
+            .agent-runs/*)
+                say "注意: このフォルダの中で起動した run（.agent-runs）を移しました。会話履歴の保存先の名前はフォルダの場所から作るので、"
+                say "      これらの run を書き出し直すと、Obsidian などに別のノートとしてもう 1 つできます（今あるノートはそのまま使えます）。"
+                break ;;
+        esac
+    done
 fi
 
 step "コマンドの登録（~/.local/bin/agentrun）"

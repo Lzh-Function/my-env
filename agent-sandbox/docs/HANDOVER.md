@@ -29,7 +29,7 @@
 
 確保ジョブ（`agentrun hold`）は Docker の疑似クラスタと CI でしか動かしていません。実際のクラスタで次の点を確かめてください。コンテナの中からは Slurm のコマンドを使えないので、ほとんどの項目はユーザーにログインノードで実行してもらい、結果を貼ってもらいます。
 
-1. **ステップから GPU が見えるか（いちばん怪しい点）**：確保ジョブの中のセッションは `srun --jobid=<確保ジョブ> --overlap` のステップとして起動します。このとき `--gres` を指定していません（`agentrun` の `interactive_srun_args`、`hold.py` の `dispatch`）。Slurm の版や cgroup の設定（`ConstrainDevices`）によっては、ステップから GPU が見えないことがあります。
+1. **ステップから GPU が見えるか（いちばん怪しい点）**：確保ジョブの中のセッションは `srun --jobid=<確保ジョブ> --overlap` のステップとして起動します。このとき `--gres` を指定していません（`runtime/backends/slurm/backend.sh` の `interactive_srun_args`、`hold.py` の `dispatch`）。Slurm の版や cgroup の設定（`ConstrainDevices`）によっては、ステップから GPU が見えないことがあります。
    - 開発担当のセッションが GPU のあるパーティションの確保ジョブで動いているなら、**自分のセッションで `nvidia-smi` を実行すれば、対話のステップについてはその場で確かめられます**（実行前に `cat /runs/capsule.yaml` で `hold_job:` を見て、確保ジョブの中にいることを確かめます）。
    - バッチ（`--submit`）のステップは、ユーザーに `agentrun assist --submit --repo <別の作業ツリー> "nvidia-smi の出力を report.md に書いて"` などで確かめてもらいます。
    - 見えなければ、ステップにも `--gres=gpu:<GPU数>` を渡すように直します（どちらも `--overlap` 付きなので、確保ジョブの GPU を共有したまま使えます）。
@@ -103,7 +103,7 @@
 
 ```bash
 python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 438 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 453 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
@@ -133,6 +133,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
+| `v1.0.0` の次（ブランチ `local-backend`） | **ローカル版、core と backend の分離、改名**。Slurm のないマシンで直接起動するローカル版（`runtime/backends/local/`）を足し、起動の部分を backend として分けた（`runtime/backends/slurm/` に `srun`・`sbatch`・確保ジョブ・`--overlap`・その wizard の手順）。core（`runtime/agentrun/`、入口 `agentrun` と `lib/*.sh`）は Slurm の命令を使わない。起動方法は `AGENTRUN_BACKEND`、`agentrun backend`、`sbatch` の有無の順で決まり、クラスタでは何もしなくても Slurm 版。`agentrun stop` を新設。フォルダを `one-node-slurm-agents-capsule` から `agent-sandbox` に改名し、乗り換えは `tools/migrate-from-v1.sh`（旧名は新しいフォルダへのリンク）。[LOCAL_BACKEND_DESIGN.md](LOCAL_BACKEND_DESIGN.md)・[MIGRATION_FROM_V1.md](MIGRATION_FROM_V1.md) |
 | `8d18877` の次 | **グループチャットと、その部品**。拡張 `agent-groupchat`（`agentrun group`）で、ユーザーと 3 つの監督セッションが話し合う。司会は確保ジョブの step、各モデルは tmux の窓の対話セッションで、発言は受信箱の種類 `group` で届け、返答は会話の記録から読む。本体には汎用の部品を足した：拡張のコマンド（`commands`。`agentrun NAME` と wizard の「拡張の機能」）、`agentrun send --wait`（`overseer.wait_reply`）、`AGENTRUN_RUN_DIR_FILE`、監督セッションの印の `group`（伝言を送れない）、監督セッションはリポジトリのロックを取らない（同時に複数動かせる）、再開した対話セッションは起動直後から入力待ちとして扱う。あわせて利用マニュアルを `docs/manual/` の 11 の章に分け、`USER_MANUAL.md` を入口（やりたいことから探す表）にし、README を概要だけにした。[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md) |
 | `1de95ae`・`8d18877` | **セッションへの伝言**。実行中のセッションの受信箱（`live/inbox/`）に伝言を置き、作業中はフック（`session_log.py`）が、入力待ちの対話セッションには端末の中継（`terminal-session.py`）が届ける。送り手はユーザー（`agentrun send`、wizard）、監督セッション（`agentrun-sessions send`。ユーザーの直前の発言からの引用を照合し、頼まれたときしか送れない。`sent --wait` で返答を集める）、procwatch（対話セッションで、起動したプロセスの終了を知らせる。引き継ぎ文書にあった「プロセスの終了でエージェントを起こす」）。中継は人の入力が 60 秒なく、書きかけの文がない（キーの数と画面の両方で確かめる）ときだけ貼り付ける。[SESSION_MESSAGES_DESIGN.md](SESSION_MESSAGES_DESIGN.md)、[USER_MANUAL.md の伝言の節](manual/overseer.md#messages) |
 | `2a095e5`〜 | **整理と高速化（機能は変えていない）**。起動 1 回で立ち上げる Python を減らした（dry-run 8→3、起動の準備 11→7。生成するスクリプトは 1 バイトも変わらないことを確かめた）。wizard の run メニュー、再開時の設定の読み込み、`doctor` の FUSE の確認、会話の書き出し（`export-md`）、監督セッションの読み出し、ファイル変更のフックも、同じ処理の繰り返しを減らした。3 つのエージェントのフック定義の検証・同期を 1 つの実装にまとめ、`validate`・`verify-run`・`doctor` の `[OK]`/`[FAIL]` の行も 1 つの関数で出す（出力は壊れた設定を含めて変更前と一致）。ホスト側の Python で何度も書かれていた Slurm への問い合わせ・起動の登録・ファイルの書き換えなどを `common_util.py` に集めた（古い名前でも import できる）。同じ内容だった `agents/codex/config.assist.toml`・`config.experiment.toml` を消した（置けば今までどおりそのモードで使う）。`tests/run_parallel.py` でテストを 1 件ずつ並列に回す（約 6 分→約 1 分）。`profiles/*.yaml` を実際の既定値（experiment・campaign は 8 時間）に合わせ、`git_push` の禁止を消した（テストで一致を確かめる）。 |
@@ -155,21 +156,27 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | ファイル | 役割 |
 | --- | --- |
-| `runtime/agentrun/agentrun` | 本体（bash）。引数の解釈、srun や sbatch での起動、各コマンドの入口 |
-| `runtime/agentrun/hold.py` | 確保ジョブ（作成、選択、キュー、ディスパッチャ、状態の表示、停止） |
-| `runtime/agentrun/overlap.py` | 実行中のジョブに重ねて起動する `--overlap` |
+| `runtime/agentrun/agentrun` | 入口（bash）。起動方法（backend）を選び、core の `lib/*.sh` と backend の `backend.sh` を読み込んで各コマンドへ振り分ける |
+| `runtime/agentrun/lib/` | core の bash（`basics`・`container`・`checks`・`launch`・`commands`）。Slurm の命令は使わない（`tests/test_backend_boundary.py`） |
+| `runtime/agentrun/backend.py` | 起動方法の選択（`AGENTRUN_BACKEND`、`agentrun backend`、`sbatch` の有無）と、backend の Python の読み込み |
+| `runtime/backends/` | 起動方法ごとの部品。境界と関数の一覧は [runtime/backends/README.md](../runtime/backends/README.md) |
+| `runtime/backends/slurm/` | `srun`・`sbatch`・確保ジョブ（`hold.py`）・`--overlap`（`overlap.py`）・`srun` の見張り（`interactive-runner.py`）・キューへの問い合わせ・wizard の起動先の手順 |
+| `runtime/backends/local/` | このマシンでの起動（`local_session.py`：端末の中継、切り離したバッチ、`live/local_job.json`、停止）と、その `ps`・wizard |
+| `runtime/agentrun/hold.py`・`overlap.py`・`interactive-runner.py` | 移す前のパスを使うもの（実行中の確保ジョブ、拡張の import）のための入口。消さない |
 | `runtime/agentrun/extensions.py` | 拡張の登録・解除と、run ごとの組み込み（マウント、PATH、環境変数、各 CLI のフック設定、共通ルールの写し） |
 | `../agent-groupchat/` | 拡張。グループチャット（司会 `moderator.py`、起動と tmux `launch.py`、記録 `chat.py`）。`agentrun group` で動く |
 | `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ） |
 | `runtime/agentrun/overseer.py`、`overseer-client`、`overseer_guide.md` | 共有フォルダの設定とプロジェクトの一覧、監督セッションの読み出しサービス、コンテナの中の `agentrun-sessions`、監督セッションの指示 |
-| `runtime/agentrun/active.py` | `agentrun ps` |
+| `runtime/agentrun/active.py` | `agentrun ps`（一覧そのものは backend の `ps.py`） |
 | `runtime/agentrun/inbox.py` | セッションへの伝言の受信箱（置く・取る・整形）と `agentrun send`。ホスト・コンテナ・フックで共用 |
 | `runtime/agentrun/terminal-session.py`、`vendor/` | 対話セッションの端末の中継（Ctrl+Z の続行、入力待ちのセッションへの伝言の貼り付け）。画面を読む `pyte` と `wcwidth` を同梱 |
-| `runtime/agentrun/common_util.py` | ホスト側の Python が共有する小さな部品（Slurm への問い合わせ、起動の登録、ファイルの書き換え） |
+| `runtime/agentrun/common_util.py` | ホスト側の Python が共有する小さな部品（時間を区切った問い合わせ、起動の登録、ローカルの run の状態、ファイルの書き換え） |
 | `runtime/agentrun/history*.py`、`sessions.py`、`obsidian_note.py` | 会話履歴の回収、保存、一覧、書き出し |
 | `runtime/agentrun/review*.py`、`agent-review` | 相互監査（設計は [CROSS_AGENT_REVIEW_DESIGN.md](CROSS_AGENT_REVIEW_DESIGN.md)） |
 | `runtime/agentrun/wizard.sh`、`wizard_tools.sh` | ウィザード（起動までの流れと、その他の機能のメニュー） |
 | `runtime/apptainer/` | コンテナイメージの定義とビルド |
 | `common/`、`agents/`、`profiles/` | 全エージェント共通のルール、エージェントごとの設定、実行プロファイル |
 | `tests/slurm/docker/` | Docker の疑似クラスタによる結合テスト（`agent-groupchat` も `compose.yaml` の `additional_contexts` で取り込む） |
+| `tests/local/` | ローカル版の結合テスト（本物の Apptainer と偽の CLI 入りのイメージ。CI の `local-backend` ジョブ） |
+| `tools/migrate-from-v1.sh` | v1.0.0（旧名 `one-node-slurm-agents-capsule`）からの乗り換え |
 | `docs/USER_MANUAL.md`、`docs/manual/` | 利用マニュアルの入口と各章。機能を足したら該当する章と、入口の「やりたいことから探す」表を直す |

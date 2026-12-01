@@ -73,4 +73,5 @@ Slurm のない 1 台のマシン（家の WSL など）でも、同じように
 
 - [README](../README.md)：リポジトリの構成と概要
 - [HANDOVER.md](HANDOVER.md)：開発の引き継ぎ（開発する人向け）
+- [MIGRATION_FROM_V1.md](MIGRATION_FROM_V1.md)：v1.0.0（旧フォルダ名 `one-node-slurm-agents-capsule`）からの乗り換え
 - 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[ローカル版](LOCAL_BACKEND_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)
