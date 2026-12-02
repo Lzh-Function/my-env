@@ -309,7 +309,8 @@ def remove_environments(group: Group) -> None:
 
 
 def member_script(group: Group, agent: str, job: str, delay: int, resume_run: Path | None) -> Path:
-    command = shlex.quote(launcher())
+    # In this window itself: agentrun would otherwise open the session in a window of its own tmux session.
+    command = "AGENTRUN_TMUX=off " + shlex.quote(launcher())
     if resume_run is not None:
         start = f"_AGENTRUN_RESUME_CONFIRMED=1 {command} overseer resume {shlex.quote(resume_run.name)} --overlap {job}"
     else:

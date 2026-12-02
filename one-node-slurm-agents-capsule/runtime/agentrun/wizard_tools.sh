@@ -120,14 +120,16 @@ wizard_tools() {
     local dry='起動せずに、起動内容だけ確認する（dry-run）'
     local check='環境の点検と設定（doctor・validate・smoke-test など）'
     local extend='スキル・拡張の追加と目標ファイルの作成'
+    local tmux='tmux（セッションの窓に入る・tmux の窓で起動するかの設定）'
     local choice rc
     while :; do
         rc=0
-        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend" "$hold")" || rc=$?
+        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend" "$hold" "$tmux")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$ps") wizard_exec '実行中の agentrun' wizard_python active.py || rc=$? ;;
             "$hold") wizard_hold || rc=$? ;;
+            "$tmux") wizard_tmux || rc=$?; [ "$WIZARD_DONE" -eq 0 ] || return "$rc" ;;
             "$runs") wizard_runs || rc=$? ;;
             "$history") wizard_history || rc=$? ;;
             "$templates") wizard_template_manage || rc=$?; WIZARD_TEMPLATE_CACHE='' ;;
@@ -139,6 +141,35 @@ wizard_tools() {
                 [ "$WIZARD_DONE" -eq 0 ] || return "$rc" ;;
             "$check") wizard_checks || rc=$? ;;
             "$extend") wizard_extend || rc=$? ;;
+        esac
+        wizard_menu_rc "$rc" || return $?
+    done
+}
+
+# ---------------------------------------------------------------------------
+# tmux: interactive sessions start in windows of the tmux session `agentrun`
+# ---------------------------------------------------------------------------
+
+wizard_tmux() {
+    local attach='tmux のセッション agentrun に入る（窓の一覧から選ぶには Ctrl-b w）'
+    local status='今の設定と、agentrun の tmux の窓を見る'
+    local on='対話セッションを tmux の窓で起動する（既定）'
+    local off='対話セッションを、起動した端末でそのまま動かす（v1.0.1 までの動き）'
+    local choice rc
+    while :; do
+        rc=0
+        choice="$(wizard_select 'tmux — どうしますか？' "$attach" "$status" "$on" "$off")" || rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+        case "$choice" in
+            "$attach")
+                # Entering tmux ends the wizard: the terminal becomes the tmux client.
+                trap - INT TERM
+                WIZARD_DONE=1
+                wizard_cli attach || rc=$?
+                return "$rc" ;;
+            "$status") wizard_exec 'tmux の設定と窓' wizard_cli tmux status || rc=$? ;;
+            "$on") wizard_exec 'tmux の窓で起動する' wizard_cli tmux on || rc=$? ;;
+            "$off") wizard_exec '起動した端末でそのまま動かす' wizard_cli tmux off || rc=$? ;;
         esac
         wizard_menu_rc "$rc" || return $?
     done

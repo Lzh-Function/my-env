@@ -209,7 +209,7 @@ class LaunchScriptTest(unittest.TestCase):
 
     def test_a_member_window_starts_an_overseer_with_the_group_settings(self):
         text = launch.member_script(self.group, "codex", "123", 3, None).read_text()
-        self.assertIn("/opt/agentrun/agentrun overseer --agent codex --overlap 123 --no-gh-broker", text)
+        self.assertIn("AGENTRUN_TMUX=off /opt/agentrun/agentrun overseer --agent codex --overlap 123 --no-gh-broker", text)
         self.assertIn(f"export AGENTRUN_GROUP={self.group.folder}", text)
         self.assertIn(f"export AGENTRUN_RUN_DIR_FILE={self.group.run_file('codex')}", text)
         self.assertIn("export AGENTRUN_INBOX_QUIET=2", text)
@@ -220,7 +220,7 @@ class LaunchScriptTest(unittest.TestCase):
     def test_a_resumed_member_continues_its_conversation(self):
         run = Path(self.temp.name) / "runs/assist_resume_1"
         text = launch.member_script(self.group, "claude", "9", 0, run).read_text()
-        self.assertIn("_AGENTRUN_RESUME_CONFIRMED=1 /opt/agentrun/agentrun overseer resume assist_resume_1 --overlap 9", text)
+        self.assertIn("_AGENTRUN_RESUME_CONFIRMED=1 AGENTRUN_TMUX=off /opt/agentrun/agentrun overseer resume assist_resume_1 --overlap 9", text)
 
     def test_the_moderator_runs_as_a_step_of_the_job(self):
         text = launch.moderator_script(self.group, "55").read_text()

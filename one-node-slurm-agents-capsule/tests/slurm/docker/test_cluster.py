@@ -20,6 +20,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# Interactive sessions start in place, as before v1.0.2; the tmux test turns windows on itself.
+os.environ["AGENTRUN_TMUX"] = "off"
+os.environ.pop("TMUX", None)
+os.environ.pop("TMUX_PANE", None)
+
 CAPSULE = Path("/shared/capsule")
 LAUNCHER = CAPSULE / "runtime/agentrun/agentrun"
 AGENTS = ("codex", "claude", "antigravity")
@@ -1313,17 +1318,58 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertEqual(len(holds), 1, holds)
         self.assertNotEqual(holds[0], old[0])
         self.assertIn("TimeLimit=00:08:00", command(["scontrol", "show", "job", holds[0]]).stdout)
-        windows = command(["tmux", "list-windows", "-t", "agentrun-resume", "-F", "#{window_name}"]).stdout.split()
-        self.assertEqual(windows, [window])
+        # v1.0.2: the windows join agentrun's tmux session, after its shell window.
+        windows = command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"]).stdout.split()
+        self.assertEqual(windows, ["shell", window])
         pane = self.wait(lambda: (lambda text: text if "RESUME_OK:codex:" in text else None)(
-            command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", f"agentrun-resume:{window}"]).stdout), 120)
+            command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", f"=agentrun:{window}"]).stdout), 120)
         self.assertIn("再開: " + cut.name, pane)
         resumed = (repo / ".agent-runs/latest").resolve()
         self.assertNotEqual(resumed, cut)
+        # The window resumed in itself, and says which run it shows (agentrun attach, agentrun ps).
+        self.assertEqual(command(["tmux", "show-options", "-wv", "-t", f"=agentrun:{window}",
+                                  "@agentrun_run"]).stdout.strip(), str(resumed))
         self.assertEqual((resumed / "live/slurm_job_id.txt").read_text().strip(), holds[0])
         # Run again: the session was resumed already, so nothing is left to resume.
         self.assertIn("再開する対話セッションはありません", self.cli(repo, "hold", "resume", "--yes", "--no-attach",
                                                                "--from", old[0]).stdout)
+
+    def test_an_interactive_session_starts_in_a_window_of_agentruns_tmux_session(self):
+        import re
+        import shlex
+        repo = self.repo("tmux-window")
+        self.options(repo, hold=True)  # the session runs until it is stopped
+        env = dict(os.environ, AGENTRUN_TMUX="on")  # the other tests start sessions in place
+        self.addCleanup(command, ["tmux", "kill-server"])
+        started = subprocess.run(["tmux", "new-session", "-d", "-s", "mine", "-x", "220", "-y", "50", "-c", str(repo)],
+                                 env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(started.returncode, 0, started.stderr)
+        launch = (f"{shlex.quote(str(LAUNCHER))} assist --agent codex --repo . --mem 512M --cpus 1 "
+                  "--time 00:03:00 --no-gh-broker")
+        command(["tmux", "send-keys", "-t", "=mine:0", launch, "Enter"])
+
+        def windows():
+            return command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_id} #{window_name}"]).stdout.split("\n")
+
+        listed = self.wait(lambda: (lambda lines: lines if len([l for l in lines if l]) == 2 else None)(windows()), 60)
+        window, name = listed[1].split(" ", 1)
+        self.assertEqual(name, re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.name}-codex")[:40])
+        self.wait(lambda: "AGENT_READY:codex:" in command(
+            ["tmux", "capture-pane", "-p", "-J", "-S", "-200", "-t", window]).stdout, 120)
+        run = (repo / ".agent-runs/latest").resolve()
+        self.assertEqual(command(["tmux", "show-options", "-wv", "-t", window, "@agentrun_run"]).stdout.strip(), str(run))
+        self.assertTrue((run / "home").exists())
+        self.assertIn("tmux の窓: agentrun:1", self.cli(repo, "ps").stdout)
+        job = (run / "live/slurm_job_id.txt").read_text().strip()
+        self.assertTrue(command(["squeue", "-h", "-j", job, "-o", "%T"]).stdout.strip())
+        # The shell it was typed in is free again; closing the session's window ends the session and its job,
+        # and the launcher still cleans up (the terminal is gone: messages go to live/post_exit.log).
+        command(["tmux", "kill-window", "-t", window])
+        self.wait(lambda: not (run / "home").exists(), 90)
+        self.wait(lambda: not command(["squeue", "-h", "-j", job, "-o", "%T"]).stdout.strip(), 90)
+        self.assertIn("一時 home を削除しています", (run / "live/post_exit.log").read_text())
+        self.wait(lambda: (run / "live/history_export.json").exists(), 60)
+        self.unlocked(repo)
 
     def test_group_chat_runs_three_overseers_and_a_moderator_in_a_hold_job(self):
         work = Path(tempfile.mkdtemp(prefix="group chat ", dir="/shared/work"))
@@ -1479,6 +1525,7 @@ SECONDS = {
     "test_interactive_completion_history_preview_and_resume_every_agent": 12,
     "test_overseer_reads_other_projects_through_its_service_on_the_compute_node": 12,
     "test_sessions_cut_off_by_a_hold_job_resume_in_a_new_one_in_tmux": 11,
+    "test_an_interactive_session_starts_in_a_window_of_agentruns_tmux_session": 12,
     "test_interactive_helpers_leave_terminal_quiet_after_exit": 11,
 }
 DEFAULT_SECONDS = 5

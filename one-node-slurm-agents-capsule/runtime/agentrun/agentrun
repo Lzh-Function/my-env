@@ -58,6 +58,8 @@ Usage:
   agentrun smoke-test [--agent NAME]
   agentrun init-goal
   agentrun ps [--scan DIR]                 # running agentrun sessions by Slurm job, with overlaps
+  agentrun attach [RUN_ID|RUN_DIR]         # enter agentrun's tmux session (or the window of that session)
+  agentrun tmux on|off|status              # start interactive sessions in tmux windows (default: on)
   agentrun send RUN... "TEXT" | --all | --project NAME  # message a running session (--list, --status, --wait SECONDS)
   agentrun status
   agentrun logs [--follow]
@@ -88,6 +90,8 @@ Options:
                       While a hold job (agentrun hold start) exists, interactive sessions
                       and --submit runs go into it by default
   --no-hold           start a separate Slurm job even when a hold job exists
+  --no-tmux           start this interactive session in this terminal, not in a window of
+                      agentrun's tmux session (also AGENTRUN_TMUX=off or agentrun tmux off)
   --bind SRC:DST[:OPTIONS]  extra bind mount (repeatable); OPTIONS: ro|rw
   --no-binds          clear inherited extra bind mounts
   --fresh-config      resume using repository CLI settings instead of saved preferences
@@ -2307,6 +2311,7 @@ parse_run_args() {
     OVERLAP_SUMMARY=""
     HOLD_JOB="" HOLD_FIELDS=""
     NO_HOLD=0
+    NO_TMUX=0
     TEMPLATE_NAME=""
     TEMPLATE_MODE=""
     EXTRA_BINDS=()
@@ -2337,6 +2342,7 @@ parse_run_args() {
                 [[ "$2" =~ ^[0-9]+$ ]] || { printf -- '--overlap requires a numeric Slurm job ID: %s\n' "$2" >&2; exit 2; }
                 OVERLAP_JOB="$2"; shift 2 ;;
             --no-hold) NO_HOLD=1; shift ;;
+            --no-tmux) NO_TMUX=1; shift ;;
             --bind) EXTRA_BINDS+=("$2"); shift 2 ;;
             --no-binds) EXTRA_BINDS=(); shift ;;
             --allow-fuse) ALLOW_FUSE=1; shift ;;
@@ -2559,8 +2565,69 @@ _post_step_end() {
     fi
 }
 
+tmux_tool() {
+    python3 "$ROOT_DIR/runtime/agentrun/tmux_windows.py" "$@"
+}
+
+# The lock run_interactive_session takes: the repository's, or an overseer's own (several may run).
+session_lock_file() {
+    if [ -f "$1/overseer.json" ]; then printf '%s/live/.session.lock' "$1"
+    else printf '%s/.agentrun.lock' "$2"; fi
+}
+
+# Whether this launch's session goes to a window of agentrun's tmux session (tmux_windows.py want).
+# A session that could not start (the lock is taken or is a link) starts here instead, where it
+# fails with the usual message and no window is left behind.
+session_window_wanted() {
+    local run_dir="$1" repo_abs="$2" lock
+    [ "${IN_TMUX_WINDOW:-0}" -eq 0 ] || return 1
+    lock="$(session_lock_file "$run_dir" "$repo_abs")"
+    [ ! -L "$lock" ] || return 1
+    if [ -e "$lock" ] && ! flock -n "$lock" true 2>/dev/null; then return 1; fi
+    local -a args=(want)
+    [ "${NO_TMUX:-0}" -eq 0 ] || args+=(--no-tmux)
+    tmux_tool "${args[@]}"
+}
+
+# The window's name: the repository's folder (or overseer) and the agent, like hold resume's windows.
+session_window_name() {
+    local run_dir="$1" repo_abs="$2" agent
+    agent="$(sed -n 's/^agent: //p' "$run_dir/capsule.yaml" 2>/dev/null | head -n 1)"
+    if [ -f "$run_dir/overseer.json" ]; then printf 'overseer-%s' "${agent:-agent}"
+    else printf '%s-%s' "$(basename "$repo_abs")" "${agent:-agent}"; fi
+}
+
+# In a tmux window: agentrun attach and agentrun ps find the run from the window's option (set
+# here on the host, never read from the run folder, which the container can write).
+mark_tmux_window() {
+    [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1 || return 0
+    if [ -n "${1:-}" ]; then
+        timeout 5s tmux set-option -w -t "$TMUX_PANE" @agentrun_run "$(readlink -f "$1")" >/dev/null 2>&1 200>&- || true
+    else
+        timeout 5s tmux set-option -wu -t "$TMUX_PANE" @agentrun_run >/dev/null 2>&1 200>&- || true
+    fi
+}
+
+# agentrun __window-session RUN_DIR REPO EXEC_SHA256 SRUN_ARGS...: the rest of a launch, in the
+# tmux window tmux_windows.py opened for it (the run folder and its scripts were made before).
+command_window_session() {
+    [ "$#" -ge 3 ] && [ -d "$1" ] && [[ "$3" =~ ^[0-9a-f]{64}$ ]] || { printf 'agentrun __window-session: 引数が不正です\n' >&2; return 2; }
+    local run_dir="$1" repo_abs="$2"
+    EXEC_SHA256="$3"
+    shift 3
+    IN_TMUX_WINDOW=1
+    run_interactive_session "$run_dir" "$repo_abs" "$@"
+}
+
 run_interactive_session() {
     local run_dir="$1" repo_abs="$2"; shift 2
+    if session_window_wanted "$run_dir" "$repo_abs"; then
+        local window_rc=0
+        tmux_tool session --run "$run_dir" --cwd "$PWD" --name "$(session_window_name "$run_dir" "$repo_abs")" -- \
+            "$ROOT_DIR/runtime/agentrun/agentrun" __window-session "$run_dir" "$repo_abs" "$EXEC_SHA256" "$@" || window_rc=$?
+        [ "$window_rc" -eq 3 ] || return "$window_rc"
+        printf 'この端末でそのまま起動します\n' >&2
+    fi
     local history_rc=0
     local terminal_fd="" terminal_state="" runner_pid="" session_started=0 agent_started=0 rc=0 cleanup_done=0
 
@@ -2624,12 +2691,19 @@ run_interactive_session() {
         # After the home: the view of the repository's runs folders, made when the session started.
         timeout --kill-after=1s 5s bash -c 'source "$1"; _agentrun_cleanup_views "$2"' bash "$ROOT_DIR/runtime/agentrun/process-cleanup.sh" "$run_dir" 200>&- || true
         exec 200>&-
+        mark_tmux_window
     }
 
     _stop_interactive_session() {
         local signal_status="$1" _stop_wait
         rc="$signal_status"
         trap '' HUP INT TERM
+        # A hang-up: the terminal is gone (a closed tmux window, a lost ssh connection). A message
+        # written to it would fail and end the clean-up early, before the home with the credentials
+        # is removed: the clean-up writes to the run's log instead.
+        if [ "$signal_status" -eq 129 ]; then
+            exec >>"$run_dir/live/post_exit.log" 2>&1 || exec >/dev/null 2>&1 || true
+        fi
         if [ -n "$runner_pid" ]; then
             kill -TERM "$runner_pid" 2>/dev/null || true
             # 監視processへの停止要求も無期限には待たない。
@@ -2656,6 +2730,7 @@ run_interactive_session() {
         exit 1
     fi
     terminal_state="$(stty -g <&"$terminal_fd")"
+    mark_tmux_window "$run_dir"
     copy_auth_credentials "$run_dir"
     # An overseer's workspace is a shared notes folder, not a repository with git work: several
     # overseers (a group chat, for one) may run at once, so each locks only its own run.
@@ -3025,7 +3100,7 @@ command_resume() {
             --time|--mem|--cpus|--bind|--partition|--gpus|--repo|--goal|--secrets-file|--overlap)
                 [ "$#" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; return 2; }
                 overrides+=("$1" "$2"); shift 2 ;;
-            --no-binds|--allow-fuse|--no-allow-fuse|--no-secrets|--no-gh-broker|--gh-broker|--no-hold)
+            --no-binds|--allow-fuse|--no-allow-fuse|--no-secrets|--no-gh-broker|--gh-broker|--no-hold|--no-tmux)
                 overrides+=("$1"); shift ;;
             --*) printf 'resume に知らないオプションです: %s\n' "$1" >&2; return 2 ;;
             *) [ -z "$target" ] || { printf '指定できる run は1件です\n' >&2; return 2; }
@@ -3395,6 +3470,13 @@ main() {
         open-run) command_open_run "$@" ;;
         verify-run) command_verify_run "$@" ;;
         auth) command_auth "$@" ;;
+        attach) tmux_tool attach "$@" ;;
+        tmux)
+            case "${1:-status}" in
+                on|off|status) tmux_tool "${1:-status}" ;;
+                *) printf 'agentrun tmux on|off|status\n' >&2; exit 2 ;;
+            esac ;;
+        __window-session) command_window_session "$@" ;;
         -h|--help|help) usage ;;
         *)
             # A command of a registered extension (agentrun-extension.json "commands").
@@ -3404,5 +3486,11 @@ main() {
             printf '知らないコマンドです: %s\n' "$command" >&2; usage; exit 2 ;;
     esac
 }
+
+# Set by the script of a tmux window that runs this launch: the session starts here, in the window.
+IN_TMUX_WINDOW="${_AGENTRUN_IN_WINDOW:-0}"
+[ "$IN_TMUX_WINDOW" = 1 ] || IN_TMUX_WINDOW=0
+unset _AGENTRUN_IN_WINDOW
+NO_TMUX=0
 
 [[ "${BASH_SOURCE[0]}" != "${0}" ]] || main "$@"

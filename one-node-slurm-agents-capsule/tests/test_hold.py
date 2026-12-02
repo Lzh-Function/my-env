@@ -382,15 +382,19 @@ class HoldResumeTests(HoldBase):
         launcher = fake / "runtime/agentrun/agentrun"
         launcher.parent.mkdir(parents=True)
         record = self.root / "windows.log"
-        launcher.write_text("#!/bin/bash\nprintf '%s|%s|%s|%s|%s\\n' \"$PWD\" \"$*\" \"${_AGENTRUN_RESUME_CONFIRMED:-}\" "
-                            "\"${AGENTRUN_MARK:-}\" \"${SLURM_JOB_ID:-none}\" >> " + shlex.quote(str(record)) + "\n")
+        launcher.write_text("#!/bin/bash\nprintf '%s|%s|%s|%s|%s|%s\\n' \"$PWD\" \"$*\" \"${_AGENTRUN_RESUME_CONFIRMED:-}\" "
+                            "\"${AGENTRUN_MARK:-}\" \"${SLURM_JOB_ID:-none}\" \"${_AGENTRUN_IN_WINDOW:-}\" >> " + shlex.quote(str(record)) + "\n")
         launcher.chmod(0o755)
         sockets = self.root / "tmux"
         sockets.mkdir()
         # The tmux server starts inside an old allocation; the windows must not keep its job.
         server_env = dict(self.env, TMUX_TMPDIR=str(sockets), SHELL="/bin/sh", SLURM_JOB_ID="1234")
         server_env.pop("TMUX", None)
-        subprocess.run(["tmux", "new-session", "-d", "-s", "mine"], env=server_env, check=True)
+        # In the test's folder: the session's login shell runs the system profile, which may write files there
+        # (Ubuntu's update-motd.sh runs `touch $HOME/...` unquoted; .hushlogin makes it skip).
+        (Path(self.env["HOME"]) / ".hushlogin").touch()
+        subprocess.run(["tmux", "new-session", "-d", "-s", "mine", "-c", str(self.root)], env=server_env, check=True,
+                       cwd=self.root)
         self.addCleanup(subprocess.run, ["tmux", "kill-server"], env=server_env, capture_output=True)
         env = dict(server_env, AGENTRUN_MARK="kept")
         env.pop("SLURM_JOB_ID")
@@ -405,7 +409,8 @@ class HoldResumeTests(HoldBase):
             self.assertEqual(hold.resume_all(yes=True, attach=False), 0)
         text = output.getvalue()
         self.assertIn("途中で切れた対話セッション 2 件", text)
-        self.assertIn("tmux attach -t agentrun-resume", text)
+        self.assertIn("tmux のセッション agentrun に 2 個の窓を作りました", text)
+        self.assertIn("tmux attach -t agentrun", text)
         self.assertIn("再開する対話セッションはありません", text)
         # The new hold job is like the old one, in the same place.
         args = json.loads(self.sbatch_log.read_text())
@@ -413,15 +418,30 @@ class HoldResumeTests(HoldBase):
         self.assertEqual(new_folder.parent, folder.parent)
         self.assertIn("#SBATCH --time=1-00:00:00\n", (new_folder / "hold.sbatch").read_text())
         self.assertIn(str(new_folder.resolve()), (Path(self.env["HOME"]) / ".agentrun/hold-folders.txt").read_text())
-        windows = subprocess.run(["tmux", "list-windows", "-t", "agentrun-resume", "-F", "#{window_name}"],
+        # v1.0.2: in agentrun's tmux session, after its shell window (where commands typed open windows).
+        windows = subprocess.run(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"],
                                  env=env, capture_output=True, text=True).stdout.split()
-        self.assertEqual(sorted(windows), ["other_repo-claude", "second_repo-codex"])
+        self.assertEqual(windows, ["shell", "second_repo-codex", "other_repo-claude"])
         deadline = time.time() + 15
         while time.time() < deadline and len(record.read_text().splitlines() if record.exists() else []) < 2:
             time.sleep(0.2)
         lines = sorted(record.read_text().splitlines())
-        self.assertEqual(lines, sorted([f"{self.root}|resume {cut.name} --overlap 7777|1|kept|none",
-                                        f"{self.root}|resume {late.name} --overlap 7777|1|kept|none"]))
+        # Each window resumes in itself (_AGENTRUN_IN_WINDOW), not in yet another window.
+        self.assertEqual(lines, sorted([f"{self.root}|resume {cut.name} --overlap 7777|1|kept|none|1",
+                                        f"{self.root}|resume {late.name} --overlap 7777|1|kept|none|1"]))
+        # When the session ends, the window waits for Enter and closes.
+        pane = subprocess.run(["tmux", "capture-pane", "-p", "-t", "=agentrun:second_repo-codex"], env=env,
+                              capture_output=True, text=True).stdout
+        self.assertIn("この窓のセッションは終わりました（exit=0）。Enter で窓を閉じます。", pane)
+        subprocess.run(["tmux", "send-keys", "-t", "=agentrun:second_repo-codex", "Enter"], env=env, check=True)
+        deadline = time.time() + 10
+        while time.time() < deadline and "second_repo-codex" in subprocess.run(
+                ["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"], env=env, capture_output=True,
+                text=True).stdout:
+            time.sleep(0.2)
+        self.assertNotIn("second_repo-codex", subprocess.run(
+            ["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"], env=env, capture_output=True,
+            text=True).stdout)
 
 
 class HoldWizardTests(HoldBase):

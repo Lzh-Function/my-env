@@ -640,6 +640,11 @@ class HoldResumeTrustTests(HoldBase):
         self.addCleanup(subprocess.run, ["tmux", "kill-server"], env=env, capture_output=True)
         self.set_jobs({HOLD: {"name": "agentrun-hold", "state": "RUNNING", "partition": "gpu",
                               "workdir": str(self.folder)}})
+        # From the test's folder: agentrun's tmux session starts its shell window here (a login shell, whose
+        # system profile may write files next to it: Ubuntu's update-motd.sh, skipped with .hushlogin).
+        (Path(self.env["HOME"]) / ".hushlogin").touch()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, Path(__file__).parent)
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(hold, "ROOT", fake), \
                 contextlib.redirect_stdout(io.StringIO()) as printed:
             self.assertEqual(hold.resume_all(yes=True, attach=False), 0)

@@ -3,6 +3,7 @@
 ログインノードで動いている agentrun（コミット `de3ffe2`）を、v1.0.1 に入れ替える手順です。チェックアウトのフォルダはそのままで、中身だけを入れ替えます。
 
 - v1.0.1 で直したことと、変わる動作は [RELEASE_v1.0.1.md](RELEASE_v1.0.1.md) にあります。
+- v1.0.2 に入れ替えるときも、手順は同じです（`git checkout v1.0.2`）。v1.0.2 では、加えて対話セッションが既定で tmux の窓で動きます。今までどおり打った端末で動かすなら、入れ替えたあとに `agentrun tmux off` を 1 回実行します（[RELEASE_v1.0.2.md](RELEASE_v1.0.2.md)）。
 - de3ffe2 から v1.0.0 までに増えた機能（監督セッション、伝言、グループチャット、拡張、`hold resume` など）も一緒に入ります。一覧は [HANDOVER.md の「最近の大きな変更」](HANDOVER.md#最近の大きな変更) にあります。
 - 下の例では、チェックアウトを `~/workspace/my-env`、agentrun のフォルダを `~/workspace/my-env/one-node-slurm-agents-capsule` としています。自分の場所に読み替えてください。
 

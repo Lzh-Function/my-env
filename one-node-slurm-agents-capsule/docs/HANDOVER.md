@@ -41,6 +41,7 @@
 5. **まとめて再開（`hold resume`）**：確保ジョブの中で対話セッションを 2 つ（別のリポジトリで）起動し、ユーザーに `scancel <確保ジョブ>` で終わらせてもらってから、`agentrun hold resume` を実行してもらいます。新しい確保ジョブができ、tmux に 2 つの窓が並んで、どちらも元の会話が再開するかを確かめます。ログインノードに tmux があること、ログインノードの既存の tmux サーバー（環境変数が古いことがある）でも動くことも見ます（窓には実行した端末の環境変数を渡し、古い `SLURM_*` は消しています）。セッションが切れたときの終了コードも見ます（`<run>/live/exit_code.txt`）。疑似クラスタでは 143 でした。v1.0.1 からは、ディスパッチャが確保ジョブの終わりを告げられた時点で `sessions_at_end.json` を書き、ここに載っているセッションは終了コードが 0 でも再開します。0 になる環境でも、2 つとも候補に出るかを確かめてください。
 6. **確保ジョブのフォルダ**：既定では、`hold start` を実行したディレクトリの `.agent-runs/.hold/<日時>/` に作ります。計算ノードから見える場所でないと、ディスパッチャが動きません。v1.0.1 からは、セッションのコンテナからは見えません（リポジトリの中なら空に見えます）。
 7. **v1.0.1 の守りが実機で効くか**：起動スクリプトの照合（`run_checked.sh`）、`/runs` の起動用ファイルの読み取り専用の重ね、`.agent-runs` の眺め（`run_views.py`）、確保ジョブの鍵の受け渡しは、疑似クラスタ（非特権の Apptainer 1.5.3、ローカルのファイルシステム、計算ノードとホームを共有しない）でしか確かめていません。[UPGRADE_FROM_DE3FFE2.md の「実機で確かめてほしいこと」](UPGRADE_FROM_DE3FFE2.md#4-実機で確かめてほしいこと) の表を、ユーザーに実行してもらってください。とくに、計算ノードの `python3` の版（3.7 以上が必要）、setuid 版の Apptainer や `root_squash` の NFS での読み取り専用の重ね、run の多いリポジトリでの起動時間（run ごとに 1 本の bind が増える）、確保ジョブの鍵が `sbatch` の環境で届くか、です。
+8. **tmux の窓で起動する（v1.0.2）**：ログインノードの tmux（3.0 以上の想定）で、ユーザーに次を頼みます。tmux の外で `agentrun assist` を打つと tmux `agentrun` に入り、窓 0 がシェル、窓 1 がセッションになるか。窓 0 からもう 1 つ起動すると窓が増えて移るか。セッションを終えると「Enter で窓を閉じます」が出て閉じるか。`Ctrl-b d` で抜けたあと `agentrun attach` と `agentrun attach RUN_ID` で戻れるか、`agentrun ps` に窓が出るか。ssh を切ってつなぎ直してもセッションが動いているか。タブのクリック（`mouse on`）が手元の端末で効くか。窓を `Ctrl-b &` で閉じたとき、セッションのジョブ（または step）が止まり、`<run>/live/post_exit.log` に後片付けが書かれて `home/` が消えるか。疑似クラスタでは、専用のジョブで起動したセッションの窓を閉じて、ジョブが終わり後片付けが済むことを確かめた。
 
 ほかに、実機での確認がまだ少ない機能があります。
 
@@ -108,12 +109,13 @@
 
 ```bash
 python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（v1.0.1 の時点で 622 件。v1.0.1 で、Python 3.9 でも、コンテナの中で動く `review_launch`（`tomllib` を使う）と、それを読み込む `test_v101_g5_review` 以外は通ることを確かめた）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（v1.0.2 の時点で 635 件、v1.0.1 では 622 件。v1.0.1 で、Python 3.9 でも、コンテナの中で動く `review_launch`（`tomllib` を使う）と、それを読み込む `test_v101_g5_review` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
 
 - テストは、ほかのテストの実行順や import に頼らずに単独で通るように書く（`run_parallel.py` は 1 件ずつ別のプロセスで動かす）。
+- v1.0.2 から対話セッションは既定で tmux の窓で動く。`run_parallel.py` と疑似クラスタの `test_cluster.py` は `AGENTRUN_TMUX=off` にし、`TMUX` を外してから動かす（既存のテストはその場で起動する前提）。`python -m unittest` で直接回すときに、tmux の中で、端末を使うテストを動かすなら `AGENTRUN_TMUX=off` を付ける。窓のテスト（`tests/test_tmux_windows.py`）は、自前の tmux サーバー（`TMUX_TMPDIR`）で動かす。
 - v1.0.1 の修正のテストは `tests/test_v101_g*.py`（グループチャットと procwatch の分は、それぞれのフォルダの `tests/test_v101_g7_extensions.py`）。多くは、v1.0.0 のコードに当てると失敗する（修正前の問題が起きる）ことを確かめてある。実際の Apptainer を使うテスト（`RealContainerTests`）は、`apptainer` と環境変数 `AGENTRUN_LOCAL_E2E_IMAGE`（使う `.sif`）がなければ skip される。
 - 計算ノードのホスト側で動く Python（`safe_files.py`・`run_views.py`・`common_util.py`・`hold.py` など）は、Python 3.7 でも構文エラーにならないように書く（`from __future__ import annotations` を使い、3.8 以降の構文を避ける）。
 - `mcp` パッケージがない Python では、MCP のテストは skip される。`jq` と `uv` がない場合も、一部のテストが skip される。
@@ -140,6 +142,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
+| v1.0.2 | **対話セッションを tmux の窓で起動する**（`runtime/agentrun/tmux_windows.py`。[TMUX_WINDOWS_DESIGN.md](TMUX_WINDOWS_DESIGN.md)、[RELEASE_v1.0.2.md](RELEASE_v1.0.2.md)）。`run_interactive_session` の入口で `tmux_windows.py want` に尋ね、窓で動かすなら、残り（ロック・srun・後片付け）を `agentrun __window-session` として tmux セッション `agentrun` の新しい窓で動かす。メニュー・確認・run フォルダの準備は打った端末で済ませる。窓の属性 `@agentrun_run`（ホストが書く）で `agentrun attach RUN` と `agentrun ps` が窓を探す。`--no-tmux`・`AGENTRUN_TMUX`・`agentrun tmux on|off`。`hold resume` の窓も `agentrun` に並べ、Enter で閉じる。コマンドで始まった窓（`hold resume`・グループチャット・利用者のスクリプト）の中ではその場で動かす（グループチャットは `AGENTRUN_TMUX=off` も付ける）。あわせて、端末が切れた（SIGHUP）ときの後片付けが、端末への書き込みの失敗で途中で止まり `home/`（認証情報）が残っていた不具合を直した（後片付けの表示を `live/post_exit.log` に書く）。テストは既定で窓を使わない（`run_parallel.py` と `test_cluster.py` が `AGENTRUN_TMUX=off` にする）。 |
 | v1.0.1 | **v1.0.0 の不具合の修正**（[RELEASE_v1.0.1.md](RELEASE_v1.0.1.md)）。中心は、コンテナから書ける場所（`/runs`・`/workspace`）のファイルをホストが信用していた問題。起動スクリプトを SHA-256 で照合して一度に読んでから実行する（`run_checked.sh`。合わなければ終了コード 126）、`/runs` の起動用ファイルを読み取り専用で重ねる、リポジトリの中の `.agent-runs` を各 run の `artifacts/` だけの眺めに差し替える（`run_views.py`。置き場所は `~/.agentrun/runs-folders` に記録）、`launch.json` の SHA-256 を `~/.agentrun/launch-digests` に記録して記録のない run の再開では確認を増やす、ホストが run のフォルダを読み書きするときリンクをたどらない（`safe_files.py`）、確保ジョブの投入に HMAC で署名する（鍵は `~/.agentrun/hold-keys/`）、`hold resume` の窓のスクリプトとグループチャットの環境変数をコンテナから見えない場所に置いてすぐ消す、グループのフォルダを共有フォルダの `groups/` に移す。ほかに、ガードのフック（`shell_words.py` でコマンドを分けて調べる）、`record_file_changes.py`、再開（実行中の会話を止める、確保ジョブ・overlap の資源を引き継がない、ガードを今の定義に戻す）、受信箱の検査と中継の制御文字、監督セッションの読み取りと送信記録、会話履歴の壊れた行、相互監査のスナップショット、procwatch のフック、2 つのスキルを直した。計算ノードのホスト側 `python3` は 3.7 以上が必要。de3ffe2 から入れ替える手順は [UPGRADE_FROM_DE3FFE2.md](UPGRADE_FROM_DE3FFE2.md)。レビューの low の指摘は見送った |
 | `8d18877` の次 | **グループチャットと、その部品**。拡張 `agent-groupchat`（`agentrun group`）で、ユーザーと 3 つの監督セッションが話し合う。司会は確保ジョブの step、各モデルは tmux の窓の対話セッションで、発言は受信箱の種類 `group` で届け、返答は会話の記録から読む。本体には汎用の部品を足した：拡張のコマンド（`commands`。`agentrun NAME` と wizard の「拡張の機能」）、`agentrun send --wait`（`overseer.wait_reply`）、`AGENTRUN_RUN_DIR_FILE`、監督セッションの印の `group`（伝言を送れない）、監督セッションはリポジトリのロックを取らない（同時に複数動かせる）、再開した対話セッションは起動直後から入力待ちとして扱う。あわせて利用マニュアルを `docs/manual/` の 11 の章に分け、`USER_MANUAL.md` を入口（やりたいことから探す表）にし、README を概要だけにした。[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md) |
 | `1de95ae`・`8d18877` | **セッションへの伝言**。実行中のセッションの受信箱（`live/inbox/`）に伝言を置き、作業中はフック（`session_log.py`）が、入力待ちの対話セッションには端末の中継（`terminal-session.py`）が届ける。送り手はユーザー（`agentrun send`、wizard）、監督セッション（`agentrun-sessions send`。ユーザーの直前の発言からの引用を照合し、頼まれたときしか送れない。`sent --wait` で返答を集める）、procwatch（対話セッションで、起動したプロセスの終了を知らせる。引き継ぎ文書にあった「プロセスの終了でエージェントを起こす」）。中継は人の入力が 60 秒なく、書きかけの文がない（キーの数と画面の両方で確かめる）ときだけ貼り付ける。[SESSION_MESSAGES_DESIGN.md](SESSION_MESSAGES_DESIGN.md)、[USER_MANUAL.md の伝言の節](manual/overseer.md#messages) |
@@ -171,6 +174,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ） |
 | `runtime/agentrun/overseer.py`、`overseer-client`、`overseer_guide.md` | 共有フォルダの設定とプロジェクトの一覧、監督セッションの読み出しサービス、コンテナの中の `agentrun-sessions`、監督セッションの指示 |
 | `runtime/agentrun/active.py` | `agentrun ps` |
+| `runtime/agentrun/tmux_windows.py` | 対話セッションを tmux セッション `agentrun` の窓で起動する（窓で動かすかの判定、窓の作成と移動、`agentrun attach`・`agentrun tmux`、`ps` 用の窓の一覧）。`hold.py` の `hold resume` も使う |
 | `runtime/agentrun/inbox.py` | セッションへの伝言の受信箱（置く・取る・整形）と `agentrun send`。ホスト・コンテナ・フックで共用 |
 | `runtime/agentrun/terminal-session.py`、`vendor/` | 対話セッションの端末の中継（Ctrl+Z の続行、入力待ちのセッションへの伝言の貼り付け）。画面を読む `pyte` と `wcwidth` を同梱 |
 | `runtime/agentrun/common_util.py` | ホスト側の Python が共有する小さな部品（Slurm への問い合わせ、起動の登録、ファイルの書き換え、`running_steps()`・`queued_jobs()`） |

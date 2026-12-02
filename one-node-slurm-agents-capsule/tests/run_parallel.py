@@ -38,9 +38,17 @@ def tests():
     return found
 
 
+# The tests drive interactive launches through their own terminals: those sessions start in place,
+# as before v1.0.2, unless a test turns tmux windows on itself (with its own tmux server). Nothing
+# reaches the tmux of the person who runs the tests.
+ENV = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
+ENV["AGENTRUN_TMUX"] = "off"
+
+
 def run(name):
     started = time.monotonic()
-    result = subprocess.run([sys.executable, "-m", "unittest", name], cwd=TESTS, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-m", "unittest", name], cwd=TESTS, capture_output=True, text=True,
+                            env=ENV)
     return name, result.returncode, result.stdout + result.stderr, time.monotonic() - started
 
 

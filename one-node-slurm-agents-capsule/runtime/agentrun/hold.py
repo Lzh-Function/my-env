@@ -12,7 +12,7 @@ folders) holds hold.sbatch, hold.json, queue/ (batch runs waiting to start), sta
 hold.out (the job's log). The dispatcher also keeps sessions.json, the sessions on the job a
 moment ago, and writes sessions_at_end.json, the sessions on it as it is told to end: after the
 job ends, `agentrun hold resume` resumes the interactive ones it cut off in a new hold job, one
-tmux window each.
+window each in agentrun's tmux session (tmux_windows.py).
 
 The folder may be seen from inside a session's container (under /workspace), so nothing in it
 is taken on trust: every queue/ and members/ entry of a hold job made by this version carries an
@@ -44,6 +44,7 @@ from pathlib import Path
 import common_util
 import safe_files
 import sessions
+import tmux_windows
 from common_util import JOB_ID, live, registered_runs
 
 NAME = "agentrun-hold"
@@ -1132,40 +1133,31 @@ def window_names(runs):
 
 
 # Not carried into the windows: they belong to this terminal, or tmux sets them itself.
-LOCAL_ENV = {"TMUX", "TMUX_PANE", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "SHLVL", "PWD",
-             "OLDPWD", "_", "COLUMNS", "LINES"}
+LOCAL_ENV = tmux_windows.LOCAL_ENV
 
 
 def window_script(run, job, delay):
     """The script one tmux window runs: this terminal's environment, then agentrun resume in the
-    run's launch folder, then a shell. A running tmux server keeps the environment it started with
-    (perhaps inside an old allocation), so its Slurm variables are dropped first.
+    run's launch folder (in the window itself), then a wait for Enter that closes the window. A
+    running tmux server keeps the environment it started with (perhaps inside an old allocation),
+    so its Slurm variables are dropped first.
 
     The script holds this terminal's environment, so it lives in a private folder (see
     open_windows) and removes itself as it starts; bash keeps reading it from the open file."""
     launcher = ROOT / "runtime/agentrun/agentrun"
     lines = ["#!/usr/bin/env bash",
              'rm -f -- "$0"',
-             "for _name in $(compgen -e); do case \"$_name\" in SLURM_*|SRUN_*|SBATCH_*|SALLOC_*) unset \"$_name\" ;; esac; done"]
-    lines += [f"export {key}={shlex.quote(value)}" for key, value in sorted(os.environ.items())
-              if key not in LOCAL_ENV and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
+             tmux_windows.DROP_SLURM, "unset _name"]
+    lines += tmux_windows.environment_lines()
     lines += [f"sleep {delay}",
               f"cd {shlex.quote(str(run.parent.parent))} || exit 1",
               f"printf '%s\\n' {shlex.quote('再開: ' + run.name)}",
-              f"_AGENTRUN_RESUME_CONFIRMED=1 {shlex.quote(str(launcher))} resume {shlex.quote(run.name)} --overlap {job}",
-              "printf '\\n%s\\n' 'このセッションは終わりました。窓を閉じるには exit を入力します。'",
-              'exec "${SHELL:-/bin/bash}"', ""]
+              f"_AGENTRUN_IN_WINDOW=1 _AGENTRUN_RESUME_CONFIRMED=1 {shlex.quote(str(launcher))} resume "
+              f"{shlex.quote(run.name)} --overlap {job}",
+              "_rc=$?",
+              "printf '\\n\\033[1m%s（exit=%s）。Enter で窓を閉じます。\\033[0m' 'この窓のセッションは終わりました' \"$_rc\"",
+              "read -r _ || true", ""]
     return "\n".join(lines)
-
-
-def tmux_session_name():
-    result = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True)
-    taken = set(result.stdout.split()) if result.returncode == 0 else set()
-    name, number = "agentrun-resume", 1
-    while name in taken:
-        number += 1
-        name = f"agentrun-resume-{number}"
-    return name
 
 
 def remove_old_scripts(folder):
@@ -1203,15 +1195,13 @@ def resume_all(choice="", yes=False, attach=True):
     if not name:
         return rc
     if not attach or not sys.stdin.isatty():
-        print(f"tmux attach -t {name} で開きます。")
+        print(f"agentrun attach（または tmux attach -t {tmux_windows.SESSION}）で開きます。")
         return 0
-    if os.environ.get("TMUX"):
-        return subprocess.run(["tmux", "switch-client", "-t", name]).returncode
-    os.execvp("tmux", ["tmux", "attach", "-t", name])
+    return tmux_windows.enter(name)
 
 
 def open_windows(folder, record, yes):
-    """Choose, confirm, get a hold job and open the windows; returns (exit code, tmux session or None)."""
+    """Choose, confirm, get a hold job and open the windows; returns (exit code, first new window or None)."""
     interactive, batch = stranded(folder)
     partition = str(record.get("partition") or "")
     limit = str(record.get("time") or "")
@@ -1254,30 +1244,29 @@ def open_windows(folder, record, yes):
         if not job:
             print("確保ジョブが動き始めてから、もう一度 agentrun hold resume を実行してください。")
             return 1, None
-    name = tmux_session_name()
     scripts = resume_state(folder)
     done = resumed_before(folder)
+    first = None
+    try:
+        tmux_windows.ensure_session(Path.cwd())
+        taken = tmux_windows.taken_names()
+    except (tmux_windows.TmuxError, OSError, ValueError) as error:
+        raise RuntimeError(f"tmux のセッション {tmux_windows.SESSION} を作れませんでした: {error}") from None
     for index, (run, window) in enumerate(zip(interactive, names)):
         # Staggered: each launch stages files and calls Slurm.
-        script = scripts / f"{name}-{window}-{secrets.token_hex(4)}.sh"
+        script = scripts / f"{window}-{secrets.token_hex(4)}.sh"
         safe_files.write(script, window_script(run, job, index * 3), scripts, mode=0o700)
-        # The window command is short and plain: tmux runs it with the user's login shell (bash, zsh, tcsh, fish).
-        command = "bash " + shlex.quote(str(script))
-        args = (["tmux", "new-session", "-d", "-s", name, "-n", window, command] if index == 0 else
-                ["tmux", "new-window", "-d", "-t", f"{name}:", "-n", window, command])
-        result = subprocess.run(args, capture_output=True, text=True)
-        if result.returncode:
-            try:
-                script.unlink()
-            except OSError:
-                pass
-            raise RuntimeError(f"tmux の窓を作れませんでした: {result.stderr.strip()}")
+        try:
+            created = tmux_windows.add_window(tmux_windows.unique_name(window, taken), run.parent.parent, script)
+        except tmux_windows.TmuxError as error:
+            raise RuntimeError(f"tmux の窓を作れませんでした: {error}") from None
+        first = first or created
         done.add(str(run.resolve()))
         safe_files.write(folder / "resumed.json", json.dumps({"runs": sorted(done), "job": job}) + "\n", folder,
                          mode=0o644)
-    print(f"tmux のセッション {name} に {len(interactive)} 個の窓を作りました（窓の切り替えは Ctrl-b n / Ctrl-b w、"
-          f"抜けるのは Ctrl-b d、戻るのは tmux attach -t {name}）。")
-    return 0, name
+    print(f"tmux のセッション {tmux_windows.SESSION} に {len(interactive)} 個の窓を作りました（窓の切り替えは "
+          f"Ctrl-b n / Ctrl-b w かタブのクリック、抜けるのは Ctrl-b d、戻るのは agentrun attach）。")
+    return 0, first
 
 
 def main():

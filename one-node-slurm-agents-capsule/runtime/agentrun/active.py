@@ -12,6 +12,7 @@ from pathlib import Path
 
 import run_settings
 import sessions
+import tmux_windows
 from common_util import JOB_ID, live, registered_runs, short_path, squeue_running, unique_runs
 from overlap import label
 
@@ -86,7 +87,9 @@ def text(value):
     return sessions.safe_text(value).replace("\n", " ")
 
 
-def show(jobs, runs, others):
+def show(jobs, runs, others, places=None):
+    """places: {run folder (resolved): (window id, "session:index", name)} of the tmux windows."""
+    places = places or {}
     if not runs:
         print("実行中の agentrun はありません。")
     for job_id in sorted(runs, key=int):
@@ -113,6 +116,9 @@ def show(jobs, runs, others):
                         f"repo={short_path(item['repo'])}" + (f"  最終更新 {item['updated']}" if item["updated"] else "")))
             details = [f"作業: {item['task']}"] if item["task"] else []
             details.append(short_path(str(item["run"])))
+            place = places.get(str(item["run"].resolve()))
+            if place:
+                details.append(f"tmux の窓: {place[1]}（{place[2]}。agentrun attach {item['run'].name} で移れます）")
             for detail in details:
                 print(("   " if last else "│  ") + "  " + text(detail))
     idle_holds = [job_id for job_id in others if jobs[job_id]["name"] == HOLD_NAME]
@@ -150,7 +156,7 @@ def main():
             runs.setdefault(job, []).append(describe(run, now))
         except (ValueError, OSError, UnicodeError, KeyError) as error:
             print(f"ps: {run.name} を読めません: {label(str(error))}", file=sys.stderr)
-    show(jobs, runs, [job for job in jobs if job not in runs])
+    show(jobs, runs, [job for job in jobs if job not in runs], tmux_windows.windows() if runs else {})
     return 0
 
 

@@ -5,7 +5,7 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 - **使い方**：[利用マニュアル（docs/USER_MANUAL.md）](docs/USER_MANUAL.md) から始めてください。「やりたいことから探す」表で必要な章へ進めます。
 - **開発する人**：先に [docs/HANDOVER.md](docs/HANDOVER.md) を読んでください。
 
-**版：v1.0.1**（2026-12-02）。v1.0.0 の不具合を直した版です。直したことと変わる動作は [docs/RELEASE_v1.0.1.md](docs/RELEASE_v1.0.1.md)、いま動いている de3ffe2 からの入れ替えは [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) を見てください。計算ノードの `python3` は 3.7 以上が必要です。
+**版：v1.0.2**（2026-12-03）。対話セッションを tmux の窓（タブ）で起動するようにした版です。変わる動作は [docs/RELEASE_v1.0.2.md](docs/RELEASE_v1.0.2.md) を見てください（一つ前の [v1.0.1](docs/RELEASE_v1.0.1.md) は v1.0.0 の不具合を直した版）。いま動いている de3ffe2 からの入れ替えは [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) を見てください。計算ノードの `python3` は 3.7 以上が必要です。
 
 ## できること
 
@@ -13,6 +13,7 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 | --- | --- | --- |
 | 対話セッション | 計算ノードのコンテナの中で、画面で指示しながら作業させる | [セッションを起動する](docs/manual/sessions.md) |
 | バッチ実行 | 指示を渡して任せ、報告書などの成果物を残させる | [バッチで実行する](docs/manual/sessions.md#バッチで実行する) |
+| tmux の窓 | 対話セッションを tmux のタブに並べる。ssh が切れても止まらず、`agentrun attach` で戻れる | [tmux の窓で起動する](docs/manual/sessions.md#tmux) |
 | 確保ジョブ | ノードを押さえ、その中で複数のセッションを独立に動かす | [確保ジョブ](docs/manual/sessions.md#hold) |
 | 再開 | 前の会話の続きから、同じ設定で起動し直す | [セッションを再開する](docs/manual/sessions.md#セッションを再開する) |
 | ウィザード | 質問に答えながら起動・操作する（`agentrun wizard`） | [ウィザードで操作する](docs/manual/wizard.md) |
@@ -56,6 +57,8 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | --- | --- |
 | [docs/USER_MANUAL.md](docs/USER_MANUAL.md) | 利用マニュアルの入口（章は `docs/manual/`） |
 | [docs/HANDOVER.md](docs/HANDOVER.md) | 開発の引き継ぎ：作業のルール、テスト、実機で確かめること |
+| [docs/RELEASE_v1.0.2.md](docs/RELEASE_v1.0.2.md) | v1.0.2 のリリースノート：tmux の窓で起動する、変わる動作、v1.0.1 からの入れ替え |
+| [docs/TMUX_WINDOWS_DESIGN.md](docs/TMUX_WINDOWS_DESIGN.md) | tmux の窓で起動するしくみの設計 |
 | [docs/RELEASE_v1.0.1.md](docs/RELEASE_v1.0.1.md) | v1.0.1 のリリースノート：直したこと、v1.0.0 から変わる動作、残る制約 |
 | [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) | de3ffe2 から v1.0.1 に入れ替える手順（前後の確認、戻し方） |
 | [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計 |

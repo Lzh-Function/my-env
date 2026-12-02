@@ -30,6 +30,8 @@ agentrun hold status
 agentrun hold cancel RUN_ID|RUN_DIR
 agentrun hold stop [JOBID] [--yes]
 agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
+agentrun attach [RUN_ID|RUN_DIR]     # agentrun の tmux に入る（RUN を付けると、そのセッションの窓へ）
+agentrun tmux [on|off|status]        # 対話セッションを tmux の窓で起動するか（既定は on）
 agentrun shared [set DIR | unset | scan | add FOLDER]
 agentrun overseer [--agent NAME] [起動オプション]
 agentrun overseer resume [RUN_ID] [起動オプション]
@@ -72,6 +74,7 @@ agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]
 | `--partition NAME` | Slurm のパーティション。省略時は `AGENTRUN_SLURM_PARTITION`、未設定ならクラスタの既定値 |
 | `--overlap JOBID` | 新しいジョブを作らず、実行中の自分のジョブ内で起動（`srun --jobid --overlap`）。資源は共有し、リポジトリ・マウントなどは別に指定。対話式の `assist` と `resume`。`--submit` では確保ジョブだけ指定可能 |
 | `--no-hold` | [確保ジョブ](sessions.md#hold)があっても、専用の Slurm ジョブで起動 |
+| `--no-tmux` | 対話セッションを tmux の窓ではなく、打った端末でそのまま起動（[tmux の窓で起動する](sessions.md#tmux)） |
 | `--bind SRC:DST[:OPTIONS]` | 追加マウント。複数回指定可能。権限は `ro` または `rw` |
 | `--no-binds` | 保存済みの指定を含む追加マウントをすべて解除 |
 | `--fresh-config` | `resume` 時、保存したエージェント設定を使わずリポジトリから生成 |

@@ -133,6 +133,16 @@ class WizardToolTests(unittest.TestCase):
         control.write_text(json.dumps({"status": "archived", "job_ref": "4242"}))
         self.assertFalse(offered())
 
+    def test_the_tmux_menu_shows_and_saves_the_choice(self):
+        self.env.pop("AGENTRUN_TMUX", None)  # the saved choice is what the menu shows
+        # tools → tmux (last item) → off → Enter → status → Enter → cancel.
+        output = self.wizard(["2", "10", "4", "", "2", "", ":cancel"], expected=130)
+        self.assertIn("tmux — どうしますか？", output)
+        self.assertIn("対話セッションを、起動した端末でそのまま動かします", output)
+        self.assertIn("対話セッションを tmux の窓で起動するか: off（agentrun tmux）", output)
+        saved = Path(self.env["HOME"]) / ".agentrun/tmux.json"
+        self.assertEqual(json.loads(saved.read_text()), {"windows": "off"})
+
     def test_history_menu_reports_an_empty_archive(self):
         output = self.wizard(["2", "3", "1", "", "", ":cancel"], expected=130)
         self.assertIn("保存された会話はまだありません", output)
