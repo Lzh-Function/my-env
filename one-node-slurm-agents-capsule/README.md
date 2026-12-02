@@ -5,6 +5,8 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 - **使い方**：[利用マニュアル（docs/USER_MANUAL.md）](docs/USER_MANUAL.md) から始めてください。「やりたいことから探す」表で必要な章へ進めます。
 - **開発する人**：先に [docs/HANDOVER.md](docs/HANDOVER.md) を読んでください。
 
+**版：v1.0.1**（2026-12-02）。v1.0.0 の不具合を直した版です。直したことと変わる動作は [docs/RELEASE_v1.0.1.md](docs/RELEASE_v1.0.1.md)、いま動いている de3ffe2 からの入れ替えは [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) を見てください。計算ノードの `python3` は 3.7 以上が必要です。
+
 ## できること
 
 | 機能 | 一言で | 詳しく |
@@ -54,6 +56,8 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | --- | --- |
 | [docs/USER_MANUAL.md](docs/USER_MANUAL.md) | 利用マニュアルの入口（章は `docs/manual/`） |
 | [docs/HANDOVER.md](docs/HANDOVER.md) | 開発の引き継ぎ：作業のルール、テスト、実機で確かめること |
+| [docs/RELEASE_v1.0.1.md](docs/RELEASE_v1.0.1.md) | v1.0.1 のリリースノート：直したこと、v1.0.0 から変わる動作、残る制約 |
+| [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) | de3ffe2 から v1.0.1 に入れ替える手順（前後の確認、戻し方） |
 | [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計 |
 | [docs/SESSION_MESSAGES_DESIGN.md](docs/SESSION_MESSAGES_DESIGN.md) | セッションへの伝言と端末の中継の設計 |
 | [docs/GROUP_CHAT_DESIGN.md](docs/GROUP_CHAT_DESIGN.md) | グループチャットの設計 |

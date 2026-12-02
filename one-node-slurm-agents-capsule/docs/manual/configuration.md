@@ -237,7 +237,7 @@ agentrun sync-antigravity
 agentrun validate
 ```
 
-全ての `common/hooks/*.py` は、各エージェントの定義ファイルで `active`（有効）または `ignored`（対象外） に分類されている必要があります。未分類フックがあると `validate` は失敗します。
+全ての `common/hooks/*.py` は、各エージェントの定義ファイルで `active`（有効）または `ignored`（対象外） に分類されている必要があります。未分類フックがあると `validate` は失敗します。フックの登録と禁止の規則（`permissions.deny`）を変えると、次に起動するセッションだけでなく、`resume` で再開した会話にも効きます（再開のときに、保存した Claude Code と Antigravity の設定のうちガードだけを、そのときの定義に戻すため）。`common/hooks/shell_words.py` はフックではなく、3 つのガード（`block_dangerous_command.py`・`check_pip_forbidden.py`・`check_sbatch_forbidden.py`）が読み込む部品（コマンドを語に分ける処理）です。各定義ファイルの `ignored` に入っています。
 
 3 つのエージェントの定義ファイルは同一のイベント × 照合条件形式を使います。照合条件は各 CLI のツール名で書きます（Claude Code / Codex は `Bash` など、Antigravity は `run_command`・`read_file`・`write_file`・`edit_file` など）。
 
@@ -253,12 +253,16 @@ agentrun validate
 
 これらはエージェントがコマンド実行ツール（Claude / Codex の `Bash`、Antigravity の `run_command`）を呼ぶ前に発火します。
 
+これらのガードは、エージェントの誤った操作を防ぐためのものです。隔離の境界ではありません。実行時に組み立てられる文字列や、スクリプトファイルの中身は見ません。ホストを守るのはコンテナです（[コンテナの中から変えられないもの](outputs.md#コンテナの中から変えられないもの)）。Claude Code の Grep・Glob も、これらのフックの対象外です。
+
+3 つのガード（`block_dangerous_command.py`・`check_pip_forbidden.py`・`check_sbatch_forbidden.py`）は、コマンド全体を正規表現で調べたうえで、コマンドを行・パイプ・`;`・`&&`・`$( )`・バッククォート・`bash -c`・`eval`・ヒアドキュメント（`bash <<EOF` の本文）に分けて、1 つずつ調べます。`env`・`timeout`・`nice`・`nohup`・`xargs` などの前置きの後ろや、`/usr/bin/ssh` のような絶対パスで書いたコマンドも見ます。引用符や `$( )` が閉じていないときは、どの行頭でも禁止のコマンドを探します。どれか 1 つでも当たれば止めます。Codex がコマンドを配列で渡したときも同じです。
+
 | フック | 役割 |
 | ---- | ---- |
-| `block_dangerous_command.py` | `rm -rf /`・`rm -rf ~`、`mkfs`、`ssh`、`sudo` と、秘密ファイル（`.ssh/`、`id_rsa`/`id_ed25519`、`auth.json`、`.credentials.json`、`.env`/`.env.*`、`secrets/`、`.bashrc` など）へのアクセスをブロックします。判定はファイル名・パスだけで、`token`・`secret` といった単語（`AutoTokenizer`、`--max-new-tokens` など）では止めません。環境変数の値は対象外です。コマンド実行ツールとファイル系ツール（`Read` / `Edit` / `Write` / `apply_patch`、Antigravity の `read_file` / `write_file` / `edit_file` など）の両方に適用されます。Codex の `apply_patch` はパッチ本文ではなく、対象ファイルのパス（`*** Update File:` などの行）だけを判定します。 |
+| `block_dangerous_command.py` | `rm -rf /`・`rm -rf ~`、`mkfs`、`ssh`、`sudo` と、秘密ファイル（`.ssh`、`id_rsa`/`id_ed25519`、`auth.json`、`.credentials.json`、`.env`/`.env.*`、`secrets/`、`.bashrc` など）へのアクセスをブロックします。判定はファイル名・パスだけで、`token`・`secret` といった単語（`AutoTokenizer`、`--max-new-tokens` など）では止めません。環境変数の値は対象外です。コマンド実行ツールとファイル系ツール（`Read` / `Edit` / `Write` / `apply_patch`、Antigravity の `read_file` / `write_file` / `edit_file` など）の両方に適用されます。Codex の `apply_patch` はパッチ本文ではなく、対象ファイルのパス（`*** Update File:` などの行）だけを判定します。<br>引用符を外した語、グロブ、波括弧の展開でも秘密ファイルを見分けます（`cat ~/.claude/.cred*`、`cat .en[v]`、`cat .e''nv` も止めます）。グロブは、秘密ファイルの名前に当たり得るほど書かれたもの（`.b*`、`auth*`、`id_*`、`sec*` など）だけを止め、`*.json`・`a*`・引用符の中のパターン（`grep "auth.*"`）は止めません。<br>`.ssh` という名前の要素を持つ語は、フォルダそのもの（`cd ~/.ssh`）でも、引用符の中でも、検索語でも止めます（`grep -rn ".ssh" docs/`、`git log -S .ssh` も止まります）。`notes.sshrc`・`ssh_config`・`foo.ssh` のように `.ssh` が要素そのものでない語は止めません。<br>`rm` は、`rm -rf /`・`rm -rf ~` に加えて、`rm -r -f /x` や `rm --recursive --force /x` のように分けて書いたもの、引用符付きや `$HOME`・`${HOME}` の `rm -rf`、`/`・`~`・`/workspace`・`/runs`・`/scratch`・`/home` そのものへの `rm -r`（`-f` がなくても）を止めます。 |
 | `check_login_node.py` | Slurm ログインノード上での計算用コマンド（`python`、`pytest`、`jupyter`、`torchrun` 等）をブロックします。`SLURM_JOB_ID` が設定されていない場合のみ動作するため、計算ノード内では処理を制限しません。 |
-| `check_pip_forbidden.py` | `pip` の直接呼び出しと `uv pip install`/`uninstall`/`sync`/`compile` をブロックします。パッケージ管理は `uv add`/`uv remove` を使います。`uv pip list`/`show`/`freeze`/`check` は許可されます。 |
-| `check_sbatch_forbidden.py` | Slurm ジョブ割り当ての内部（`SLURM_JOB_ID` が設定されている環境）での `sbatch`/`salloc` 呼び出しをブロックします。ネストしたジョブ投入を防ぎます。 |
+| `check_pip_forbidden.py` | `pip` の直接呼び出しと `uv pip install`/`uninstall`/`sync`/`compile` をブロックします。`python -m pip`、`uv run pip`、`uv run -m pip`、`uv run python -m pip` も止めます。2 行目以降や前置き付きでも止めます。パッケージ管理は `uv add`/`uv remove` を使います。`uv pip list`/`show`/`freeze`/`check` は許可されます。 |
+| `check_sbatch_forbidden.py` | Slurm ジョブ割り当ての内部（`SLURM_JOB_ID` が設定されている環境）での `sbatch`/`salloc` 呼び出しをブロックします。ネストしたジョブ投入を防ぎます。2 行目以降、`$( )` の中、前置き付きでも止めます。 |
 | `git_branch_guard.py` | `git rebase` と `.git` ディレクトリへの直接操作をブロックします。`git push`（強制pushを含む）・`git fetch`・`git pull`・`git merge` は許可します。Claude では定義ファイルの `if: "Bash(git *)"` フィルタにより、git コマンド以外では発火しません。 |
 
 <a id="posttooluse-コマンド実行後"></a>
@@ -281,7 +285,7 @@ agentrun validate
 
 | フック | 役割 |
 | ---- | ---- |
-| `record_file_changes.py` | 作業リポジトリ（`/workspace`）で変わったファイルと変わった行数を、時刻とともに 1 ファイル 1 行で `live/events.jsonl` に書きます（例: `{"ts": "2026-11-20T16:40:01+09:00", "event": "file_change", "file": "src/train.py", "added": 3, "removed": 1}`。新規・削除・バイナリのファイルには `created` / `deleted` / `binary` が付きます）。ツールの引数は読まず、前回見たときの内容（初めてのファイルは Git の `HEAD`）と今のファイルを比べるため、どの方法で書き換えても記録されます。エージェントには何も返さないので、トークンを使いません。前回の内容は `scratch/.file-changes/` に置きます。Git 管理外の作業ディレクトリでは記録しません。`.gitignore` で除外したファイルは対象外です。フォーマッタは自動実行しません。 |
+| `record_file_changes.py` | 作業リポジトリ（`/workspace`）で変わったファイルと変わった行数を、時刻とともに 1 ファイル 1 行で `live/events.jsonl` に書きます（例: `{"ts": "2026-11-20T16:40:01+09:00", "event": "file_change", "file": "src/train.py", "added": 3, "removed": 1}`。新規・削除・バイナリのファイルには `created` / `deleted` / `binary` が付きます）。ツールの引数は読まず、前回見たときの内容（初めてのファイルは Git の `HEAD`）と今のファイルを比べるため、どの方法で書き換えても記録されます。エージェントには何も返さないので、トークンを使いません。前回の内容は `scratch/.file-changes/` に置きます。Git 管理外の作業ディレクトリでは記録しません。`.gitignore` で除外したファイルは対象外です。フォーマッタは自動実行しません。<br>agentrun 自身のファイル（パスのどこかに `.agent-runs` を含むもの、`.agentrun.lock`）は、`.gitignore` で除外していなくても記録も複製もしません（run の `home/` の認証ファイルを `scratch/` に写さないため）。以前の版が `scratch/.file-changes/` に写したものは、最初の呼び出しで消します。2 MiB を超えるファイルは中身を読まず、大きさと更新時刻だけで `binary` として記録し、写しも作りません。run の開始より前から変わっていたファイルは、最初の呼び出しでは基準にするだけで、変更として記録しません。 |
 
 <a id="stop"></a>
 

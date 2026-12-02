@@ -109,7 +109,7 @@ antigravity $HOME/.gemini/antigravity-cli/antigravity-oauth-token
 
 以後のジョブは、認証ストアから認証情報を実行ごとの一時ホームへコピーします。認証ストアにない場合だけ、投入元ホストの元ファイルを参照します。
 
-実行中のセッションにも反映します。`auth login` と `auth import` は、保管場所を更新した後、Slurm ジョブが実行中の run を探し、その作業用 HOME と監査担当の HOME にある認証ファイル（Claude Code は `.claude/.credentials.json`、Codex は `.codex/auth.json`、Antigravity は `antigravity-oauth-token` と `installation_id`）を書き換えます。対象は、起動時に登録した run、実行中ジョブの作業ディレクトリとカレントディレクトリにある `.agent-runs/` の run です。見つからない run は `--run RUN_DIR` で指定してください（複数可）。`.claude.json` などの設定ファイルは書き換えません。監査担当は次の依頼のときに新しい認証を読み込むため、resume は不要です。
+実行中のセッションにも反映します。`auth login` と `auth import` は、保管場所を更新した後、Slurm ジョブが実行中の run を探し、その作業用 HOME と監査担当の HOME にある認証ファイル（Claude Code は `.claude/.credentials.json`、Codex は `.codex/auth.json`、Antigravity は `antigravity-oauth-token` と `installation_id`）を書き換えます。対象は、起動時に登録した run、実行中ジョブの作業ディレクトリとカレントディレクトリにある `.agent-runs/` の run です。見つからない run は `--run RUN_DIR` で指定してください（複数可）。`.claude.json` などの設定ファイルは書き換えません。監査担当は次の依頼のときに新しい認証を読み込むため、resume は不要です。ただし、セッションの中で CLI が自分で更新した認証ファイル（起動時に渡したものから変わっているもの）は上書きせず、`[KEPT]` の行で知らせます。保管場所の認証を使いたいときは、そのセッションを終えてから `agentrun resume` します。v1.0.0 以前に起動した run は、今までどおり上書きします。
 
 認証ストアをリセットして再インポートする場合:
 
@@ -232,6 +232,14 @@ FUSE のチェックは常に WARN 止まりで、実行を FAIL にはしませ
 
 ログインノード上で `apptainer` や `uv` が見つからない場合は WARN です。計算ノードやイメージ内で提供される構成もあるため、WARN は即失敗とは限りません。
 
+`doctor` は計算ノードの中までは見ません。計算ノードのホスト側（コンテナの外）の `python3` は **3.7 以上**が必要です（監督セッションとグループチャットは 3.9 以上）。agentrun はコンテナを起動する前に、これで run の置き場所を隠す準備などをします。古いと「計算ノードの python3 が古いか見つからないので、起動しません」で止まります。初めて使う前に確かめてください。
+
+```bash
+srun -p <partition> -N1 -n1 -t 5 bash -lc 'command -v python3; python3 -V'
+```
+
+足りないときは、`~/.bashrc` で `module load …` するか、新しい `python3` を `PATH` の先頭に置きます（`srun`・`sbatch` は、ふつうはログインノードの `PATH` を引き継ぎます）。
+
 **`--all` を指定するとすべてのエージェントの認証を検証します。** 使用しないエージェントの認証ファイルが未設定の場合、そのエージェントの認証チェックが `[FAIL]` になります。使用するエージェントだけを確認する場合は `--agent NAME` を使ってください。
 
 認証ファイルは次の場所を確認します。認証ストアになければ、投入元ホストの元ファイルを参照します。
@@ -297,7 +305,9 @@ agentrun dry-run assist --agent codex --partition <partition> --show-mounts
 ./uninstall.sh --apply
 ```
 
-`install.sh --apply` は、コマンドと Bash 補完のシンボリックリンクを登録し、未作成の秘密情報ファイルをテンプレートから用意します。`uninstall.sh --apply` は、コマンドと補完の登録を削除します。リポジトリ内の設定、秘密情報ファイル、`.agent-runs/` は削除しません。
+`install.sh --apply` は、コマンドと Bash 補完のシンボリックリンクを登録し、未作成の秘密情報ファイルをテンプレートから用意します。`uninstall.sh --apply` は、コマンドと補完の登録を削除します。リポジトリ内の設定、秘密情報ファイル、`.agent-runs/` は削除しません。`~/.agentrun`（認証ストア、会話履歴、テンプレート、起動設定の記録 `launch-digests`、run の置き場所の記録 `runs-folders`、認証の受け渡しの記録 `auth-delivered/`、確保ジョブの鍵 `hold-keys/` など）も残ります。要らなければ手で消してください。
+
+古い版（de3ffe2 など）から入れ替えるときは、[de3ffe2 から v1.0.1 に入れ替える](../UPGRADE_FROM_DE3FFE2.md) を見てください。同じフォルダで入れ替えるなら、`install.sh` の実行は要りません。
 
 ---
 

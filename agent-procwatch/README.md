@@ -66,8 +66,10 @@ procwatch prompt
 
 `procwatch hook pretool` は、エージェントがコマンドを実行する前に呼ばれ、記録の残らないバックグラウンド起動を拒みます。
 
-- 拒むもの：`nohup`、`setsid`、`disown`、末尾の `&`、`tmux new -d`、`screen -dm`、Claude Code の `run_in_background`。
-- 拒まないもの：`2>&1`、`&>`、`&&`、引用符の中の `&`、同じコマンドの中で `wait` する `&`、procwatch 自身のコマンド。
+- コマンドは、シェルと同じように分けて読みます。コマンドとして実行される位置の語は、引用やバックスラッシュを外した名前で判断します（`"tmux" new -d`、`'bash' -c 'a &'`、`\nohup`、`env`・`nice`・`timeout`・`command`・`exec` の後ろの `"nohup"` も拒みます）。
+- 拒むもの：`nohup`、`setsid`、`disown`、末尾の `&`（数字のすぐ後ろの `sleep 600&` も）、`tmux new -d`・`tmux new -ds`、`screen -dm`、Claude Code の `run_in_background`（すべてが procwatch のコマンドのときだけ許します）。`bash -c`・`sh -c`・`eval` の中の `&` も見ます。procwatch 自身をバックグラウンドで動かす `procwatch start NAME -- cmd &` も拒みます。
+- 拒まないもの：`2>&1`、`&>`、`&&`、`|&`、引用符の中の `&`、後ろに単独の `wait` コマンドがある `&`（`cmd & procwatch wait x` のように `wait` の語があるだけでは免除しません）、procwatch 自身のコマンド（同じ行のほかのコマンドは見ます。`procwatch list; nohup x &` は拒みます）、`procwatch start NAME -- bash -c 'a &'`、引数に引用付きで書いた語（`echo "nohup"`、`grep 'tmux new -d' f`）。
+- 引用のない `grep nohup file` のような語は、これまでどおり拒みます。
 - 拒むときは、`procwatch start` と `procwatch run` を案内します。
 - `PROCWATCH_GUARD=off` で無効になります。対話セッションでも入れて構いません。
 - 前面で長く走るコマンド（`python train.py` を普通に実行するなど）は、実行前には見分けられないので拒みません。そのためにエージェント向けの使い方で `procwatch run` を勧めています。
@@ -103,7 +105,7 @@ agentrun extension remove agent-procwatch   # 外す
 - 記録フォルダは run の `live/processes` です（`PROCWATCH_DIR=/runs/live/processes`、`PROCWATCH_SCOPE=all`）。
 - エージェントの共通ルール（`~/.claude/CLAUDE.md` など）の run 用の写しに、エージェント向けの使い方を足します。
 - 3 種のエージェントに PreToolUse フック（バックグラウンド起動を拒む）と Stop フックを入れます。Stop フックで待たせるのは一括実行だけです（`PROCWATCH_ON_STOP=block`）。対話セッションでは待たせません。
-- 対話セッションでは、`procwatch start` で起動したプロセス（`run` から引き継いだものを含む）が終わると、「プロセス NAME が終了しました（exit N）。ログ: …」という伝言を run の受信箱に置きます（`PROCWATCH_NOTIFY_INBOX=/runs/live/inbox`）。エージェントが作業中なら次の区切りで、入力待ちなら入力が 1 分ないときに、agentrun が届けます。結果をエージェントが既に見ていれば（`run` の前面で終わった、`wait` や `status` で見た）、置きません。仕組みは agentrun の [docs/SESSION_MESSAGES_DESIGN.md](../one-node-slurm-agents-capsule/docs/SESSION_MESSAGES_DESIGN.md) を見てください。
+- 対話セッションでは、`procwatch start` で起動したプロセス（`run` から引き継いだものを含む）が終わると、「プロセス NAME が終了しました（exit N）。ログ: …」という伝言を run の受信箱に置きます（`PROCWATCH_NOTIFY_INBOX=/runs/live/inbox`）。エージェントが作業中なら次の区切りで、入力待ちなら入力が 1 分ないときに、agentrun が届けます（起動したばかりでまだ返答していないセッションや、`/model` などで Enter のあと返答が始まらなかったセッションには、画面が 120 秒静かになってから届けます）。結果をエージェントが既に見ていれば（`run` の前面で終わった、`wait` や `status` で見た）、置きません。仕組みは agentrun の [docs/SESSION_MESSAGES_DESIGN.md](../one-node-slurm-agents-capsule/docs/SESSION_MESSAGES_DESIGN.md) を見てください。
 
 ## テスト
 

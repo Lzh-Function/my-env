@@ -10,6 +10,7 @@
   - [基本概念](#基本概念)
   - [投入場所と作業対象の指定](#投入場所と作業対象の指定)
   - [実行ディレクトリの構成](#実行ディレクトリの構成)
+  - [コンテナの中から変えられないもの](#コンテナの中から変えられないもの)
   - [状態・ログ・成果物の確認](#状態ログ成果物の確認)
 
 ## 作業領域と出力
@@ -71,6 +72,8 @@ agentrun assist --agent codex --partition <partition>
 
 `--repo` を指定した場合、`/workspace` にマウントされる対象だけが変わります。実行ディレクトリは引き続き `agentrun` を実行したディレクトリの `.agent-runs/<run_id>/` に作られます。
 
+`/workspace` の中にある run の置き場所（上の例の `/workspace/.agent-runs`）は、そのままは見せません。コンテナからは、各 run の `artifacts/` だけが読み取り専用で見えます（[コンテナの中から変えられないもの](#コンテナの中から変えられないもの)）。
+
 計算ノードの SSD 領域は **`/node-scratch`** で利用します。投入元ホストで `id -un` から取得したユーザー名を固定し、`srun` / `sbatch` で計算ノードに入った後、`/scratch/<ユーザー名>` がディレクトリとして存在する場合だけ自動で読み書き可能にマウントします。投入元ホストからこのパスが見える必要はありません。通常起動・再開・バッチ起動に共通の動作です。
 
 マウントされるとコンテナ内の `AGENTRUN_NODE_SCRATCH=/node-scratch` が設定されます。存在しない場合は空文字になり、SSD のマウントを省略して通常どおり起動します。ディレクトリの自動作成や終了時の削除はしません。同じユーザーが同じノードで動かす実行からは同じ内容が見えるため、必要に応じて作業ごとのサブディレクトリを作成してください。別ノードからは同じ内容が見えるとは限らず、投入元への自動コピーや履歴保存にも含まれないので、残す成果物は `/runs/artifacts` へコピーしてください。
@@ -103,7 +106,8 @@ agentrun assist --agent codex --partition <partition> --repo /path/to/my-project
 | --- | --- |
 | `.agent-runs/<run_id>/home/` | 認証情報と設定を一時配置するホーム |
 | `.agent-runs/<run_id>/container_config/` | 実行専用の設定コピー |
-| `.agent-runs/<run_id>/saved_settings/` | ホーム削除前に退避したエージェント設定 |
+| `.agent-runs/<run_id>/saved_settings/` | ホーム削除前に退避したエージェント設定（起動時に空で作る） |
+| `.agent-runs/<run_id>/.runs-view/` | セッションの間だけある、run の置き場所を隠すための空のフォルダ。後片付けで消す |
 | `.agent-runs/<run_id>/prompt.txt` | エージェントに渡す初期プロンプト |
 | `.agent-runs/<run_id>/goal.yaml` | 目標の定義 |
 | `.agent-runs/<run_id>/apptainer_exec.sh` | コンテナの起動コマンド |
@@ -155,7 +159,7 @@ agentrun assist --agent codex --partition <partition> --repo /path/to/my-project
 
 `reviews/` は相互監査の記録置き場です。ラウンドごとに `reviews/THREAD_ID/REVIEW_ID/` を作ります（[相互監査](cross-review.md#対話による相互監査)を参照）。
 
-`home/` はコンテナの `/home/sandbox` です。認証ファイルや書き込み可能設定はここに一時配置されます。`submit.sbatch` には終了時の後片付け処理があり、ジョブ終了時に `<run_dir>/home/` は削除されます。
+`home/` はコンテナの `/home/sandbox` です。認証ファイルや書き込み可能設定はここに一時配置されます。`submit.sbatch` には終了時の後片付け処理があり、ジョブ終了時に `<run_dir>/home/` は削除されます。開始前に取り消されたジョブやノードの障害などで後片付けが動かなかったときは、投入元ホストの回収プロセスが、エージェント設定を `saved_settings/` に保存してから `home/` を削除します。
 
 `scratch/` と `cache/` は実行ごとに独立したディレクトリで、それぞれ `/scratch` と `/cache` にマウントします。内容は実行ディレクトリ内に残り、削除するまで保持されます。同じ計算ノードであっても、別の実行には自動で引き継がれません。
 
@@ -185,7 +189,43 @@ antigravity $HOME/.agentrun/auth/antigravity/.gemini/antigravity-cli/antigravity
 agentrun auth login --agent NAME
 ```
 
-`.agent-runs/latest` は最後に準備した実行を指します。未完了実行や準備のみの実行を指す場合があります。
+`auth login`・`auth import` は、実行中のセッションの認証ファイルも書き換えます。ただし、そのセッションの中で CLI が自分で更新した認証ファイルは上書きしません（新しいトークンを古いもので戻さないため）。そのときは `[KEPT]` の行で知らせます。認証ストアの方を使いたいときは、そのセッションを終えてから `agentrun resume` します。起動時に渡した認証ファイルの SHA-256 は `~/.agentrun/auth-delivered/` に記録します。
+
+`.agent-runs/latest` は最後に準備した実行を指します。未完了実行や準備のみの実行を指す場合があります。コンテナの中からは見えません。
+
+<a id="protected-in-container"></a>
+
+### コンテナの中から変えられないもの
+
+エージェントはコンテナの中で `/runs` と `/workspace` に書けます。一方、コンテナの外（計算ノードのホストとログインノード）の agentrun は、run の中のいくつかのファイルを読んだり実行したりします。エージェントが書き換えたものをホストが信用しないよう、次のようにしています。
+
+**`/runs` の中の起動用のファイルは読み取り専用**
+
+| コンテナから書き換え・削除・改名できないもの | ホストでの使い道 |
+| --- | --- |
+| `apptainer_exec.sh`・`submit.sbatch` | ホストが実行する起動スクリプト |
+| `launch.json`・`capsule.yaml`・`extensions.json`・`overseer.json` | 再開・テンプレート・監督セッションで読む起動設定 |
+| `session.json` | 会話の記録の場所（再開と会話履歴で使う） |
+| `saved_settings/` | 再開で引き継ぐエージェント設定 |
+
+読み取り専用になるのは、起動のときにあるファイルだけです。たとえば、ふつうの run には `overseer.json` がないので、エージェントが作れます（作っても、`capsule.yaml` と合わないので、再開のときに監督セッションとしては扱いません）。`artifacts/`・`live/`・`container_config/`・`reviews/` などは、これまでどおり書けます。
+
+**起動スクリプトは、準備したときの中身でしか動かない**
+
+`apptainer_exec.sh` と `submit.sbatch` は、準備したときに SHA-256 を記録します。ホストは `runtime/agentrun/run_checked.sh` を通して、記録と同じときだけ実行します。中身は一度に読み込んでから動かすので、あとから足した行は動きません。書き換えられていれば「…は、準備したあとで書き換えられています」と表示して、終了コード 126 で止まります。
+
+**リポジトリの中の run の置き場所は、成果物だけが見える**
+
+| コンテナから見えるもの | 見えないもの |
+| --- | --- |
+| `/workspace/.agent-runs/<run_id>/artifacts/`（読み取り専用） | `latest`、ほかの run の `home/`・`live/`・`prompt.txt`・`goal.yaml` など、`.sessions/`（会話の記録）、`.hold/`（確保ジョブのフォルダ） |
+
+- 前の run の報告書や指標は、同じパス（`/workspace/.agent-runs/<run_id>/artifacts/…`）で読めます。エージェントへの指示で `/workspace/.agent-runs/latest/…` やほかの run の `live/` を読ませていたら、run 名の `artifacts/` に直してください。
+- 対象は、その run の置き場所、リポジトリ直下の `.agent-runs`、そして agentrun が使ったことを `~/.agentrun/runs-folders` に記録したリポジトリの中の置き場所です。確保ジョブのフォルダ（`~/.agentrun/hold-folders.txt`）と `~/.agentrun`（`--repo ~` のとき）は、リポジトリの中にあれば空に見えます。
+- 隠す準備は、計算ノードでコンテナを起動する直前に、ホスト側の `python3`（3.7 以上）で行います。準備に失敗したとき（`python3` が動かない、`.runs-view` を作れない、など）は「リポジトリの中の run の置き場所（.agent-runs）を隠せなかったので、起動しません」と表示して、セッションを始めません。
+- 置き場所は、`/workspace` に渡すのと同じリポジトリのパスから、計算ノードの上で探します。ログインノードと計算ノードで実体のパスが違う環境（ログインノードだけ `/home` がリンク、autofs など）でも、`/workspace` に見えている置き場所は隠れます。念のため、コンテナの中で `ls -a /workspace/.agent-runs` を実行し、`latest`・`.sessions` が見えないことを一度確かめてください。
+- 隠す置き場所はセッションが始まるときに決めます。そのあとでリポジトリのサブフォルダに初めてできた `.agent-runs` は、動いているセッションからは見えます。`--bind` で追加したフォルダも隠しません。ほかのリポジトリの `.agent-runs` や `~/.agentrun` を含む場所はマウントしないでください。
+- 作業リポジトリの `.gitignore` に `.agent-runs/` を入れておくことをおすすめします（必須ではありません。ファイル変更の記録は `.agent-runs/` の下を自分で外します）。
 
 <a id="run-確認"></a>
 

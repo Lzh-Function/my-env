@@ -2,6 +2,8 @@
 
 `agentrun` は、Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Apptainer コンテナの中で動かすためのコマンドです。3 つのエージェントは同じ扱いで、どれでも同じ機能を使えます。エージェントを省略すると Claude Code を使います。
 
+この版は **v1.0.1** です（[リリースノート](RELEASE_v1.0.1.md)）。de3ffe2 から入れ替える人は、先に[入れ替えの手順](UPGRADE_FROM_DE3FFE2.md)を読んでください。
+
 このページは入口です。まず「[はじめての方へ](#はじめての方へ)」で最初のセッションまで進み、あとは「[やりたいことから探す](#やりたいことから探す)」から必要な章を開いてください。
 
 ## 言葉の使い方
@@ -45,6 +47,10 @@
 | API トークンや GitHub を使わせる | `secrets/.env`・`secrets/gh.env` | [外部サービスの認証情報](manual/configuration.md#外部サービスの認証情報) |
 | スキルや外部ツールを足す | `agentrun skill-install`・`agentrun extension add` | [スキル・拡張](manual/extending.md) |
 | うまく動かない | `agentrun doctor` | [困ったとき](manual/troubleshooting.md) |
+| 新しく出たエラーの意味を知る | （「…は、準備したあとで書き換えられています」など） | [v1.0.1 から出るメッセージ](manual/troubleshooting.md#v101-から出るメッセージ) |
+| コンテナの中から見えるもの・変えられないものを知る | — | [コンテナの中から変えられないもの](manual/outputs.md#コンテナの中から変えられないもの) |
+| 古い版（de3ffe2）から入れ替える | `git pull --ff-only` | [de3ffe2 から v1.0.1 に入れ替える](UPGRADE_FROM_DE3FFE2.md) |
+| この版で変わったことを知る | — | [v1.0.1 のリリースノート](RELEASE_v1.0.1.md) |
 | コマンドとオプションを一覧で見る | `agentrun --help` | [コマンド一覧](manual/commands.md) |
 
 ## 章の一覧
@@ -55,16 +61,18 @@
 | [2. セッションを起動する](manual/sessions.md) | 対話・バッチ・確保ジョブ・ジョブへの相乗り・テンプレート・目標ファイル・実験・再開 |
 | [3. ウィザードで操作する](manual/wizard.md) | `agentrun wizard` の流れ、その他の機能、入力と取り消し |
 | [4. 全体を見渡す・セッションに話しかける](manual/overseer.md) | 監督セッション、伝言、グループチャット |
-| [5. 作業場所と出力を確かめる](manual/outputs.md) | `/workspace`・`/runs` などの場所、実行ディレクトリ、状態・ログ・成果物 |
+| [5. 作業場所と出力を確かめる](manual/outputs.md) | `/workspace`・`/runs` などの場所、実行ディレクトリ、コンテナの中から変えられないもの、状態・ログ・成果物 |
 | [6. 会話履歴を残す・探す](manual/history.md) | 保存のタイミングと場所、セッションログ、検索、Obsidian への書き出し |
 | [7. エージェント同士で監査する](manual/cross-review.md) | 監査の依頼、質疑応答、再監査、設定 |
 | [8. エージェントの設定を変える](manual/configuration.md) | エージェントごとの設定、共通の指示、フック、秘密情報、GitHub の仲介 |
 | [9. スキル・拡張・道具を足す](manual/extending.md) | スキル、拡張、Rust と日本語 LaTeX |
-| [10. 困ったとき・動作の確認](manual/troubleshooting.md) | よくある問題と対処、agentrun が守っていること、試験 |
+| [10. 困ったとき・動作の確認](manual/troubleshooting.md) | よくある問題と対処、v1.0.1 から出るメッセージ、agentrun が守っていること、試験 |
 | [11. コマンドとオプションの一覧](manual/commands.md) | すべてのコマンドと主なオプション |
 
 ## 関連する文書
 
 - [README](../README.md)：リポジトリの構成と概要
 - [HANDOVER.md](HANDOVER.md)：開発の引き継ぎ（開発する人向け）
+- [RELEASE_v1.0.1.md](RELEASE_v1.0.1.md)：v1.0.1 で直したこと、変わる動作、残る制約
+- [UPGRADE_FROM_DE3FFE2.md](UPGRADE_FROM_DE3FFE2.md)：de3ffe2 から v1.0.1 に入れ替える手順
 - 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)
