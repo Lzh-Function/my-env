@@ -183,7 +183,10 @@ class DispatcherTests(DispatcherBase):
         run = self.fake_run("nosrun")
         (self.folder / "queue" / "n.json").write_text(json.dumps(
             hold.signed_entry(KEY, "queue", run, queued_at=time.time(), files=hold.run_files(run))))
-        (self.bin / "srun").unlink()
+        # srun that cannot be executed at all (a missing interpreter), found before any real srun on
+        # PATH (the pseudo-cluster image has one).
+        (self.bin / "srun").write_text("#!/nonexistent/interpreter\n")
+        (self.bin / "srun").chmod(0o755)
         self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
         alive, output = self.dispatch(lambda: False, seconds=4)
         self.assertTrue(alive, output)

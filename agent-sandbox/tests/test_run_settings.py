@@ -217,10 +217,9 @@ write_plan experiment "$6" "$1" "$4" "$GPUS" "$TIME_LIMIT" task "$5" "$PARTITION
                 settings.restore(run, new)
                 restored = (new / "home" / settings.CONFIG[agent]).read_bytes()
                 if agent in ("claude", "antigravity"):
-                    # Only the preferences come back; the rest is the current definition (G2 fix).
-                    key = "effortLevel" if agent == "claude" else "model"
-                    template = json.loads((ROOT / "agents" / agent / "settings.json").read_text())
-                    self.assertEqual(json.loads(restored), {**template, key: "medium"})
+                    # The person's settings come back as saved; its guards were intact, so the
+                    # current guards put back change nothing (run_settings.with_guards).
+                    self.assertEqual(json.loads(restored), json.loads(expected))
                 else:
                     self.assertEqual(restored, expected)
                 self.assertEqual(
