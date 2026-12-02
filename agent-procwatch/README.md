@@ -35,8 +35,10 @@ procwatch stop train               # プロセスグループごと止める（1
 - `run` は、どのくらいかかるか分からないコマンド向けです。出力をそのまま表示し、終われば元のコマンドの終了コードで戻ります。`--detach-after`（既定 100 秒、`PROCWATCH_DETACH_AFTER`）を過ぎても動いていれば、プロセスは止めずに記録に引き継ぎ、名前を表示して終了コード 124 で戻ります。名前は `--name` で付けるか、コマンドから自動で作ります（`eval-153012` など）。ツールの時間制限で打ち切られる前に手を離せます。
 - 名前（`train` など）は自分で付けます。英数字と `.` `_` `-` の 64 文字までです。
 - コマンドは、起動したときのフォルダで動きます。パイプや `&&` を使うときは `bash -c '…'` で包みます。
-- 出力は記録フォルダの `NAME.log` に書きます。`--log FILE` で変えられます。
-- 実行中の名前は使えません。終わった名前を使い直すと、前の記録とログは `old/` に移します。
+- 出力は記録フォルダの `NAME.log` に書きます。`--log FILE` で変えられます。`--log` のファイルにすでに中身があれば、消さずに隣へ `NAME.<日時>.log` の名前で移してから始めます（`old/` の記録はそこを指します）。
+- 実行中の名前は使えません。終わった名前を使い直すと、前の記録とログは `old/` に移します。読めない記録も、上書きせず `old/` に移します。
+- `start`・`run` を同時に実行しても、同じ名前にはなりません（記録フォルダの `.names.lock` で順番にします）。
+- 起動したコマンドは、SIGHUP を既定の扱い（受けると終わる）で受け取ります。`procwatch stop NAME --signal HUP` が効きます。
 - 状態は次のどれかです。
   - **実行中**
   - **終了（exit N）**
@@ -66,8 +68,10 @@ procwatch prompt
 
 `procwatch hook pretool` は、エージェントがコマンドを実行する前に呼ばれ、記録の残らないバックグラウンド起動を拒みます。
 
-- 拒むもの：`nohup`、`setsid`、`disown`、末尾の `&`、`tmux new -d`、`screen -dm`、Claude Code の `run_in_background`。
-- 拒まないもの：`2>&1`、`&>`、`&&`、引用符の中の `&`、同じコマンドの中で `wait` する `&`、procwatch 自身のコマンド。
+- コマンドは、シェルと同じように分けて読みます。コマンドとして実行される位置の語は、引用やバックスラッシュを外した名前で判断します（`"tmux" new -d`、`'bash' -c 'a &'`、`\nohup`、`env`・`nice`・`timeout`・`command`・`exec` の後ろの `"nohup"` も拒みます）。
+- 拒むもの：`nohup`、`setsid`、`disown`、末尾の `&`（数字のすぐ後ろの `sleep 600&` も）、`tmux new -d`・`tmux new -ds`、`screen -dm`、Claude Code の `run_in_background`。`bash -c`・`sh -c`・`eval` の中の `&` も見ます。procwatch 自身をバックグラウンドで動かす `procwatch start NAME -- cmd &` も拒みます。
+- 拒まないもの：`2>&1`、`&>`、`&&`、引用符の中の `&`、後ろに単独の `wait` コマンドがある `&`、procwatch 自身のコマンド（同じ行のほかのコマンドは見ます。`procwatch list; nohup x &` は拒みます）、引数に引用付きで書いた語（`echo "nohup"`、`grep 'tmux new -d' f`）。
+- 引用のない `grep nohup file` のような語は、これまでどおり拒みます。
 - 拒むときは、`procwatch start` と `procwatch run` を案内します。
 - `PROCWATCH_GUARD=off` で無効になります。対話セッションでも入れて構いません。
 - 前面で長く走るコマンド（`python train.py` を普通に実行するなど）は、実行前には見分けられないので拒みません。そのためにエージェント向けの使い方で `procwatch run` を勧めています。

@@ -71,11 +71,11 @@ URL 判定は `http(s)://`・`git@`・`ssh://`・`git://`・`*.git` のいずれ
 
 | スキル | 説明 |
 | ----- | ---- |
-| `uv` | Python プロジェクト・パッケージ・スクリプトの管理に使う `uv` コマンドのガイドです。`uv add`/`uv run`/`uvx` の使い分けや、仮想環境の作成・管理方法を説明します。 |
+| `uv` | Python プロジェクト・パッケージ・スクリプトの管理に使う `uv` コマンドのガイドです。`uv add`/`uv run`/`uvx` の使い分けや、仮想環境の作成・管理方法を説明します。`uv pip install` などはフックで止まるので、`requirements.txt` だけのプロジェクトは `uv add -r` か `uv run --with-requirements` を使うよう案内します。 |
 | `agentrun-contract` | agentrun コンテナ内でエージェントが書くべき出力ファイル・フォーマット・書き込みタイミングの一覧です。`live/status.json`・`artifacts/report.md` などの必須ファイルとモード別の追加要件、`verify-run` が何をチェックするかを記述します。 |
 | `ruff` | Python ファイルを編集した後の静的検査・整形手順です。`record_file_changes.py` フックは変更の記録だけでフォーマッタを自動実行しないため、`uvx ruff check --fix` と `uvx ruff format` を手動実行する必要があることを説明します。 |
 | `experiment-report` | `experiment`・`campaign` の各モードで書くべきモード固有ファイルのスキーマです。`artifacts/proposed_next.yaml`・`artifacts/proposed_train.sbatch` のフォーマットを記述します。 |
-| `pytest` | `uv run pytest` によるテスト実行と、結果を `/runs/live/stdout.log`、`artifacts/metrics.json` に記録する方法を説明します。プロジェクトのテストには uv を使い、システム Python はコンテナの起動やフックなどの基盤処理に使います。 |
+| `pytest` | `uv run pytest` によるテスト実行と、結果を `/runs/artifacts/pytest_output.txt` に追記し、`artifacts/metrics.json` に要約する方法を説明します（`live/` は agentrun とフックが書く場所なので使いません）。プロジェクトのテストには uv を使い、システム Python はコンテナの起動やフックなどの基盤処理に使います。 |
 | `research-latex` | 学術論文・技術報告書・モノグラフのテンプレートを使い、日英の研究文書を PDF にします。LuaLaTeX、Biber、構造検証、目視確認用のページ画像生成に対応します。付属の例は架空のデータです。 |
 | `personal-slides` | 自分のテンプレートと過去に手作りしたスライドを「スライド置き場」に取り込み、作り方（構成・タイトルの書き方・情報量・配色・図の置き方）を学んだうえで、似た過去スライドを複製・差し替えして新しい資料を作ります。 |
 | `yomiyasu` | 意味を保ちながら日本語を推敲します。文章の点検と修正前後の比較に使うツールを含みます。数値や研究上の主張の正しさは、別途検証します。名前を出して頼んだときだけ使います。 |
@@ -107,7 +107,9 @@ uv run --no-project python "$SKILL_ROOT/scripts/research_latex.py" render --proj
 地の文に書いた数値は、次の 2 つのコマンドで確かめます。
 
 - `verify`：`$REPORT_DIR/scripts/verify_claims.py` に登録した検査を動かします。検査は一次データから値を計算し直し、本文に書くべき文字列を返します。本文にその文字列がなければ失敗します。あわせて、数値を含むのに `\cite`・`\ref`・`\label` のない文と、引用先の位置（`\cite[表3]{key}`）のない引用を一覧にします。`build` の最後にも自動で実行されます（`--no-verify` で外せます）。時間のかかる検査は `slow=True` を付けて登録し、`verify --all` のときだけ動かします。
-- `crosscheck`：要旨の数値のうち、本文のどこにもないものを一覧にします。本文だけ直して要旨を直し忘れた箇所が見つかります。要旨は `abstract` 環境、なければ `% research-latex: summary-begin` と `% research-latex: summary-end` の行で囲んだ範囲です（academic と monograph のテンプレートには入っています）。結論や限界の節は `--region ファイル[:開始行-終了行]` で追加できます。
+- `crosscheck`：要旨の数値のうち、本文のどこにもないものを一覧にします。本文だけ直して要旨を直し忘れた箇所が見つかります。要旨は `abstract` 環境（行頭になくても見つけます。コメントの中の `\begin{abstract}` は数えません）、なければ `% research-latex: summary-begin` と `% research-latex: summary-end` の行で囲んだ範囲です（academic と monograph のテンプレートには入っています）。結論や限界の節は `--region ファイル[:開始行-終了行]` で追加できます。
+
+`verify` と `crosscheck` は、地の文の「数値＋`pt`・`mm`・`cm`・`in`・`em`・`ex`・`bp`」（「5 mm」「95 in」など）も数えます。TeX が長さとして受け取る場所は、レイアウトの値とみなして数えません：中身が長さだけの `[オプション]` や `{引数}`（`[2pt]`、`\vspace{5mm}`、`\textbf{5mm}` など）、`key=長さ`（`plus`/`minus` のグルーを含む）、`\parskip 2pt` のような長さの代入、単位付きの TikZ 座標（`(2cm,1cm)`、`(30:1cm)`）。地の文でも、括弧の中に単位付きの数値だけを並べた「(5mm, 7mm)」は座標とみなして数えません（割り切り）。
 
 長い文書では、修正のたびに `render --changed` を使うと、前回の画像化から変わったページとその前後 1 ページだけを画像にします。全ページの確認は、最初と提出前に `--all` で行ってください。同じ文書の `build` を 2 つ同時に動かすと中間ファイルが壊れるので、2 つ目は止まります。
 
@@ -120,6 +122,13 @@ uv run --no-project python "$SKILL_ROOT/scripts/research_latex.py" render --proj
 3. 作成後に、置き忘れた文字、はみ出し、空のプレースホルダー、普段より小さい文字や多すぎる文字量、使ったことのないフォントを自動で点検し、全ページを画像にして目視で確認します。はみ出しの判定は、自分の過去スライドを基準に較正します。
 4. 出力の隣に `<出力名>-report.md` を書き出します。点検結果と、作成時に起きたことを記録します。たとえば、別のテーマの過去資料から複製したため元のフォントと文字サイズを各文字に固定したスライド、テンプレートに同名のレイアウトがなく別のレイアウトを使ったスライド、持ち込んだ埋め込みフォントです。エージェントは資料を渡すときに、この内容を利用者に伝えます。
 
+取り込みと出力の決まり:
+
+- `.potx` のテンプレートは、取り込むときに `.pptx` の形に変えて保存します。以前の版で `.potx` をそのまま取り込んだライブラリも、開くときに変換するので、取り込み直さなくても使えます。
+- フォルダを指定して取り込むときは、ライブラリの中のもの、テンプレートの元ファイル、このスキルで作った出力（隣に `<名前>-report.md` があるもの）を飛ばします。ファイルを直接指定したときは、これまでどおり取り込みます。
+- `plan.json` の誤りで作成に失敗したときは、前の出力（`OUT.pptx`）をそのまま残します。作業中は同じフォルダに `.<名前>.*.pptx.tmp` ができますが、終わると必ず消えます。
+- 出力の権限は、前の出力があればそれを引き継ぎ、なければ umask どおりです。共有フォルダに出力すると、ほかの人からも読めます。
+
 フォントは次のように保ちます。複製したスライドは元のフォントのままです。差し替えた文字は、手本の同じ階層の段落の書式を引き継ぎます。1 つの段落の中でフォントを使い分ける場合は、文字ごとに手本のどの文字の書式を使うかを指定できます。過去資料のテーマやマスターがテンプレートと違う場合は、元の表示どおりのフォントとサイズを書き込んで固定します。過去資料の埋め込みフォントは出力に持ち込みます。
 
 ページ画像の作成には LibreOffice（`libreoffice-impress`）を使います。導入前のイメージでは画像化と目視確認ができないため、イメージを再ビルドしてください。テンプレートのフォントがコンテナにない場合は、画像では代わりのフォントで表示されます（保存される `.pptx` には影響しません）。ライセンスのあるフォントファイルを `ライブラリ/fonts/` に置くと、画像にもそのフォントを使います。`.ppt` や Keynote の資料は、先に `.pptx` に変換してください。
@@ -128,9 +137,9 @@ uv run --no-project python "$SKILL_ROOT/scripts/research_latex.py" render --proj
 
 ### yomiyasu による日本語の推敲
 
-`yomiyasu` も Claude Code・Codex・Antigravity で共有します。[nanaism/yomiyasu v2.5.0](https://github.com/nanaism/yomiyasu/tree/29d67ccb05e370b5958d72920a9cd1aa829dee80/skills/yomiyasu) から取り込み、MIT ライセンス、Unicode のライセンス告知、参考資料、文章確認用のスクリプトを含めています。取り込み元のコミットとローカル変更は `UPSTREAM.json` に記録しています。変更は、`SKILL.md` の冒頭にこの環境向けの説明を加えたことだけで、スクリプトは取り込み元のままです。
+`yomiyasu` も Claude Code・Codex・Antigravity で共有します。[nanaism/yomiyasu v3.4.1](https://github.com/nanaism/yomiyasu/tree/3979c750b5e1fe9892bd47bb354f0fb51d534ff2/skills/yomiyasu) から取り込み、MIT ライセンス、Unicode のライセンス告知、参考資料、文章確認用のスクリプトを含めています。取り込み元のコミットとローカル変更は `UPSTREAM.json` に記録しています。変更は、`SKILL.md` にこの環境向けの節（Capsule integration）を加えたことだけで、スクリプトは取り込み元のままです。
 
-`yomiyasu` は、利用者が名前を出して頼んだとき（`/yomiyasu`、「yomiyasu で推敲して」など）だけ使われます。v2 からは、最終稿の lint と原文との差分検査を `yomiyasu_check.py run` でまとめて実行し、提出直前に `verify` で記録と照合します。コンテナ内では検査の記録を `/runs` に残すため、`--state-dir` を指定します。
+`yomiyasu` は、利用者が名前を出して頼んだとき（`/yomiyasu`、「yomiyasu で推敲して」など）と、スキルを使った日本語の推敲をはっきり頼んだときだけ使われます。名前だけで呼んで文章を渡さなければ、直前の返答の本文か、作業フォルダの直下の `.md`・`.txt` を推敲します（最終稿は別の名前で保存し、原文は書き換えません）。v2 から、最終稿の lint と原文との差分検査を `yomiyasu_check.py run` でまとめて実行し、提出直前に `verify` で記録と照合します（v3 でも同じです。ファイルに保存しないときは `run --stdin` と `verify --final -` を使います）。コンテナ内では検査の記録を `/runs` に残すため、`--state-dir` を指定します。
 
 ```bash
 SKILL_ROOT=/home/sandbox/ai-agent-config/common/skills/yomiyasu
@@ -150,9 +159,9 @@ LaTeX 文書では、TeX コマンドや数式を変えずに本文を推敲し�
 
 ### natural-japanese による日本語文書の作成と推敲
 
-`natural-japanese` も Claude Code・Codex・Antigravity で共有します。[coji/natural-japanese v1.6.4](https://github.com/coji/natural-japanese/tree/25a8638b780037a2012e2bb3f624a0b1710666fb/skills/natural-japanese) から取り込み、リポジトリ直下の MIT ライセンスを同梱しています。取り込み元のコミットとローカル変更は `UPSTREAM.json` に記録しています。`SKILL.md` の冒頭にこの環境向けの説明を加えた以外は、取り込み元のままです。
+`natural-japanese` も Claude Code・Codex・Antigravity で共有します。[coji/natural-japanese v2.0.0](https://github.com/coji/natural-japanese/tree/1fb57128a2f0d160e61320154226fdc86343ee2a/skills/natural-japanese) から取り込み、リポジトリ直下の MIT ライセンスを同梱しています。取り込み元のコミットとローカル変更は `UPSTREAM.json` に記録しています。`SKILL.md` にこの環境向けの節（Capsule integration）を加えた以外は、取り込み元のままです。
 
-議事録、調査レポート、社内ガイド、PR の説明文、スライド構成など、仕事の日本語文書を書く・直す依頼で使われます。`natural-japanese score` で、文書を書き換えずに AI らしさを診断できます。名前を出して頼んだときだけ動く `yomiyasu` と違い、日本語の文書作成や「読みやすくしたい」「AI っぽい」といった依頼でも使われます。
+議事録、調査レポート、社内ガイド、PR の説明文、スライド構成など、仕事の日本語文書を書く・直す依頼で使われます。`natural-japanese score` で、文書を書き換えずに AI らしさを診断できます。名前を出して頼んだときだけ動く `yomiyasu` と違い、日本語の文書作成や「読みやすくしたい」「AI っぽい」といった依頼でも使われます。v2 では、和語の動詞を名詞にした言い方（「事実の確かめ」→「事実の確認」）も lint で拾います。主張と根拠の対応や矛盾といった論旨の点検は、このスキルの範囲外です（取り込み元の別のスキル `critical-thinking` の仕事で、この環境には入れていません）。
 
 検出用のスクリプトは、作業ディレクトリが `/workspace` なので、絶対パスで実行します。
 
@@ -196,14 +205,16 @@ agentrun extension remove agent-procwatch                   # 外す
 | 項目 | セッションでの扱い |
 | --- | --- |
 | フォルダ | コンテナの `/opt/agentrun-extensions/<name>` に読み取り専用でマウントします。 |
-| `path` | フォルダの中の指定したフォルダを、エージェントの `PATH` に足します。 |
+| `path` | フォルダの中の指定したフォルダを、エージェントの `PATH` に足します。使える文字は英数字と `.` `_` `/` `-` だけです。 |
 | `env`・`env_batch`・`env_interactive` | 環境変数を渡します。`env_batch` は一括実行だけ、`env_interactive` は対話セッションだけです。`PATH`・`HOME`・`AGENTRUN_*` の一部は変えられません。 |
 | `hooks` | フックを、その run のエージェントの設定に agentrun のフックと並べて足します。Claude Code は `~/.claude/settings.json`、Codex は `~/.codex/hooks.json`、Antigravity は `~/.gemini/config/hooks.json` の run 用の写しです。使えるイベントは `PreToolUse`・`PostToolUse`（`matcher` を指定できます）・`Stop` です。フックには各 CLI の入力がそのまま渡り、答えも各 CLI の形式で返します（agentrun の `worker_hook.py` は通りません）。 |
 | `rules` | 指定したファイルの中身を、エージェントの共通ルールに足します。その run 用に、エージェントのルールファイル（`agents/claude/CLAUDE.md`・`agents/codex/AGENTS.md`・`agents/antigravity/GEMINI.md`）の後ろに足した写しを作り、元のファイルの代わりにマウントします。共通ルールなので、`/clear` や会話の要約のあとも効き続けます。開始プロンプトには足しません。 |
 
 - 相互監査のレビュー担当には、拡張は届きません。レビュー担当は別の home と、絞った環境変数で動くためです。
 - run が使った拡張は `RUN/extensions.json` に記録します。起動スクリプトはこの記録に従います。resume したときは、そのときに登録されている拡張を使います。
-- 登録した拡張のフォルダが消えたり定義が壊れたりしていると、起動時に「拡張を使えないので、今回は外して起動します」と表示して、その拡張なしで起動します。登録時の `add` は、定義を確かめて誤りがあれば登録しません。
+- 登録した拡張のフォルダが消えたり定義が壊れたりしていると、起動時に「拡張を使えないので、今回は外して起動します」と表示して、その拡張なしで起動します。登録時の `add` は、定義を確かめて誤りがあれば登録しません。`path` に英数字と `.` `_` `/` `-` 以外を含む、以前に登録した拡張も、起動時に外れます（警告が出ます）。
+- 登録のあとで定義の名前が変わり、同じ `name` の拡張が 2 つになったときは、先に登録したものだけを使います。
+- run の `extensions.json` はコンテナの中から書けた場所にあるので、起動の前に検証し直し、不正な項目は外します。
 - 拡張のフォルダは、計算ノードからも同じパスで読める場所に置いてください（`ROOT_DIR` と同じ扱いです）。計算ノードからホームが見えない構成では、ホームの下に置いた拡張ではセッションが起動しません（コンテナへのマウントに失敗します）。作業領域の中に置きます。
 - 拡張のフォルダのパスにはカンマ・コロンを、環境変数の値にはカンマを使えません（Apptainer の `--bind` と `--env` が区切りとして扱うため）。`add` で断ります。
 

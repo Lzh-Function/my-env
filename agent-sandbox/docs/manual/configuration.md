@@ -65,7 +65,7 @@ $HOME/.agentrun/auth/claude/.claude.json
 | `common/hooks` | → `/home/sandbox/.claude/hooks:ro` |
 | `agents/claude/skills` | → `/home/sandbox/.claude/skills:ro` |
 
-Claude Code の設定は実行専用ホーム内の通常ファイルなので、`/effort` などによる設定の保存が可能です。終了時に `saved_settings/settings.json` へ退避し、`resume` で引き継ぎます。`--fresh-config` を指定した再開では、リポジトリの設定から作り直します。
+Claude Code の設定は実行専用ホーム内の通常ファイルなので、`/effort` などによる設定の保存が可能です。終了時に `saved_settings/settings.json` へ退避し、`resume` で引き継ぎます。引き継ぐのは利用者の変更（`/model`、`/effort`、`/permissions` で足した許可、`statusLine` など）で、ガード（`hooks`、`disableAllHooks`、`allowManagedHooksOnly`、`permissions.deny` の今の項目）は、再開する時点の `agents/claude/` の定義から戻します。保存した設定はコンテナの中から書き換えられたかもしれず、agentrun の更新でガードが変わることもあるためです。`permissions.deny` に自分で足した項目は残ります。`--fresh-config` を指定した再開では、リポジトリの設定から作り直します。
 
 #### Codex
 
@@ -113,7 +113,7 @@ $HOME/.agentrun/auth/codex/.codex/auth.json
 | `container_config/config.toml` | → `<run_dir>/home/.codex/config.toml` |
 | `common/skills/*` | → `<run_dir>/home/.codex/skills/*`（シンボリックリンク） |
 
-Codex の設定は、実行ごとのホームディレクトリへコピーするため書き込み可能です。終了時に `saved_settings/config.toml` へ退避し、`resume` で引き継ぎます。信頼設定の保存エラーが出る場合は `/home/sandbox/.codex/config.toml` がファイル単位のバインドマウントになっていないか確認してください。
+Codex の設定は、実行ごとのホームディレクトリへコピーするため書き込み可能です。終了時に `saved_settings/config.toml` へ退避し、`resume` でそのまま引き継ぎます（Codex のフックは読み取り専用の `/etc/codex/requirements.toml` にあるためです）。信頼設定の保存エラーが出る場合は `/home/sandbox/.codex/config.toml` がファイル単位のバインドマウントになっていないか確認してください。
 
 #### Antigravity
 
@@ -177,7 +177,7 @@ $HOME/.agentrun/auth/antigravity/.gemini/antigravity-cli/installation_id
 
 フックは、共通フック（`common/hooks/*.py`）を `worker_hook.py --antigravity <イベント>` 経由で呼びます。agy のフックは `toolCall.name` / `toolCall.args`（例: `run_command` の `CommandLine`、`read_file` の `Path`）を渡し、標準出力の JSON（`{"decision": "deny", "reason": ...}`）で止めるため、`worker_hook.py` が Claude Code / Codex の形に変換して共通フックを動かし、答えを agy の形に戻します。止めた理由は、そのまま agy に表示されます。
 
-設定は実行専用ホーム内の通常ファイルなので、`/model` などによる設定の保存が可能です。終了時に `saved_settings/settings.json` へ退避し、`resume` で引き継ぎます。`--fresh-config` を指定した再開では、リポジトリの設定から作り直します。
+設定は実行専用ホーム内の通常ファイルなので、`/model` などによる設定の保存が可能です。終了時に `saved_settings/settings.json` へ退避し、`resume` で引き継ぎます。Claude Code と同じく、ガード（`enableTerminalSandbox`、`disableAllHooks`、`permissions.deny` の今の項目）は再開する時点の定義から戻し、ほかの変更は引き継ぎます。`--fresh-config` を指定した再開では、リポジトリの設定から作り直します。
 
 会話は `~/.gemini/antigravity-cli/` の `conversations/`（会話ごとのデータベース）と `brain/`（会話ごとの記録 `transcript.jsonl`）に保存し、セッション保存領域に残します。最初の起動で表示されるテーマ選択などの初期設定は、セッション保存領域の `cache/onboarding.json` に完了済みとして記録してから起動するため、表示されません。サブエージェントの会話は再開の対象にしません。
 
@@ -237,7 +237,9 @@ agentrun sync-antigravity
 agentrun validate
 ```
 
-全ての `common/hooks/*.py` は、各エージェントの定義ファイルで `active`（有効）または `ignored`（対象外） に分類されている必要があります。未分類フックがあると `validate` は失敗します。
+全ての `common/hooks/*.py` は、各エージェントの定義ファイルで `active`（有効）または `ignored`（対象外） に分類されている必要があります。未分類フックがあると `validate` は失敗します。`shell_words.py`（ガード用のフックが使う、コマンド行の分解の部品）と、廃止した `git_worktree_auto_create.py` は `ignored` です。
+
+`sync-claude` などは、フックの生成か `jq` が失敗したときは `agents/` のファイルを置き換えずに失敗で終わります（「…は変えていません」）。
 
 3 つのエージェントの定義ファイルは同一のイベント × 照合条件形式を使います。照合条件は各 CLI のツール名で書きます（Claude Code / Codex は `Bash` など、Antigravity は `run_command`・`read_file`・`write_file`・`edit_file` など）。
 
@@ -255,11 +257,22 @@ agentrun validate
 
 | フック | 役割 |
 | ---- | ---- |
-| `block_dangerous_command.py` | `rm -rf /`・`rm -rf ~`、`mkfs`、`ssh`、`sudo` と、秘密ファイル（`.ssh/`、`id_rsa`/`id_ed25519`、`auth.json`、`.credentials.json`、`.env`/`.env.*`、`secrets/`、`.bashrc` など）へのアクセスをブロックします。判定はファイル名・パスだけで、`token`・`secret` といった単語（`AutoTokenizer`、`--max-new-tokens` など）では止めません。環境変数の値は対象外です。コマンド実行ツールとファイル系ツール（`Read` / `Edit` / `Write` / `apply_patch`、Antigravity の `read_file` / `write_file` / `edit_file` など）の両方に適用されます。Codex の `apply_patch` はパッチ本文ではなく、対象ファイルのパス（`*** Update File:` などの行）だけを判定します。 |
+| `block_dangerous_command.py` | `rm -r` で `/`・`~`（`$HOME`）・`/home`・`/workspace`・`/runs`・`/scratch` そのもの（とその `/*`）を消すこと、`mkfs`、`ssh`、`sudo` と、秘密ファイル（`.ssh/`、`id_rsa`/`id_ed25519`、`auth.json`、`.credentials.json`、`antigravity-oauth-token`、`.env`/`.env.*`、`secrets/`、`.bashrc` など）へのアクセスをブロックします。それらの下の片付け（`rm -rf /scratch/...` など）はできます。判定はファイル名・パスだけで、`token`・`secret` といった単語（`AutoTokenizer`、`--max-new-tokens` など）では止めません。環境変数の値は対象外です。コマンド実行ツールとファイル系ツール（`Read` / `Edit` / `Write` / `Grep` / `Glob` / `NotebookEdit` / `apply_patch`、Antigravity の `read_file` / `write_file` / `edit_file` など）の両方に適用されます。Codex の `apply_patch` はパッチ本文ではなく、対象ファイルのパス（`*** Update File:` などの行）だけを判定します。下の「ガードの見方」も参照してください。 |
 | `check_login_node.py` | Slurm ログインノード上での計算用コマンド（`python`、`pytest`、`jupyter`、`torchrun` 等）をブロックします。`SLURM_JOB_ID` が設定されていない場合のみ動作するため、計算ノード内では処理を制限しません。 |
-| `check_pip_forbidden.py` | `pip` の直接呼び出しと `uv pip install`/`uninstall`/`sync`/`compile` をブロックします。パッケージ管理は `uv add`/`uv remove` を使います。`uv pip list`/`show`/`freeze`/`check` は許可されます。 |
+| `check_pip_forbidden.py` | `pip` の直接呼び出し（`python -m pip`、`uv run pip`、`uv run python -m pip`、`uv run -m pip` を含む）と `uv pip install`/`uninstall`/`sync`/`compile` をブロックします。パッケージ管理は `uv add`/`uv remove` を使います。`requirements.txt` だけのプロジェクトは `uv add -r requirements.txt` か `uv run --with-requirements requirements.txt …` を使います（`uv` スキルにも同じことを書いています）。`uv pip list`/`show`/`freeze`/`check` は許可されます。 |
 | `check_sbatch_forbidden.py` | Slurm ジョブ割り当ての内部（`SLURM_JOB_ID` が設定されている環境）での `sbatch`/`salloc` 呼び出しをブロックします。ネストしたジョブ投入を防ぎます。 |
 | `git_branch_guard.py` | `git rebase` と `.git` ディレクトリへの直接操作をブロックします。`git push`（強制pushを含む）・`git fetch`・`git pull`・`git merge` は許可します。Claude では定義ファイルの `if: "Bash(git *)"` フィルタにより、git コマンド以外では発火しません。 |
+
+<a id="guard-hooks"></a>
+
+**ガードの見方**（`block_dangerous_command.py`・`check_pip_forbidden.py`・`check_sbatch_forbidden.py`）:
+
+- コマンド行は、シェルと同じように分けてから 1 つずつ見ます（部品は `shell_words.py`）。複数行の 2 行目以降、パイプ、`;`・`&&`、`$( )` とバッククォート、`bash -c '…'`、`eval`、`env`・`timeout`・`nice`・`nohup` などの前置き、`/usr/bin/ssh` のような絶対パスの中まで見ます。`$( )` の中のヒアドキュメント（`git commit -m "$(cat <<'EOF' … EOF)"` のコミットメッセージなど）も正しく分け、その後ろのコマンドも見ます。引用や `$( )` が閉じていないときは、以前の版と同じく、文全体を行頭と `;` `&` `|` `(` `` ` `` の後ろで探します。
+- 秘密ファイルの判定では、引用の中の語（`grep "auth.*"`、`find -name 'auth*'`）はグロブとして扱いません。引用のないグロブが秘密ファイルを指すとみなすのは、ドットと 1 文字以上で始まる（`.b*` は `.bashrc` に当たる）、文字そのままの 3 文字以上で始まる（`id_*`、`sec*`）、文字そのままが合わせて 4 文字以上ある（`au*.json`）ときです。`id*`、`se*`、`*.json` は通ります。`.ssh` をパスの一部に持つ語（`ls ~/.ssh`、`cd ~/.ssh`）は止めます。
+- `Grep`（と Antigravity の grep 系のツール）は、CLI のログイン情報や `~/.ssh` を含むフォルダ（`/`、`/home`、`~`、`/runs`、`/runs/home`、`~/.claude`、`~/.codex`、`~/.gemini`、`.agent-runs` の中のどこか）から検索するときは止めます。`glob` でログイン情報のファイルが外れる（`*.py` など）なら通ります。ファイル名だけを返す `Glob` は対象外です。`path` がなければ、ツールの作業フォルダで判断します。
+- Antigravity では、ガード用のフックが異常終了したときは、その呼び出しを止めます（以前は通していました）。
+- 止めたときの理由の文（英語）は、機械も読むので以前のままです。新しく足した理由の文（読めない入力やフックの異常終了）は日本語です。
+- ガードは事故を防ぐための層で、隔離の根拠ではありません。実行中に組み立てた文字列（変数、コマンドの出力）やスクリプトファイルの中は見ません。隔離はコンテナが担います（[コンテナの中から変えられないもの](outputs.md#コンテナから変えられないもの)）。
 
 <a id="posttooluse-コマンド実行後"></a>
 
@@ -269,7 +282,7 @@ agentrun validate
 
 | フック | 役割 |
 | ---- | ---- |
-| `git_worktree_auto_create.py` | `git checkout -b <branch>` または `git switch -c <branch>` の直後に、`../<branch>` に作業ツリーを自動作成します。 |
+| `git_worktree_auto_create.py` | 廃止しました。どのエージェントにも登録しません。新しいブランチはすでに今の作業ツリーで使われていて、コンテナの中では `/workspace` の親に書けないため、動いたことがありませんでした。以前の版で起動した run の設定がこの名前を指していてもエラーにならないよう、何もしないファイルだけを残しています。 |
 | `update_run_status.py` | 実行されたコマンドのツール名とコマンド文字列を `live/command_log.jsonl` に追記し、`live/status.json` を更新します。Claude Code と Codex では、セッションログの返答の途中の確認（`session_log.py` の判定）もここで行います。コマンドの出力は記録しません（`env` の結果などから秘密情報の値が実行ディレクトリに残るのを防ぐため）。書き込み先は `AGENTRUN_DIR`、未設定なら `/runs` です。 |
 | `record_file_changes.py` | 下の「ファイル編集後の処理」と同じフックです。`sed -i`、リダイレクト、スクリプト、`git checkout` などコマンド経由の変更も記録するため、コマンドの後にも動かします。 |
 
@@ -281,7 +294,7 @@ agentrun validate
 
 | フック | 役割 |
 | ---- | ---- |
-| `record_file_changes.py` | 作業リポジトリ（`/workspace`）で変わったファイルと変わった行数を、時刻とともに 1 ファイル 1 行で `live/events.jsonl` に書きます（例: `{"ts": "2026-11-20T16:40:01+09:00", "event": "file_change", "file": "src/train.py", "added": 3, "removed": 1}`。新規・削除・バイナリのファイルには `created` / `deleted` / `binary` が付きます）。ツールの引数は読まず、前回見たときの内容（初めてのファイルは Git の `HEAD`）と今のファイルを比べるため、どの方法で書き換えても記録されます。エージェントには何も返さないので、トークンを使いません。前回の内容は `scratch/.file-changes/` に置きます。Git 管理外の作業ディレクトリでは記録しません。`.gitignore` で除外したファイルは対象外です。フォーマッタは自動実行しません。 |
+| `record_file_changes.py` | 作業リポジトリ（`/workspace`）で変わったファイルと変わった行数を、時刻とともに 1 ファイル 1 行で `live/events.jsonl` に書きます（例: `{"ts": "2026-11-20T16:40:01+09:00", "event": "file_change", "file": "src/train.py", "added": 3, "removed": 1}`。新規・削除・バイナリのファイルには `created` / `deleted` / `binary` が付きます）。ツールの引数は読まず、前回見たときの内容（初めてのファイルは Git の `HEAD`）と今のファイルを比べるため、どの方法で書き換えても記録されます。エージェントには何も返さないので、トークンを使いません。前回の内容は `scratch/.file-changes/` に置きます（`index.json` は毎回別の一時ファイルを経て書き換えるので、フックが同時に動いても壊れません）。Git 管理外の作業ディレクトリでは記録しません。`.gitignore` で除外したファイルは対象外です。どの深さの `.agent-runs/`（`sub/.agent-runs` など）と `.agentrun.lock` も記録しません。2 MB を超えるファイルは読まず、大きさと更新時刻だけで `binary` として記録し、写しも作りません。run の最初の呼び出しでは、起動（`launch.json`）より前からの変更を基準として扱い、イベントを出しません。フォーマッタは自動実行しません。 |
 
 <a id="stop"></a>
 
@@ -383,6 +396,7 @@ agentrun doctor --agent claude   # gh-broker:token が [OK] になることを�
 - `--body-file FILE` はクライアント（コンテナ内）がファイルを読み、`--body-file -` に置き換えて標準入力で送ります。仲介サービス側でパスを開くことは一切ありません。そのため仲介サービス側で読めるパスを制限する必要はありません（エージェントはコンテナ内で読めるファイルなら `--body-file` を使わなくても本文に書けるため、クライアント側でのパス制限は防御になりません）。
 - `pr create` で `--head` を省略すると、クライアントがコンテナ内の現在のブランチを `--head` として付けます（仲介サービスは Git リポジトリの外で `gh` を実行するため）。
 - `gh` コマンドの返す出力と仲介ログからは、トークン文字列を `***` に置き換えます。実行・拒否したコマンドとGit通信のHTTP状態は `live/gh_broker.log` に記録します。Gitの通信データはそのまま中継し、仲介サービスが付けた認証ヘッダーはエージェントへ返しません。`issue close`・`pr close` の `--comment` の本文と `--title` はログに文字数だけを残します。
+- 制御文字（NUL など。タブと改行は除く）を含む引数は拒否します。理由には引数の位置（`argument N`）だけを書き、値は書きません。リポジトリ名やブランチ名の末尾の改行も通しません。ログの行の制御文字と改行は `\xNN` の形で書きます。
 - 実行が終わると仲介サービスは停止し、ソケットディレクトリは削除されます。
 
 制限と注意:
@@ -394,7 +408,7 @@ agentrun doctor --agent claude   # gh-broker:token が [OK] になることを�
 - コンテナ内の `/usr/bin/gh` を直接呼ぶことはできますが、認証情報が無いため認証の必要な操作は失敗します。
 - `gh` はイメージ（`base-system.def`）に入っています。`gh` 追加前にビルドした `.sif` の場合は再ビルドしてください。`git pull` で `base-system.def` が更新されていれば `build-images.sh --run` でシステムイメージが作り直されます。確実に作り直す場合は `--run --force` を使います。
 - 隔離は Apptainer の名前空間と「トークンファイルをマウントしない」ことに依存しています。同じ UID で動くため、カーネルの脆弱性などによるコンテナからの脱出までは防げません。
-- Claude・Codex・Antigravityの設定と共通フックでは、強制pushを含むpush・fetch・pull・mergeを禁止しません。GitHubが受け付けるかは、トークンの権限とリモート側のブランチ保護で決まります。保護したいブランチ（`main` など）はGitHubのブランチ保護で強制pushと削除を禁止してください。既存runをresumeする際は、保存済みClaude設定にある旧 `Bash(git push *)` 拒否だけを取り除き、ほかの設定は保持します。
+- Claude・Codex・Antigravityの設定と共通フックでは、強制pushを含むpush・fetch・pull・mergeを禁止しません。GitHubが受け付けるかは、トークンの権限とリモート側のブランチ保護で決まります。保護したいブランチ（`main` など）はGitHubのブランチ保護で強制pushと削除を禁止してください。既存runをresumeする際も、保存済みClaude設定にある旧 `Bash(git push *)` 拒否は引き継ぎません（禁止の規則は再開する時点の定義から戻します）。
 
 ---
 

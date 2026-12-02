@@ -111,6 +111,11 @@ antigravity $HOME/.gemini/antigravity-cli/antigravity-oauth-token
 
 実行中のセッションにも反映します。`auth login` と `auth import` は、保管場所を更新した後、Slurm ジョブが実行中の run を探し、その作業用 HOME と監査担当の HOME にある認証ファイル（Claude Code は `.claude/.credentials.json`、Codex は `.codex/auth.json`、Antigravity は `antigravity-oauth-token` と `installation_id`）を書き換えます。対象は、起動時に登録した run、実行中ジョブの作業ディレクトリとカレントディレクトリにある `.agent-runs/` の run です。見つからない run は `--run RUN_DIR` で指定してください（複数可）。`.claude.json` などの設定ファイルは書き換えません。監査担当は次の依頼のときに新しい認証を読み込むため、resume は不要です。
 
+- セッションの中で CLI がトークンを更新していれば（作業用 HOME と監査担当の HOME で別々に判断します）、上書きせず `[KEPT]` と表示します。セッションの中の新しいトークンを古いもので消さないためです。新しい認証で続けたいときは、セッションを終えて `agentrun resume` してください。配った内容の記録は `~/.agentrun/auth-delivered/` に置きます（この版より前に起動した run には記録がないので、以前どおり上書きします）。
+- run の HOME の途中がシンボリックリンクなどで安全に書けないときは、「`<run>/home/...` に書き込みません」と表示して、その run は失敗にします。
+- ログインのコマンドが 0 以外で終わると「ログインが完了しませんでした」と表示し、そのエージェントは取り込みません。取り込みのコピーに失敗したときも `[FAIL]` を表示して終了コード 1 で終わります。
+- `--all` は、失敗したエージェントがあっても残りを続け、最後に失敗した名前を表示して終了コード 1 で終わります。
+
 認証ストアをリセットして再インポートする場合:
 
 ```bash
@@ -297,7 +302,12 @@ agentrun dry-run assist --agent codex --partition <partition> --show-mounts
 ./uninstall.sh --apply
 ```
 
-`install.sh --apply` は、コマンドと Bash 補完のシンボリックリンクを登録し、未作成の秘密情報ファイルをテンプレートから用意します。`uninstall.sh --apply` は、コマンドと補完の登録を削除します。リポジトリ内の設定、秘密情報ファイル、`.agent-runs/` は削除しません。
+`install.sh --apply` は、コマンドと Bash 補完のシンボリックリンクを登録し、未作成の秘密情報ファイルをテンプレートから用意します。同じ名前にリンクでないファイル（自分で置いた写しやラッパーなど）があれば置き換えず、「skip …」を表示して終了コード 1 で止まります。移すか消してから、もう一度実行してください。別の場所へのリンクは、このリポジトリに張り替えます（そう表示します）。
+
+`uninstall.sh --apply` は、コマンドと補完の登録のうち、このリポジトリへのリンクだけを削除します。リンクでないファイルや別の場所へのリンクは残します。リポジトリ内の設定、秘密情報ファイル、`.agent-runs/` は削除しません。次のものも残るので、要らなければ自分で片付けてください（uninstall が案内します）。
+
+- 会話履歴の毎日の自動書き出し（crontab）：uninstall の前に `agentrun history schedule --off` で止めます。
+- `~/.agentrun`：取り込んだ認証の写し（`auth/`）、会話の保存、設定など。
 
 ---
 

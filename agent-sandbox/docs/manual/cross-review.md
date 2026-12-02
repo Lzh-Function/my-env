@@ -52,7 +52,7 @@ agent-review status REVIEW_ID
 
 `--brief` / MCP の `brief` は、本文ではなく既存の UTF-8 ファイルのパスです。本文を渡した場合、存在しないパス、空ファイル、文字コードやサイズの不適合は、レビュワー起動前に検証して理由を返します。
 
-イベント取得で返された `cursor` を、次回の `--after` に指定します。新しい操作には新しい `request_id` を使い、同じ操作を再送する場合だけ同じ ID を使います。形式や中身の誤りで弾かれた操作は記録に残らないので、直して同じ ID のまま送り直せます。エラーには、どの項目（例: `message.answers[0]: missing field(s) answer`）やどの ID・パスが悪いかが入ります。回答（`review_reply`）で必須なのは `answers` の `question_id` と `answer` だけで、`evidence`・`include`・`questions` は省略できます。`evidence` には、スナップショット内のパス（`source/train.py`）のほか、元のパスやリポジトリ内のパス（`train.py`）、同じ回答の `include` に書いたパスも使えます。`include` にはファイルを指定します（フォルダは指定できません）。弾かれた回答の `include` は取り込まれずに残らないので、同じファイルをそのまま付け直せます。再監査（`review_recheck`）の各応答の `evidence` も省略できます。MCP で開始した監査に CLI で回答することもできます。MCP の接続が切れても、実行管理サービスが動いていれば CLI から同じ会話を続けられます。
+イベント取得で返された `cursor` を、次回の `--after` に指定します。新しい操作には新しい `request_id` を使い、同じ操作を再送する場合だけ同じ ID を使います。形式や中身の誤りで弾かれた操作は記録に残らないので、直して同じ ID のまま送り直せます。エラーには、どの項目（例: `message.answers[0]: missing field(s) answer`）やどの ID・パスが悪いかが入ります。回答（`review_reply`）で必須なのは `answers` の `question_id` と `answer` だけで、`evidence`・`include`・`questions` は省略できます。`evidence` には、スナップショット内のパス（`source/train.py`）のほか、元のパスやリポジトリ内のパス（`train.py`）、同じ回答の `include` に書いたパスも使えます。`include` にはファイルを指定します（フォルダは指定できません）。弾かれた回答の `include` は取り込まれずに残らないので、同じファイルをそのまま付け直せます。回答の `include` で付けられるファイルは、1 つのラウンドのすべての回答を合わせて 32 MiB までです（最初に取得したスナップショットは数えません）。再監査（`review_recheck`）の各応答の `evidence` も省略できます。MCP で開始した監査に CLI で回答することもできます。MCP の接続が切れても、実行管理サービスが動いていれば CLI から同じ会話を続けられます。
 
 回答ファイルの例です。`evidence` には、進行中のラウンドの `/runs/reviews/workspace/<監査担当>/manifest.json` に記録されたコピー内の相対パスを指定します。新しい証拠を追加する場合は、`include` に元のファイルを明示します。取得したパスとハッシュは、追加の取得対象一覧に記録します。
 
@@ -146,11 +146,26 @@ run-20261031-201955 の相互監査（1スレッド、進行中 0）
 
 監査エージェントは、各指摘を `resolved`（解消）、`withdrawn`（撤回）、`unresolved`（未解消）、`insufficient_evidence`（証拠不足）で再判定します。作業エージェントが対応済みと宣言しただけでは、指摘を解消した扱いにしません。
 
+失敗・中止したラウンドのあとの再監査では、結果の出ている最新のラウンドの指摘に応答します（以前は応答が要らず、指摘が黙って消えていました）。`response` を省くと、失敗したラウンドを始めたときの応答が、今の指摘に合えば使われます。`prior/review.json` には、どのラウンドの結果に応答したか（`result_review_id`）が入ります。
+
+再監査の `prior/changes.patch` は `git diff`（Myers）で作り、120 秒の上限があります（作っている途中でも止めます。中止すればすぐに止まります）。4 MiB か 20000 行を超える変更したテキストファイル、時間切れ、大きさの上限、git の失敗で差分を作れなかったファイルは、`prior/changes.json` に `diff_omitted` と理由を付けて載せ、行の差分は付けません。
+
 ### 対象ファイルと制限
 
 Git で追跡しているファイル、`.gitignore` で除外されていない未追跡ファイル、作業開始時のコミットからの差分を取得します。`.gitignore` で除外したファイルや `/runs` 以下の成果物が必要な場合は `--include` で明示してください。`--base COMMIT` で比較元を、`--exclude 'path/pattern/*'` で対象外のファイルを指定できます。作業開始時にコミットがなかったリポジトリでは、`--base` を省略すると最初のコミットを比較元にします。
 
-除外したファイルは取得対象一覧に記録します。画像や PDF などのバイナリも取得します。Claude Code はファイルの読み取り機能で画像と PDF を確認します。Codex は PNG・JPEG・GIF・WebP の画像を確認し、PDF は `poppler-utils` で 1 ページずつ本文の文字または PNG 画像に変換して確認します。Antigravity は、そのファイル読み取り機能が対応する形式だけを読めます（画像・PDF への対応は確認していません）。変換は取得済みのコピーに対してだけ行います。確認できないバイナリが主張の裏付けに必要な場合、監査担当は網羅性を不完全として扱います。秘密情報、キャッシュ、シンボリックリンクを経由する入力は受け付けません。Git で追跡しているシンボリックリンクはたどらずに除外し、`excluded` に記録して続行します。上限は 1 ファイル 64 MiB、入力全体で 512 MiB、1 万ファイルです。メタデータと差分の領域を確保するため、コピーするファイル本文は通常 448 MiB までです。
+除外したファイルは取得対象一覧に記録します。サブモジュール、入れ子のリポジトリ、特殊なファイル、名前が UTF-8 でないファイルも飛ばして `excluded` に載せます。`excluded` は 1000 件までで、残りは理由ごとの件数を `excluded_unlisted` に入れます。追跡していないキャッシュのフォルダ（`node_modules`、`.venv`、`.agent-runs` など）は一覧にも載せません。
+
+次の名前の認証情報のファイルは、Git で除外していなくても取得せず、`include` で指定しても断ります（「Private/cache input cannot be included」）。スナップショットは別の会社のモデルに渡るためです。
+
+- `.netrc`・`_netrc`、`.git-credentials`、`.npmrc`、`.pypirc`、`.pgpass`、`.envrc`、`.htpasswd`、`.s3cfg`、`.boto`、`.dockercfg`、`auth.json`、`.credentials.json`、`antigravity-oauth-token`、`kubeconfig`
+- `id_rsa`・`id_ed25519` などの SSH の鍵、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`*.jks`、`*.keystore`、`*.kdbx`、`*.env`、`.env.production` などの `.env.*`
+- `credentials.json`、`*credentials*.json`、`client_secret*.json`、`service-account*.json`、`service_account*.json`、`secrets.yaml`・`secrets.yml`・`secrets.json`・`secrets.toml`・`secrets.env`、`*.tfstate`・`*.tfstate.backup`
+- `secrets/`、`.secrets/`、`.kube/`、`.docker/`、`.ssh/`、`.aws/`、`.gnupg/` の下のすべてのファイル
+
+以前の版では取得していた `prod.env`・`credentials.json`・`.npmrc` なども、スナップショットに入らなくなりました。
+
+画像や PDF などのバイナリも取得します。Claude Code はファイルの読み取り機能で画像と PDF を確認します。Codex は PNG・JPEG・GIF・WebP の画像を確認し、PDF は `poppler-utils` で 1 ページずつ本文の文字または PNG 画像に変換して確認します。Antigravity は、そのファイル読み取り機能が対応する形式だけを読めます（画像・PDF への対応は確認していません）。変換は取得済みのコピーに対してだけ行います。確認できないバイナリが主張の裏付けに必要な場合、監査担当は網羅性を不完全として扱います。秘密情報、キャッシュ、シンボリックリンクを経由する入力は受け付けません。Git で追跡しているシンボリックリンクはたどらずに除外し、`excluded` に記録して続行します。上限は 1 ファイル 64 MiB、入力全体で 512 MiB、1 万ファイルです。メタデータと差分の領域を確保するため、コピーするファイル本文は通常 448 MiB までです。
 
 ブリーフと `include` で明示した資料を先に取得し、次に変更ファイル、残りの追跡ファイルを取得します。自動取得するファイルが単体・合計のサイズ上限を超えた場合は、パス・理由・サイズを `manifest.json` の `omitted` に記録して続行します。明示した資料のサイズ超過、シンボリックリンク、存在しないパス、コミットでない `--base` は、監査担当を起動する前に依頼の時点でエラーとして返します。上限を超える成果物は、その元になる LaTeX や CSV を指定してください。差分も最大 64 MiB と全体の残容量で制限し、バイナリの完全な Git パッチは生成しません。取得漏れがある状態での完全な承認は拒否します。監査担当には取得漏れの一覧と前回の指摘 ID を渡し、承認できない条件を伝えます。
 
@@ -174,7 +189,7 @@ Git で追跡しているファイル、`.gitignore` で除外されていない
 | --- | --- |
 | `AGENT_REVIEW_CODEX_MODEL` / `AGENT_REVIEW_CLAUDE_MODEL` / `AGENT_REVIEW_ANTIGRAVITY_MODEL` | 監査担当ごとのモデル。設定するとユーザーの指定として扱い、作業エージェントは上書きできない。未指定なら作業エージェントの選択、それもなければ各 CLI の既定値 |
 | `AGENT_REVIEW_CODEX_EFFORT` / `AGENT_REVIEW_CLAUDE_EFFORT` / `AGENT_REVIEW_ANTIGRAVITY_EFFORT` | 監査時の推論強度。導入された CLI が対応する値を指定。Antigravity はモデル ID に effort が含まれるため通常は不要 |
-| `AGENT_REVIEW_ACTIVE_TIMEOUT` | CLI を 1 回呼び出す際の任意の時間制限（秒）。既定は `0`（無制限）。累計時間には適用しない |
+| `AGENT_REVIEW_ACTIVE_TIMEOUT` | CLI を 1 回呼び出す際の任意の時間制限（秒。0 以上の整数）。既定は `0`（無制限）。累計時間には適用しない。それ以外の値は警告を出して無視し、制限なしで動く |
 
 `AGENT_REVIEW_MAX_EXCHANGES` / `AGENT_REVIEW_REPLY_TIMEOUT` / `AGENT_REVIEW_THREAD_TIMEOUT` は廃止しました。以前の `launch.json` に残っていても、resume 時に無視します。有効なモデル・effort・単発 CLI の時間制限は保存済み設定から復元するため、コンテナの `--cleanenv` で失われません。
 
@@ -191,6 +206,10 @@ Git で追跡しているファイル、`.gitignore` で除外されていない
 各ラウンドの記録はスレッドごとにまとめ、`/runs/reviews/THREAD_ID/REVIEW_ID/` に保存します（以前の版で作った `/runs/reviews/REVIEW_ID/` もそのまま読めます）。`conversation.md`、`events.jsonl`、`review_findings.json`、`report.md`、`response.json` と、発言ごとのログが含まれます。監査担当が読む入力は `/runs/reviews/workspace/<監査担当>/` に置き、次のラウンドが始まると前ラウンドの入力をそのラウンドの `input/` へ移します。
 
 CLI が保存する元の履歴は、既存のセッション保存領域の `reviewers/PROVIDER/` に分け、作業セッションの再開対象には含めません。終了後は、ホスト側の履歴保存処理で作業エージェントと監査担当の会話（Antigravity を含む）と監査対話を `~/.agentrun/history/` の Markdown・SQLite に集約します。監査対話は `/runs/reviews/THREAD_ID/REVIEW_ID/conversation.md` と `events.jsonl` にも記録されます。
+
+相互監査サービスが起動できない（または 10 秒たっても準備ができない）ときも、エージェントは起動します。「相互監査サービスの起動を確認できませんでした…詳細: `<run>/live/review_service.log`」と 1 行表示し、そのセッションでは `agent-review` の呼び出しが「The cross-review service is not running in this session」で失敗します。`reviews/` の下の記録（`thread.json`・`state.json`・`requests.json`）が読めないか形が違うときは、そのファイルを残したまま飛ばし、`live/review_service.log` に名前を書きます。
+
+秒単位の時刻しか持たないファイルシステムでは、ファイルのハッシュをキャッシュしないので、状態の確認のたびにすべてのファイルを読みます。
 
 MCP に必要なパッケージは、`mcp==1.26.0` を指定した uv 環境に取得し、`/cache/uv` を使います。初回は配布先への接続が必要です。イメージの再ビルドは不要です。詳細は[相互監査の設計書](../CROSS_AGENT_REVIEW_DESIGN.md)を参照してください。
 

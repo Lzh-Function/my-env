@@ -38,8 +38,10 @@ Slurm のない 1 台のマシン（家の WSL など）でも、同じように
 | 動いているジョブの中でもう 1 つ起動する | `agentrun assist --overlap JOBID` | [ジョブに重ねて起動する](manual/sessions.md#overlap) |
 | 前の会話の続きから始める | `agentrun resume` | [セッションの再開](manual/sessions.md#セッションの再開と入力補完) |
 | ホストで直接 claude・codex・agy と話した会話を続ける | `agentrun resume --host` | [ホストで直接使った会話を続ける](manual/sessions.md#host-conversations) |
+| 再開で確認を求められた・再開を断られた | `agentrun resume RUN_ID` | [セッションを再開する](manual/sessions.md#セッションを再開する) |
 | 同じ設定で何度も起動する | `agentrun template` | [起動設定のテンプレート](manual/sessions.md#起動設定のテンプレート) |
 | 今動いているものを見る | `agentrun ps` | [状態・ログ・成果物の確認](manual/outputs.md#状態ログ成果物の確認) |
+| ほかの run の報告書をエージェントに読ませる・コンテナから何が見えるか知る | `/workspace/.agent-runs/<run_id>/artifacts/` | [コンテナの中から変えられないもの](manual/outputs.md#コンテナから変えられないもの) |
 | 全プロジェクトの進み具合を聞く | `agentrun overseer` | [監督セッション](manual/overseer.md#overseer) |
 | 動いているセッションに一言伝える | `agentrun send RUN "…"` | [伝言を送る](manual/overseer.md#messages) |
 | 3 つのモデルに話し合わせる | `agentrun group` | [グループチャット](manual/overseer.md#group-chat) |
@@ -61,7 +63,7 @@ Slurm のない 1 台のマシン（家の WSL など）でも、同じように
 | [2. セッションを起動する](manual/sessions.md) | 対話・バッチ・確保ジョブ・ジョブへの相乗り・テンプレート・目標ファイル・実験・再開 |
 | [3. ウィザードで操作する](manual/wizard.md) | `agentrun wizard` の流れ、その他の機能、入力と取り消し |
 | [4. 全体を見渡す・セッションに話しかける](manual/overseer.md) | 監督セッション、伝言、グループチャット |
-| [5. 作業場所と出力を確かめる](manual/outputs.md) | `/workspace`・`/runs` などの場所、実行ディレクトリ、状態・ログ・成果物 |
+| [5. 作業場所と出力を確かめる](manual/outputs.md) | `/workspace`・`/runs` などの場所、コンテナの中から変えられないもの、実行ディレクトリ、状態・ログ・成果物 |
 | [6. 会話履歴を残す・探す](manual/history.md) | 保存のタイミングと場所、セッションログ、検索、Obsidian への書き出し |
 | [7. エージェント同士で監査する](manual/cross-review.md) | 監査の依頼、質疑応答、再監査、設定 |
 | [8. エージェントの設定を変える](manual/configuration.md) | エージェントごとの設定、共通の指示、フック、秘密情報、GitHub の仲介 |
@@ -75,4 +77,4 @@ Slurm のない 1 台のマシン（家の WSL など）でも、同じように
 - [README](../README.md)：リポジトリの構成と概要
 - [HANDOVER.md](HANDOVER.md)：開発の引き継ぎ（開発する人向け）
 - [MIGRATION_FROM_V1.md](MIGRATION_FROM_V1.md)：v1.0.0（旧フォルダ名 `one-node-slurm-agents-capsule`）からの乗り換え
-- 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[ローカル版](LOCAL_BACKEND_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)
+- 設計：[コンテナから書ける場所とホストの信頼の境界](TRUST_BOUNDARY_DESIGN.md)・[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[ローカル版](LOCAL_BACKEND_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)

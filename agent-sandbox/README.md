@@ -59,6 +59,7 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | [docs/USER_MANUAL.md](docs/USER_MANUAL.md) | 利用マニュアルの入口（章は `docs/manual/`） |
 | [docs/HANDOVER.md](docs/HANDOVER.md) | 開発の引き継ぎ：作業のルール、テスト、実機で確かめること |
 | [docs/MIGRATION_FROM_V1.md](docs/MIGRATION_FROM_V1.md) | v1.0.0 からの乗り換え（改名と、旧パスの扱い） |
+| [docs/TRUST_BOUNDARY_DESIGN.md](docs/TRUST_BOUNDARY_DESIGN.md) | コンテナから書ける場所とホストの信頼の境界（run フォルダ・`/workspace`・受信箱の守りと、残る制約） |
 | [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計 |
 | [docs/SESSION_MESSAGES_DESIGN.md](docs/SESSION_MESSAGES_DESIGN.md) | セッションへの伝言と端末の中継の設計 |
 | [docs/GROUP_CHAT_DESIGN.md](docs/GROUP_CHAT_DESIGN.md) | グループチャットの設計 |

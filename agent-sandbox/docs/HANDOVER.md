@@ -38,6 +38,7 @@
 4. **step の名前とコメント欄**：確保ジョブの中で対話セッションを 1 つ起動したあと、ユーザーに `squeue --steps -u $USER` と `scontrol show job <確保ジョブ> | grep Comment` を実行してもらい、step 名が `agentrun-<run 名>`、コメントが `agentrun sessions 1: …` になっているかを確かめます。コメントを書けないサイトでも、確保ジョブのフォルダの `hold.out` に「確保ジョブのコメントを更新できませんでした」が出るだけで、ほかは動きます。
 5. **まとめて再開（`hold resume`）**：確保ジョブの中で対話セッションを 2 つ（別のリポジトリで）起動し、ユーザーに `scancel <確保ジョブ>` で終わらせてもらってから、`agentrun hold resume` を実行してもらいます。新しい確保ジョブができ、tmux に 2 つの窓が並んで、どちらも元の会話が再開するかを確かめます。ログインノードに tmux があること、ログインノードの既存の tmux サーバー（環境変数が古いことがある）でも動くことも見ます（窓には実行した端末の環境変数を渡し、古い `SLURM_*` は消しています）。セッションが切れたときの終了コードも見ます（`<run>/live/exit_code.txt`）。疑似クラスタでは 143 でした。0 になる環境だと、30 秒ごとの記録に載っていても「自分で終えた」とみなして再開しないので、`hold.py` の `stranded()` を直す必要があります。
 6. **確保ジョブのフォルダ**：既定では、`hold start` を実行したディレクトリの `.agent-runs/.hold/<日時>/` に作ります。計算ノードから見える場所でないと、ディスパッチャが動きません。
+7. **投入の署名**：`queue/`・`members/` の項目は、確保ジョブごとの鍵（`~/.agentrun/hold-keys/`）で署名し、鍵はディスパッチャに sbatch の環境（`AGENTRUN_HOLD_KEY`、既定の `--export=ALL`）で渡します。確保ジョブの中でバッチを 1 つ投入し、`hold.out` に「受け付けませんでした」が出ずに起動するかを確かめてもらいます。`SBATCH_EXPORT=NONE` などのサイトでは、計算ノードと共有のホームから鍵を読みます。どちらもなければバッチは起動しません。以前の版で作った確保ジョブは署名できない（警告が出る）ので、`hold stop` → `hold start` で作り直してもらいます。`group stop` と `hold cancel` は `squeue --steps` の step 名（`agentrun-<run 名>`、司会は `agentrun-group-<グループ名>`）で照合してから止めるので、実機の `squeue --steps -o '%i|%j'` が step 名を返すかも見ます。
 
 ほかに、実機での確認がまだ少ない機能があります。
 
@@ -65,7 +66,7 @@
 
 ### コンテナの中でできること・できないこと
 
-- 開発担当はコンテナ（`apptainer exec --containall`）の中で動きます。見えるのは `/workspace`（`--repo` で指定した作業ツリー）と `/runs`（自分の run ディレクトリ）だけです。
+- 開発担当はコンテナ（`apptainer exec --containall`）の中で動きます。見えるのは `/workspace`（`--repo` で指定した作業ツリー）と `/runs`（自分の run ディレクトリ）だけです。`/workspace` の中の `.agent-runs` は、各 run の `artifacts/` だけを読み取り専用で並べた眺めに差し替わります。`/runs` の起動スクリプト・`launch.json`・`session.json` などは読み取り専用です（[TRUST_BOUNDARY_DESIGN.md](TRUST_BOUNDARY_DESIGN.md)）。
 - **コンテナの中では、Slurm のコマンド（`sbatch`、`srun`、`squeue`、`scontrol`）、Apptainer、Docker を使えません。** そのため、`agentrun` を実際に起動するテスト、確保ジョブの操作、`tests/slurm/docker/run.sh` は、自分では実行できません。
   - 疑似クラスタのテストは、push して CI に任せます。
   - 実機での確認は、ユーザーにログインノードで実行してもらいます。そのときは、実行してほしいコマンドを、そのまま貼り付けられる形で示してください。
@@ -80,6 +81,7 @@
   - コンテナに読み取り専用でバインドされる hooks、skills、`CLAUDE.md` など。
 - `install.sh --apply` は、`~/.local/bin/agentrun` に、そのチェックアウトへのシンボリックリンクを作ります。**開発は、普段使いのチェックアウトとは別の clone で行います**（ユーザーと決めた運用。たとえば普段使いが `~/my-env` なら、開発用は `~/my-env-dev`）。開発担当から見ると、その開発用の clone が `/workspace` です。`/workspace` の変更は、push してユーザーが普段使いのチェックアウトで `git pull` するまで、動いている agentrun には効きません。
   - 普段使いのチェックアウトを `--repo` にして開発してはいけません。開発中の変更がすぐに、動いている自分のセッションに効いてしまいます。bash はスクリプトを少しずつ読みながら実行するので、`agentrun` や `wizard.sh` を書き換えると、自分のセッションの終了処理や履歴の保存が壊れることがあります。
+  - 守りの面でも同じです。**開発担当の `--repo` は、launcher が動いているチェックアウト（`ROOT_DIR`）とは別の作業ツリーにします。** 同じだと、ホストの権限で動く `run_checked.sh`・`safe_files.py`・`hold.py` などを、コンテナの中から書き換えられてしまいます。launcher は `--repo` の場所を確かめません（[TRUST_BOUNDARY_DESIGN.md](TRUST_BOUNDARY_DESIGN.md#残る制約)）。`$HOME`、`~/.agentrun`、共有フォルダを含むフォルダも `--repo` にしません。
   - 開発用の clone は `main` のままで作業し、`main` に push します。
 - 変更を普段使いの agentrun に入れるのは、push のあと、ユーザーがそのチェックアウトで `git pull` したときです。反映される時期は、変更したものによって違います。
   - `agentrun`（bash）と `wizard.sh` の変更は、次に起動したものから効きます。
@@ -88,13 +90,15 @@
   - 開発担当自身に変更を効かせるには、セッションを終えて `agentrun resume` し直してもらいます。
 - 確保ジョブを解放する（`agentrun hold stop`）か、確保した時間が切れると、開発担当のセッションも終わります。作業の途中経過はこまめにコミットし、`/runs/live/current_task.md` を更新しておきます。終わったら、ユーザーに `agentrun resume` で再開してもらいます。
 - 同じリポジトリでは、同時に 1 つのセッションしか動かせません（`.agentrun.lock`）。開発担当が使っている作業ツリーで、テスト用のセッションを起動することはできません。ユーザーにテストの起動を頼むときは、開発用の clone 以外のリポジトリか作業ツリーを `--repo` に指定してもらいます。
-  - 変更を実機で試すには、ユーザーに開発用の clone の `runtime/agentrun/agentrun` を直接実行してもらいます。その場合、ほかのリポジトリを `--repo` に指定してもらいます。
+  - 変更を実機で試すには、ユーザーに開発用の clone の `runtime/agentrun/agentrun` を直接実行してもらいます。その場合、ほかのリポジトリを `--repo` に指定してもらいます。このとき launcher のチェックアウトは開発用の clone なので、開発担当のセッションから書けます。試すセッションは信頼の境界の確認には使えません（本当に確かめるときは、開発担当のセッションを止めるか、別の clone に写してから起動してもらいます）。
   - ただし、`.sif` と `secrets/` は git で管理していないので、開発用の clone にはありません。普段使いのチェックアウトの `runtime/apptainer/base-system.sif` と `secrets/gh.env` を、シンボリックリンクで用意してもらいます。
 - 確保ジョブの CPU・メモリ・GPU は、ほかのセッションと共有しています。重いテストを何本も並べて走らせないでください。
 
 ### 互換性
 
 - **以前の版で作った run を resume できるようにしておく。** run ディレクトリの形式（`capsule.yaml`、`live/` の中のファイル、制御ファイル）を変えるときは、古い run を resume できること（後方互換）を確かめます。開発担当のセッション自身も、古い版で作られた run です。確保ジョブを追加したときは、変更前の版で作った run を resume できることを確かめました。
+- **run フォルダのものを信じない。** run フォルダ・session store・`/workspace` はコンテナから書けます。ホスト側でそこを読み書き・実行するコードを足すときは、`safe_files.py`（リンクをたどらない）を使い、実行するスクリプトは `lib/run_checked.sh` を通します。起動の設定として読み直すファイルを足すなら、`PROTECTED_RUN_FILES`（`lib/container.sh`）に加えます。考え方は [TRUST_BOUNDARY_DESIGN.md](TRUST_BOUNDARY_DESIGN.md) にあります。
+- 修正前（v1.0.0 系）に作った run の `launch.json` は `~/.agentrun/launch-digests` に記録がないので、既定より広い設定があると、確認を省く経路でも確認を 1 回求めます。開発担当のセッションを `hold resume --yes` などで再開してもらうときは、その確認が出ることを伝えてください。
 - 作業ログや一時ファイルは、リポジトリ直下の `tmp/` か `/runs` に置きます（`tmp/` はコミットしない）。
 
 ## テストの回し方
@@ -103,7 +107,7 @@
 
 ```bash
 python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 460 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（引き継ぎ時点で 674 件。Python 3.9 でも、コンテナの中で動く `review_launch` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
@@ -133,6 +137,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
+| `v1.0.0` の次（ブランチ `local-backend`）、v1.0.0 のレビューの修正 | **v1.0.0 のレビューで見つかった 99 件の不具合を直した**。中心は、コンテナから書ける場所（run フォルダ、session store、`/workspace`、受信箱）をホストが信じていた問題で、[TRUST_BOUNDARY_DESIGN.md](TRUST_BOUNDARY_DESIGN.md) にまとめた。ホスト側の読み書きはリンクをたどらない（`safe_files.py`）。起動に使うファイル（`apptainer_exec.sh`・`submit.sbatch`・`launch.json`・`session.json`・`extensions.json`・`capsule.yaml`・`overseer.json`・`saved_settings/`）はコンテナの中で読み取り専用。スクリプトは書いたときの SHA-256 と一致するときだけ実行（`lib/run_checked.sh`）。リポジトリの中の `.agent-runs` は各 run の `artifacts/` だけの眺めに差し替える（`run_views.py`、`~/.agentrun/runs-folders`）。再開は記録のない `launch.json`（`~/.agentrun/launch-digests`）の広い設定を確認し、保存した設定のガードを今の定義から戻す。確保ジョブの投入に署名（`~/.agentrun/hold-keys/`）。ほかに、ガードのフック（`shell_words.py` でコマンド行を分ける、Grep・秘密ファイルのグロブ）、相互監査の取得と再監査、会話履歴（壊れた行・リンク・見出し）、グループチャットのフォルダの移動（`<shared>/groups/`）と stop の照合、procwatch のフック、オプションの値の検証、`install.sh`・`uninstall.sh`、`auth --all`、スキル（`pytest`・`uv`・`personal-slides`・`research-latex`、`natural-japanese` v2.0.0・`yomiyasu` v3.4.1）。テストは `tests/test_trust_boundary.py` と `tests/test_fix_g*.py`。乗り換えの注意は [MIGRATION_FROM_V1.md](MIGRATION_FROM_V1.md#注意が要ること) |
 | `v1.0.0` の次（ブランチ `local-backend`）、ホストの会話 | **ホストで直接使った会話を agentrun で続ける**（`agentrun resume --host [ID]`、`runtime/agentrun/host_sessions.py`、wizard の再開の一覧の最後）。ホストの `~/.claude`・`~/.codex`・`~/.gemini/antigravity-cli` にある、このリポジトリの会話を session store に写し（作業フォルダを `/workspace` に書き換え）、起動前にホストだけの進みを取り込み、終了後に agentrun だけの進みを書き戻す。両方進んだら上書きせず分岐（`host-link.json` の `branched`）。3 つとも実際の CLI で往復を確かめた。あわせて、agy の再開に要る `~/.gemini/config/projects/*.json` を run のホームに置くようにした（ないと「Invalid Project」）。[sessions.md](manual/sessions.md#host-conversations) |
 | `v1.0.0` の次（ブランチ `local-backend`） | **ローカル版、core と backend の分離、改名**。Slurm のないマシンで直接起動するローカル版（`runtime/backends/local/`）を足し、起動の部分を backend として分けた（`runtime/backends/slurm/` に `srun`・`sbatch`・確保ジョブ・`--overlap`・その wizard の手順）。core（`runtime/agentrun/`、入口 `agentrun` と `lib/*.sh`）は Slurm の命令を使わない。起動方法は `AGENTRUN_BACKEND`、`agentrun backend`、`sbatch` の有無の順で決まり、クラスタでは何もしなくても Slurm 版。`agentrun stop` を新設。フォルダを `one-node-slurm-agents-capsule` から `agent-sandbox` に改名し、乗り換えは `tools/migrate-from-v1.sh`（旧名は新しいフォルダへのリンク）。[LOCAL_BACKEND_DESIGN.md](LOCAL_BACKEND_DESIGN.md)・[MIGRATION_FROM_V1.md](MIGRATION_FROM_V1.md) |
 | `8d18877` の次 | **グループチャットと、その部品**。拡張 `agent-groupchat`（`agentrun group`）で、ユーザーと 3 つの監督セッションが話し合う。司会は確保ジョブの step、各モデルは tmux の窓の対話セッションで、発言は受信箱の種類 `group` で届け、返答は会話の記録から読む。本体には汎用の部品を足した：拡張のコマンド（`commands`。`agentrun NAME` と wizard の「拡張の機能」）、`agentrun send --wait`（`overseer.wait_reply`）、`AGENTRUN_RUN_DIR_FILE`、監督セッションの印の `group`（伝言を送れない）、監督セッションはリポジトリのロックを取らない（同時に複数動かせる）、再開した対話セッションは起動直後から入力待ちとして扱う。あわせて利用マニュアルを `docs/manual/` の 11 の章に分け、`USER_MANUAL.md` を入口（やりたいことから探す表）にし、README を概要だけにした。[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md) |
@@ -159,6 +164,9 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | --- | --- |
 | `runtime/agentrun/agentrun` | 入口（bash）。起動方法（backend）を選び、core の `lib/*.sh` と backend の `backend.sh` を読み込んで各コマンドへ振り分ける |
 | `runtime/agentrun/lib/` | core の bash（`basics`・`container`・`checks`・`launch`・`commands`）。Slurm の命令は使わない（`tests/test_backend_boundary.py`） |
+| `runtime/agentrun/lib/run_checked.sh` | run フォルダのスクリプト（`apptainer_exec.sh`・`submit.sbatch`）を、書いたときの SHA-256 と一致するときだけ、1 ブロックとして実行する（違えば exit 126） |
+| `runtime/agentrun/safe_files.py` | ホスト側が run フォルダや session store を読み書きするときに、シンボリックリンクをたどらない部品（`write`・`append`・`read`・`no_links`・`prepare_run`。bash からは `write`・`append`・`prepare-run`） |
+| `runtime/agentrun/run_views.py` | コンテナの `/workspace` の中の run の置き場所を、各 run の `artifacts/` だけを読み取り専用で並べた眺め（`RUN/.runs-view/`）に差し替える bind を作る |
 | `runtime/agentrun/host_sessions.py` | ホストで直接使った会話の一覧・取り込み・同期（`sync-in` は起動前、`sync-out` は終了後に `lib/launch.sh` から呼ぶ） |
 | `runtime/agentrun/backend.py` | 起動方法の選択（`AGENTRUN_BACKEND`、`agentrun backend`、`sbatch` の有無）と、backend の Python の読み込み |
 | `runtime/backends/` | 起動方法ごとの部品。境界と関数の一覧は [runtime/backends/README.md](../runtime/backends/README.md) |
@@ -173,6 +181,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `runtime/agentrun/inbox.py` | セッションへの伝言の受信箱（置く・取る・整形）と `agentrun send`。ホスト・コンテナ・フックで共用 |
 | `runtime/agentrun/terminal-session.py`、`vendor/` | 対話セッションの端末の中継（Ctrl+Z の続行、入力待ちのセッションへの伝言の貼り付け）。画面を読む `pyte` と `wcwidth` を同梱 |
 | `runtime/agentrun/common_util.py` | ホスト側の Python が共有する小さな部品（時間を区切った問い合わせ、起動の登録、ローカルの run の状態、ファイルの書き換え） |
+| `common/hooks/shell_words.py` | ガード用のフック（`block_dangerous_command.py`・`check_pip_forbidden.py`・`check_sbatch_forbidden.py`）が使う、コマンド行をシェルと同じように分ける部品。フックではない（各 `hooks.manifest.json` の `ignored`） |
 | `runtime/agentrun/history*.py`、`sessions.py`、`obsidian_note.py` | 会話履歴の回収、保存、一覧、書き出し |
 | `runtime/agentrun/review*.py`、`agent-review` | 相互監査（設計は [CROSS_AGENT_REVIEW_DESIGN.md](CROSS_AGENT_REVIEW_DESIGN.md)） |
 | `runtime/agentrun/wizard.sh`、`wizard_tools.sh` | ウィザード（起動までの流れと、その他の機能のメニュー） |
@@ -182,3 +191,5 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `tests/local/` | ローカル版の結合テスト（本物の Apptainer と偽の CLI 入りのイメージ。CI の `local-backend` ジョブ） |
 | `tools/migrate-from-v1.sh` | v1.0.0（旧名 `one-node-slurm-agents-capsule`）からの乗り換え |
 | `docs/USER_MANUAL.md`、`docs/manual/` | 利用マニュアルの入口と各章。機能を足したら該当する章と、入口の「やりたいことから探す」表を直す |
+| `docs/TRUST_BOUNDARY_DESIGN.md` | コンテナから書ける場所と、ホストがそこから受け取るものの守り（残る制約も） |
+| `tests/test_trust_boundary.py`、`tests/test_fix_g*.py` | 信頼の境界のテストと、v1.0.0 のレビューの指摘ごとのテスト |

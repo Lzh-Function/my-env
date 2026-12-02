@@ -58,6 +58,8 @@ core は次の関数を backend に求めます。Slurm の命令（`srun`・`sb
 
 **バッチ**：`submit.sbatch` と同じ中身の起動スクリプトを、端末から切り離して動かします（`#SBATCH` の行は書かない）。出力は今までどおり `live/slurm.out`・`live/slurm.err` に書くので、`agentrun logs` もそのまま使えます。終わったら、同じプロセスが会話を保存します（Slurm 版の回収係の代わり）。
 
+**run フォルダの信頼**：対話の `apptainer_exec.sh` とバッチの `submit.sbatch` は、Slurm 版と同じく `lib/run_checked.sh` を通して、準備したときの SHA-256 と一致するときだけ実行します。`live/local_job.json` の読み書き、終了の記録（`live/exit_code.txt`・`status.json`・`session_finished.txt`）、`live/` のログは、エージェントが置いたシンボリックリンク・フォルダ・FIFO をたどりません（`safe_files.py`、後片付けの前に `prepare_run`）。runner が異常終了して後片付けがされなかった run の一時 home は、回収係が消します。詳しくは [TRUST_BOUNDARY_DESIGN.md](TRUST_BOUNDARY_DESIGN.md)。
+
 **ホストの Slurm の変数**：ローカルで起動するときは、`SLURM_*`・`SRUN_*`・`SBATCH_*`・`SALLOC_*` を消してから起動スクリプトを作る（Slurm のジョブの中でローカル版を使っても、自分のジョブを止めたり Slurm の run と取り違えたりしない）。
 
 ## 4. コンテナの中
