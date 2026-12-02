@@ -18,10 +18,11 @@ HELP = """入力欄の使い方
 窓の切り替えは Ctrl-b n / Ctrl-b w、tmux から抜けるのは Ctrl-b d です。"""
 
 
-def parent() -> Path:
+def all_groups() -> list[Group]:
+    """The groups in the shared folder's groups/, and those v1.0.0 made in overseer/groups/."""
     from . import launch
 
-    return launch.groups_parent()
+    return groups_in(*launch.group_parents())
 
 
 def find_group(name: str | None) -> Group:
@@ -30,7 +31,7 @@ def find_group(name: str | None) -> Group:
         if not group.exists():
             raise ValueError(f"グループのフォルダではありません: {name}")
         return group
-    groups = groups_in(parent())
+    groups = all_groups()
     if not groups:
         raise ValueError("グループチャットはまだありません（agentrun group start で始めます）")
     if not name:
@@ -115,6 +116,7 @@ def menu() -> int:
     if not sys.stdin.isatty():
         raise ValueError("使い方: agentrun group start|resume|stop|list|show（端末からなら引数なしでメニュー）")
     print("グループチャット（ユーザーと claude・codex・antigravity の監督セッション）")
+    launch.warn_legacy_scripts()
     action = choose("何をしますか？", ["新しく始める", "途中で切れたグループを再開する", "記録を見る", "動いているグループを閉じる"])
     if action < 0:
         return 0
@@ -126,7 +128,7 @@ def menu() -> int:
         if not answer.isdigit() or not 1 <= int(answer) <= 20:
             raise ValueError("周回の上限は 1〜20 の数で指定してください")
         return launch.start(list(AGENTS), AGENTS[index], int(answer), "", "", False, True)
-    groups = groups_in(parent())
+    groups = all_groups()
     if not groups:
         print("グループチャットはまだありません。")
         return 0
@@ -191,6 +193,7 @@ def main(argv: list[str]) -> int:
         return say(Group(options.folder))
     from . import launch
 
+    launch.warn_legacy_scripts()
     if options.action == "start":
         members = parse_members(options.members)
         if options.lead not in members:
@@ -205,7 +208,7 @@ def main(argv: list[str]) -> int:
     if options.action == "stop":
         return launch.stop(find_group(options.group), options.yes)
     if options.action == "list":
-        groups = groups_in(parent())
+        groups = all_groups()
         for group in groups:
             print(summary(group))
         if not groups:

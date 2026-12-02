@@ -152,6 +152,10 @@ ESCAPE_WAIT = 0.1  # a lone ESC this old is the Esc key, not the start of a sequ
 PROMPTS = {"claude": "❯", "codex": "›", "antigravity": ">"}
 RULED = {"claude", "antigravity"}
 RULE_CHARS = set("─━")
+# After an Enter (or a typed message) with no Stop hook since: once the CLI has drawn nothing for
+# this long (a CLI at work animates its status line), the Enter is taken as one that started no
+# turn (/model, a menu, Esc) and a message may be typed again.
+IDLE_AFTER_ENTER = 120.0
 # Output made only of these (mode switches, cursor shown or hidden) changes nothing on the screen.
 MODES = re.compile(rb"\x1b\[[?>=<][0-9;:]*[a-zA-Z]")
 
@@ -253,8 +257,9 @@ class Keys:
 
     def enter(self):
         self.pressed()
+        if self.count != 0:  # an Enter on an empty box sends nothing (None: not known, so it counts)
+            self.last_enter = time.time()
         self.count = 0
-        self.last_enter = time.time()
 
     def char(self, ch):
         if self.paste:
@@ -495,6 +500,7 @@ class Messages:
         self.write = write  # bytes to the CLI
         self.quiet = seconds("AGENTRUN_INBOX_QUIET", 60)
         self.output_quiet = seconds("AGENTRUN_RELAY_OUTPUT_QUIET", 3)
+        self.idle_after_enter = seconds("AGENTRUN_RELAY_IDLE_AFTER_ENTER", IDLE_AFTER_ENTER)
         self.keys = Keys()
         self.enabled = True
         self.mirror = None
@@ -598,18 +604,41 @@ class Messages:
         messages = self.inbox.take(self.live, "terminal")
         if not messages:
             return  # a hook delivered them first
-        text = self.inbox.render(messages).replace("\n", "\r")
+        text = pasteable(self.inbox.render(messages))
+        if not text:
+            self.log("届ける本文がありませんでした: " + ", ".join(str(m.get("id")) for m in messages))
+            return
         self.write((PASTE_START + text + PASTE_END).encode("utf-8"))
         self.enter_at = time.monotonic() + SUBMIT_DELAY
         self.log("入力欄で届けました: " + ", ".join(str(m.get("id")) for m in messages))
 
     def ready(self, now):
         keys = self.keys
-        if self.inbox.stopped_at(self.live) <= max(keys.last_enter, self.last_inject):
-            return False  # the agent has not finished a turn since the last Enter
+        sent = max(keys.last_enter, self.last_inject)
+        if self.inbox.stopped_at(self.live) <= sent:
+            # The agent has not finished a turn since the last Enter: it works, or that Enter
+            # started no turn. Only a long still screen tells the second apart. Before the first
+            # turn (no Stop hook, no Enter yet) the same applies: a session just started and left
+            # waiting for input gets messages once its screen has been still that long.
+            if time.time() - sent < self.idle_after_enter or now - self.last_output < self.idle_after_enter:
+                return False
         if now - keys.last_key < self.quiet or now - self.last_output < self.output_quiet:
             return False
         return keys.count == 0 and self.mirror.input_empty(self.agent)
+
+
+def pasteable(text):
+    """What may go between the paste brackets: printable characters, line breaks as CR. ESC above
+    all must not get through: ESC[201~ would end the paste and the rest would reach the CLI as keys."""
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\r")
+        elif ch == "\t":
+            out.append(" ")
+        elif ch >= " " and ch != "\x7f" and not 0x80 <= ord(ch) < 0xA0:
+            out.append(ch)
+    return "".join(out)
 
 
 def relay(command):

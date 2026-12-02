@@ -19,7 +19,7 @@ from pathlib import Path
 
 from common_util import short_path
 from inbox import PREFIXES as MESSAGE_PREFIXES
-from history_export import SECTION_HEAD, archive_key, chronological, history_root
+from history_export import SECTION_HEAD, archive_key, chronological, history_root, run_file
 from obsidian_note import FORMAT, GUIDE, obsidian_body, zone
 from sessions import safe_text
 
@@ -89,10 +89,11 @@ def title(run_parent, run_id, metadata):
     if metadata.get("title"):
         return metadata["title"]
     for run in sorted(Path(run_parent).glob(glob_escape(run_id) + "*")):
-        try:
-            return (run / "artifacts/run_title.txt").read_text(encoding="utf-8").strip().splitlines()[0]
-        except (OSError, IndexError, UnicodeError):
-            continue
+        # artifacts/ is the agent's to write: never through a symbolic link (and, as before, a
+        # title that is not UTF-8 or is empty is skipped).
+        lines = (run_file(run, "artifacts/run_title.txt", 64 * 1024, errors="strict") or "").strip().splitlines()
+        if lines:
+            return lines[0]
     return ""
 
 

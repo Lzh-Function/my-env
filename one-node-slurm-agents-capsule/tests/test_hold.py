@@ -55,6 +55,20 @@ with open(os.environ["TEST_SCANCEL_LOG"], "a") as log:
     log.write(" ".join(sys.argv[1:]) + "\n")
 '''
 
+# squeue --steps: the steps in TEST_SLURM_STEPS ({"JOB.STEP": "name"}); anything else goes to the job mock.
+MOCK_SQUEUE_STEPS = r'''#!/usr/bin/env python3
+import json, os, sys
+if "--steps" in sys.argv:
+    assert "--user" in sys.argv
+    job = sys.argv[sys.argv.index("--jobs") + 1]
+    steps = json.loads(open(os.environ["TEST_SLURM_STEPS"]).read())
+    for ident, name in steps.items():
+        if ident.split(".", 1)[0] == job:
+            print(f"{ident} {name}")
+    sys.exit(0)
+os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(sys.argv[0]), "squeue-jobs")] + sys.argv[1:])
+'''
+
 
 class HoldBase(OverlapBase):
     def setUp(self):
@@ -69,6 +83,16 @@ class HoldBase(OverlapBase):
         self.folder = self.root / "hold folder"
         for sub in ("queue", "started"):
             (self.folder / sub).mkdir(parents=True)
+
+    def set_steps(self, steps):
+        """Slurm's steps, for squeue --steps (hold cancel checks the step is the run's)."""
+        if not (self.bin / "squeue-jobs").exists():
+            (self.bin / "squeue").rename(self.bin / "squeue-jobs")
+            (self.bin / "squeue").write_text(MOCK_SQUEUE_STEPS)
+            (self.bin / "squeue").chmod(0o755)
+        path = self.root / "steps.json"
+        path.write_text(json.dumps(steps))
+        self.env["TEST_SLURM_STEPS"] = str(path)
 
     def hold_job(self, state="RUNNING", **extra):
         self.set_jobs({HOLD: {"name": "agentrun-hold", "state": state, "partition": "gpu", "cpus": 8,
@@ -186,6 +210,7 @@ class HoldLaunchTests(HoldBase):
         running = self.make_run("20261126_120000_assist_claude", "claude")
         (running / "live/slurm_job_id.txt").write_text(HOLD + "\n")
         (running / "live/slurm_step_id.txt").write_text("5\n")
+        self.set_steps({f"{HOLD}.5": f"agentrun-{running.name}"})  # v1.0.1: the step must be the run's in Slurm
         self.assertIn("確保ジョブとほかのセッションはそのまま", self.launcher("hold", "cancel", str(running)).stdout)
         self.assertEqual(self.scancel_log.read_text(), f"{HOLD}.5\n")
 
@@ -269,6 +294,11 @@ class HoldResumeTests(HoldBase):
             (folder / sub).mkdir(parents=True)
         (folder / "hold.json").write_text(json.dumps({"job": "6001", "partition": "gpu", "time": "1-00:00:00",
                                                        "submitted_at": time.time() - 3600}))
+        # v1.0.0 notes every hold folder it makes; v1.0.1 resumes only from folders agentrun noted.
+        known = Path(self.env["HOME"]) / ".agentrun/hold-folders.txt"
+        known.parent.mkdir(parents=True, exist_ok=True)
+        with known.open("a") as stream:
+            stream.write(f"{folder.resolve()}\n")
         return folder
 
     def session(self, folder, name, agent="codex", exit_code="", ended=None, batch=False, repo=None, step="3"):

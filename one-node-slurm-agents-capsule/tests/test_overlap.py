@@ -276,8 +276,9 @@ class OverlapResumeTests(OverlapBase):
         self.assertEqual(json.loads((run / "srun-args.json").read_text())[:2], [f"--jobid={JOB}", "--overlap"])
 
     def test_wizard_resume_offers_running_job(self):
-        # mode=resume, run=1, preview=no, where=the running job (after own job and new hold job), binds=no, launch=yes
-        rc, output = self.execute(["wizard"], ["1", "4", "1", "n", "3", "n", "y"])
+        # mode=resume, run=1, preview=no, where=the running job (after own job and new hold job), binds=no, launch=yes,
+        # and yes again (v1.0.1): the run has no recorded launch.json and its repository is not where its run folder lies
+        rc, output = self.execute(["wizard"], ["1", "4", "1", "n", "3", "n", "y", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn("実行中のジョブに overlap する: " + JOB, output)
         self.assertIn(f"--overlap {JOB}", output)

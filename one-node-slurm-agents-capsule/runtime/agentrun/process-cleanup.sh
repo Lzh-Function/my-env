@@ -17,6 +17,14 @@ _agentrun_cleanup_home() {
     return 1
 }
 
+# After the home: the view of the repository's runs folders (run_views.py, RUN/.runs-view) is only
+# empty folders the container used as mount points, of no use afterwards. Never follows a link.
+_agentrun_cleanup_views() {
+    local views="$1/.runs-view"
+    [ -d "$views" ] && [ ! -L "$views" ] || return 0
+    find "$views" -depth -type d -empty -delete 2>/dev/null || true
+}
+
 _agentrun_stop_process() {
     local pid="$1" label="$2" attempt
     kill -TERM "$pid" 2>/dev/null || true

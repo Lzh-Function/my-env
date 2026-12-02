@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 
 from review import Reviews
-from review_snapshot import atomic_json, git
+from review_snapshot import atomic_json, git, text
 from agent_cli import CREDENTIALS, PROVIDERS
 from run_settings import REVIEW_ENV
 
@@ -29,6 +29,27 @@ def progress(text, end="\n"):
         sys.stderr.flush()
     except OSError:
         pass
+
+
+def worker_start(repo):
+    """The commit and working-tree state the worker starts from, for the review base.
+
+    Nothing here may stop the session from starting: a file name that is not UTF-8 is kept
+    visible with backslash escapes, and a missing or failing Git means a run without a commit.
+    """
+    try:
+        return {
+            "head": git(repo, "rev-parse", "HEAD"),
+            "status": text(git(repo, "status", "--porcelain=v1", "-z", binary=True)),
+            "recorded_at": time.time(),
+        }
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return {
+            "head": None,
+            "status": None,
+            "recorded_at": time.time(),
+            "error": "No committed Git repository; reviews capture only the brief and the included files",
+        }
 
 
 def update_antigravity_mcp_environment(path, server):
@@ -154,19 +175,7 @@ def main():
         env.update({key: value for key, value in values.items()
                     if key in REVIEW_ENV and isinstance(value, str)})
     env.setdefault("MCP_TIMEOUT", "120000")
-    try:
-        baseline = {
-            "head": git(repo, "rev-parse", "HEAD"),
-            "status": git(repo, "status", "--porcelain=v1", "-z", binary=True).decode(),
-            "recorded_at": time.time(),
-        }
-    except subprocess.SubprocessError:
-        baseline = {
-            "head": None,
-            "status": None,
-            "recorded_at": time.time(),
-            "error": "No committed Git repository; reviews capture only the brief and the included files",
-        }
+    baseline = worker_start(repo)
     atomic_json(run / "reviews/worker-start.json", baseline)
     atomic_json(
         run / "reviews/auth-readiness.json",

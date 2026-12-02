@@ -49,6 +49,12 @@ RECOVERY = {
     "provider_failed": "一時的な失敗の可能性があります。review_retryで同じラウンドを再試行してください。",
     "input_reader_unavailable": "入力の読み取り準備に失敗しました。review_retryで同じラウンドを再試行してください。",
 }
+# Files a worker includes in its replies to one round, all replies together (the snapshot itself is
+# bounded separately when it is captured).
+SUPPLEMENT_LIMIT = 32 * 1024 * 1024
+# Characters JSON leaves unescaped that line-splitting readers (str.splitlines, JavaScript) treat
+# as line ends; events.jsonl keeps one event per line for them too.
+LINE_BREAKS = {"\u2028": "\\u2028", "\u2029": "\\u2029", "\x85": "\\u0085"}
 MODEL_SOURCES = ("user", "agent")
 MODEL_CACHE_SECONDS = 600
 MODEL_NOTES = {
@@ -267,6 +273,21 @@ def load(path):
     return json.loads(Path(path).read_text())
 
 
+def json_line(value):
+    """One JSON document on one line, whatever its strings contain."""
+    line = json.dumps(value, ensure_ascii=False)
+    for character, escaped in LINE_BREAKS.items():
+        line = line.replace(character, escaped)
+    return line
+
+
+def read_events(path):
+    """events.jsonl records; only "\\n" ends a record (older files may hold U+2028 unescaped)."""
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
+
+
 class Reviews:
     def __init__(self, config):
         self.config = config
@@ -470,7 +491,7 @@ class Reviews:
         directory = self.round_dir(state)
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "events.jsonl").open("a") as stream:
-            stream.write(json.dumps(value, ensure_ascii=False) + "\n")
+            stream.write(json_line(value) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
         with (directory / "conversation.md").open("a") as stream:
@@ -529,12 +550,7 @@ class Reviews:
                         break
                     self.changed.wait(remaining)
                 self.local.inputs = {}  # files may have changed during the wait
-                path = self.round_dir(state) / "events.jsonl"
-                records = (
-                    [json.loads(line) for line in path.read_text().splitlines()]
-                    if path.exists()
-                    else []
-                )
+                records = read_events(self.round_dir(state) / "events.jsonl")
                 return dict(
                     self.public(state),
                     events=[r for r in records if r["sequence"] > cursor],
@@ -640,11 +656,26 @@ class Reviews:
                         raise ValueError(self.not_finished(old))
                     response = response_defaults(params.get("response", {}))
                     validate(response, RESPONSE_SCHEMA, "response")
-                    findings = old.get("result", {}).get("findings", [])
+                    # A failed or cancelled round has no result: its findings are those of the last
+                    # round that has one, and they stay open until a reviewer dispositions them.
+                    source = self.result_round(old["review_id"])
+                    findings = source["result"].get("findings", []) if source else []
+                    expected = {f["finding_id"] for f in findings}
+                    earlier = old.get("prior_response")
+                    if (not response["responses"] and findings and source is not old
+                            and isinstance(earlier, dict) and isinstance(earlier.get("responses"), list)
+                            and len(earlier["responses"]) == len(findings)
+                            and {r.get("finding_id") for r in earlier["responses"]
+                                 if isinstance(r, dict)} == expected):
+                        # The responses given when the failed round was started still apply.
+                        response = earlier
                     if len(response["responses"]) != len(findings) or {
                         r["finding_id"] for r in response["responses"]
-                    } != {f["finding_id"] for f in findings}:
-                        raise ValueError("Respond once to each finding of this round (the findings in its result): expected "
+                    } != expected:
+                        where = ("this round (the findings in its result)" if source is old else
+                                 "the latest round with a result, " + source["review_id"]
+                                 + " (this round ended without one)" if source else "this round")
+                        raise ValueError("Respond once to each finding of " + where + ": expected "
                                          + json.dumps([f["finding_id"] for f in findings]) + ", got "
                                          + json.dumps([r["finding_id"] for r in response["responses"]]))
                     result = self.start(
@@ -724,11 +755,13 @@ class Reviews:
                         raise ValueError("Answer evidence must name files in this review's snapshot (or in this "
                                          "reply's include): unknown " + json.dumps(unknown) + "; for example "
                                          + json.dumps(sorted(allowed)[:5]))
-                    total = sum(e.get("size", 0) for e in state["manifest"]["files"] + combined)
-                    if total > 32 * 1024 * 1024:
+                    # Only the files added by replies count: the snapshot was bounded when captured.
+                    total = sum(e.get("size", 0) for e in combined)
+                    if total > SUPPLEMENT_LIMIT:
                         biggest = sorted(additions, key=lambda e: -e["size"])[:3]
-                        raise ValueError(f"Total evidence would be {total // 1024} KiB, over the 32768 KiB limit "
-                                         "(the snapshot counts too); largest included: "
+                        raise ValueError(f"Files included by this round's replies would total {total // 1024} KiB, "
+                                         f"over the {SUPPLEMENT_LIMIT // 1024} KiB limit (earlier replies count "
+                                         "too); largest included now: "
                                          + ", ".join(f"{e['original']} ({e['size'] // 1024} KiB)" for e in biggest))
                     write_supplement(planned, self.input_dir(state))
                     state["supplements"] = combined
@@ -771,6 +804,26 @@ class Reviews:
             self.requests[ident] = {"fingerprint": fingerprint, "result": result}
             atomic_json(self.root / "requests.json", self.requests)
             return result
+
+    def result_round(self, ident):
+        """The round ident, or the nearest one before it in its thread, that has a review result.
+
+        A round that failed or was cancelled has none; its findings are still those of the last
+        round that produced a result, and they must still be answered and dispositioned."""
+        seen = set()
+        while ident and ident not in seen:
+            seen.add(ident)
+            state = self.rounds.get(ident)
+            if state is None:
+                return None
+            if isinstance(state.get("result"), dict):
+                return state
+            ident = state.get("previous")
+        return None
+
+    def prior_findings(self, state):
+        source = self.result_round(state["previous"]) if state.get("previous") else None
+        return source["result"].get("findings", []) if source else []
 
     def get(self, ident):
         if ident not in self.rounds:
@@ -1259,8 +1312,12 @@ class Reviews:
         context = {"manifest.json": digest((directory / "manifest.json").read_bytes())}
         if state["previous"]:
             old = self.rounds[state["previous"]]
+            source = self.result_round(old["review_id"])
             prior = {
-                "result": old.get("result"),
+                # After a failed or cancelled round, the result (and the findings still to be
+                # dispositioned) are those of the last round that has one.
+                "result": source.get("result") if source else None,
+                "result_review_id": source["review_id"] if source else None,
                 "response": state.get("prior_response"),
                 "error": old.get("error"),
                 "target_id": old.get("target_id"),
@@ -1277,6 +1334,7 @@ class Reviews:
                     manifest,
                     self.input_dir(old),
                     directory,
+                    cancelled,
                 )
             for path in (directory / "prior").iterdir():
                 context["prior/" + path.name] = digest(path.read_bytes())
@@ -1341,6 +1399,11 @@ class Reviews:
                 "Use relative paths such as manifest.json, diff.patch and source/code.py. "
                 "When shell_sandbox_available=false do not try shell commands; continue using these MCP tools. "
             )
+        if context["previous_diff"]:
+            policy += (
+                "prior/changes.json lists every file changed since the previous round; an entry with "
+                "diff_omitted has no line diff in prior/changes.patch, so read its after_path in full. "
+            )
         if state.get("session_id"):
             policy += (
                 "This conversation continues your earlier review work. The input directory now holds a new "
@@ -1352,9 +1415,7 @@ class Reviews:
         return policy + "\n" + json.dumps(context, ensure_ascii=False)
 
     def prior_ids(self, state):
-        if not state["previous"]:
-            return []
-        return [f["finding_id"] for f in self.rounds[state["previous"]].get("result", {}).get("findings", [])]
+        return [f["finding_id"] for f in self.prior_findings(state)]
 
     def record_context(self, state, name):
         path = self.input_dir(state) / name
@@ -1447,11 +1508,7 @@ class Reviews:
         else:
             if result["questions"] or result["verdict"] == "none":
                 raise ValueError("Invalid review verdict")
-            previous = (
-                self.rounds[state["previous"]].get("result", {}).get("findings", [])
-                if state["previous"]
-                else []
-            )
+            previous = self.prior_findings(state)
             dispositions = result["prior_dispositions"]
             if {f["finding_id"] for f in previous} != {
                 d["finding_id"] for d in dispositions

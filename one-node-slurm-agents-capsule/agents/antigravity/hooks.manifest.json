@@ -86,6 +86,7 @@
     }
   ],
   "ignored": [
-    "worker_hook.py"
+    "worker_hook.py",
+    "shell_words.py"
   ]
 }

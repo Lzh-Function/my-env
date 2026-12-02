@@ -9,6 +9,9 @@ PROFILES="assist experiment campaign"
 # Reviewer settings a run keeps and a resume restores (run_settings.py REVIEW_ENV is the same list).
 REVIEW_ENV_KEYS=(AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT AGENT_REVIEW_CLAUDE_MODEL AGENT_REVIEW_CLAUDE_EFFORT
     AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT AGENT_REVIEW_ACTIVE_TIMEOUT)
+# The launcher's own settings passed on to the container with --env when they are set.
+PASSED_ENV_KEYS=(AGENTRUN_TIMEZONE AGENTRUN_SESSION_LOG_INTERVAL AGENTRUN_TERMINAL_RELAY AGENTRUN_INBOX_QUIET
+    AGENTRUN_RELAY_IDLE_AFTER_ENTER AGENTRUN_RELAY_OUTPUT_QUIET)
 
 usage() {
     cat <<'USAGE'
@@ -263,6 +266,7 @@ run_id() {
 allocate_run_dir() {
     local path="$PWD/.agent-runs/$(run_id "$1" "$2")"
     mkdir -p "$PWD/.agent-runs" || return $?
+    record_runs_folder "$PWD/.agent-runs"
     # mkdir is atomic: concurrent or same-second launches must never reuse home/logs.
     if mkdir "$path" 2>/dev/null; then
         printf '%s\n' "$path"
@@ -273,6 +277,7 @@ allocate_run_dir() {
 
 make_layout() {
     local run_dir="$1"
+    # Called inside write_plan, where set -e does not apply: the first steps return on failure.
     mkdir -p \
         "$run_dir/live" \
         "$run_dir/artifacts" \
@@ -285,8 +290,8 @@ make_layout() {
         "$run_dir/home/.codex/skills" \
         "$run_dir/home/.gemini/antigravity-cli" \
         "$run_dir/home/.gemini/config" \
-        "$run_dir/home/.agents"
-    : > "$run_dir/live/stdout.log"
+        "$run_dir/home/.agents" || return $?
+    : > "$run_dir/live/stdout.log" || return $?
     : > "$run_dir/live/stderr.log"
     : > "$run_dir/live/command_log.jsonl"
     : > "$run_dir/live/events.jsonl"
@@ -351,10 +356,73 @@ auth_sync_running() {
     python3 "$ROOT_DIR/runtime/agentrun/auth_sync.py" "${args[@]}"
 }
 
+# The SHA-256 of a file, as hex.
+file_sha256() {
+    local sum
+    sum="$(sha256sum < "$1")" || return $?
+    printf '%s\n' "${sum%% *}"
+}
+
+# A launch.json written by this launcher (write_plan) is recorded by digest under ~/.agentrun, which
+# no container sees; a resume can then tell it from one changed afterwards in the run folder (/runs).
+launch_digest_store() {
+    printf '%s/.agentrun/launch-digests' "$HOME"
+}
+
+record_launch_digest() {
+    local run_dir="$1" sum store
+    [ -f "$run_dir/launch.json" ] || return 0
+    store="$(launch_digest_store)"
+    if ! sum="$(file_sha256 "$run_dir/launch.json")" || ! mkdir -p "$(dirname "$store")" \
+        || ! (umask 077 && printf '%s\n' "$sum" >> "$store"); then
+        printf '警告: 起動設定の記録（%s）に書けませんでした。この run を再開するときは確認を求めます\n' "$store" >&2
+    fi
+    return 0
+}
+
+launch_digest_known() {
+    local run_dir="$1" sum store
+    store="$(launch_digest_store)"
+    [ -f "$store" ] && [ -f "$run_dir/launch.json" ] && [ ! -L "$run_dir/launch.json" ] || return 1
+    sum="$(file_sha256 "$run_dir/launch.json")" || return 1
+    grep -qxF -- "$sum" "$store"
+}
+
+# Every runs folder (.agent-runs) the launcher has used, by physical path, under ~/.agentrun where
+# no container sees: a launch hides those inside its repository from /workspace (hidden_runs_lines),
+# wherever in the repository they were started from.
+runs_folders_store() {
+    printf '%s/.agentrun/runs-folders' "$HOME"
+}
+
+record_runs_folder() {
+    local folder store
+    folder="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+    case "$folder" in *$'\n'*|*,*|*:*) return 0 ;; esac
+    store="$(runs_folders_store)"
+    [ -f "$store" ] && grep -qxF -- "$folder" "$store" && return 0
+    if ! mkdir -p "$(dirname "$store")" || ! (umask 077 && printf '%s\n' "$folder" >> "$store"); then
+        printf '警告: run の置き場所の一覧（%s）に書けませんでした\n' "$store" >&2
+    fi
+    return 0
+}
+
+# Script lines for the compute node, before its first host-side python3 (apptainer_exec.sh and
+# submit.sbatch): the host-side helpers need Python 3.7 or later, and an older python3 would stop
+# with a SyntaxError halfway through. ACTION (default: exit 1) runs after the message.
+python_check_lines() {
+    local action="${1:-exit 1}"
+    printf 'if ! python3 -c %q >/dev/null 2>&1; then\n' 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)'
+    printf '    printf %q "$(python3 -V 2>&1 || echo なし)" "$(hostname 2>/dev/null || echo "?")" >&2\n' \
+        'agentrun: 計算ノードの python3 が古いか見つからないので、起動しません（必要: Python 3.7 以上、今: %s、ノード: %s）。計算ノードで python3 3.7 以上が使えるようにしてください（~/.bashrc の module load や PATH）\n'
+    printf '    %s\nfi\n' "$action"
+}
+
 generate_container_config() {
     local run_dir="$1" agent="$2" mode="$3"
     local config_dir="$run_dir/container_config"
-    mkdir -p "$config_dir"
+    # Called inside write_plan, where set -e does not apply: each step returns on failure.
+    mkdir -p "$config_dir" || return $?
     if [ "$agent" = "claude" ] || [ "$agent" = "antigravity" ]; then
         # Both keep JSON settings with allow/deny/ask permission lists.
         local base="$ROOT_DIR/agents/$agent/settings.json"
@@ -375,14 +443,17 @@ generate_container_config() {
                   ask:   (($b.permissions.ask   // []) + ($o.permissions.ask   // []))
                 }
               }) | del(.extends)
-            ' "$base" "$overlay" > "$config_dir/settings.json"
+            ' "$base" "$overlay" > "$config_dir/settings.json" || {
+                printf 'エージェントの設定ファイルを作れませんでした（%s と %s を JSON として読めるか確かめてください）\n' "$base" "$overlay" >&2
+                return 1
+            }
         else
-            cp "$base" "$config_dir/settings.json"
+            cp "$base" "$config_dir/settings.json" || return $?
         fi
     elif [ "$agent" = "codex" ]; then
-        cp "$(codex_config_source "$mode")" "$config_dir/config.toml"
+        cp "$(codex_config_source "$mode")" "$config_dir/config.toml" || return $?
     fi
-    python3 - "$config_dir" "$agent" <<'PY'
+    python3 - "$config_dir" "$agent" <<'PY' || return $?
 import json
 from pathlib import Path
 import sys
@@ -413,13 +484,13 @@ codex_config_source() {
 link_codex_shared_assets() {
     local run_dir="$1"
     local skill skill_name
-    mkdir -p "$run_dir/home/.codex/skills"
-    cp "$run_dir/container_config/config.toml" "$run_dir/home/.codex/config.toml"
+    mkdir -p "$run_dir/home/.codex/skills" || return $?
+    cp "$run_dir/container_config/config.toml" "$run_dir/home/.codex/config.toml" || return $?
     for skill in "$ROOT_DIR"/common/skills/*; do
         [ -d "$skill" ] || continue
         skill_name="$(basename "$skill")"
         ln -sfn "$CONTAINER_CONFIG_DIR/common/skills/$skill_name" \
-            "$run_dir/home/.codex/skills/$skill_name"
+            "$run_dir/home/.codex/skills/$skill_name" || return $?
     done
 }
 
@@ -465,7 +536,7 @@ write_prompt() {
     fi
 
     if [ "$mode" = "assist" ] && [ "$launch" = "interactive" ]; then
-        cat > "$path" <<EOF
+        cat > "$path" <<EOF || return $?
 You are running inside an HPC agent capsule.
 
 Mode: $mode
@@ -490,7 +561,7 @@ EOF
         prefix="/goal "
     fi
 
-    cat > "$path" <<EOF
+    cat > "$path" <<EOF || return $?
 ${prefix}You are running inside an HPC agent capsule.
 
 Mode: $mode
@@ -607,6 +678,90 @@ path_is_within() {
         "$dir"|"$dir"/*) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# What the host trusts in a run folder: the scripts it runs, the settings a resume replays, the
+# conversation's record. The rest of /runs stays writable; these are bound read-only on top
+# (a file bind cannot be written, removed or renamed from inside the container).
+# container_config/ is not among them: the review service writes there while the session runs.
+PROTECTED_RUN_FILES=(apptainer_exec.sh submit.sbatch launch.json session.json extensions.json
+    capsule.yaml overseer.json saved_settings)
+
+# Script lines (in apptainer_exec.sh, before apptainer runs) that collect the read-only binds of
+# the protected files present then into AGENTRUN_PROTECTED_ARGS.
+protected_run_lines() {
+    local run_dir="$1" name
+    printf 'AGENTRUN_PROTECTED_ARGS=()\n'
+    printf 'for _agentrun_name in'
+    for name in "${PROTECTED_RUN_FILES[@]}"; do printf ' %q' "$name"; done
+    printf '; do\n    if [ -e %q/"$_agentrun_name" ]; then AGENTRUN_PROTECTED_ARGS+=(--bind %q/"$_agentrun_name":/runs/"$_agentrun_name":ro); fi\ndone\n' \
+        "$run_dir" "$run_dir"
+}
+
+# The runs folders (.agent-runs) inside the repository: this run's own, the repository's top one
+# (runs started from elsewhere with --repo pointing here) and, read when the session starts, every
+# other one the launcher recorded (runs-folders under ~/.agentrun; from repo/a, say). Each is
+# replaced in the container by a view that shows only its runs' artifacts/, read-only
+# (run_views.py, which also hides recorded hold-job folders and ~/.agentrun when they lie in the
+# repository). No view, no session: the folders would be open otherwise.
+hidden_runs_lines() {
+    local run_dir="$1" repo="$2" repo_real runs_root folder rel
+    local -a requests=()
+    printf 'AGENTRUN_HIDDEN_ARGS=()\n'
+    repo_real="$(cd "$repo" 2>/dev/null && pwd -P)" || return 0
+    runs_root="$(cd "$(dirname "$run_dir")" 2>/dev/null && pwd -P)" || runs_root=""
+    for folder in "$runs_root" "$repo_real/.agent-runs"; do
+        case "$folder" in
+            "$repo_real"/*) rel="${folder#"$repo_real"/}" ;;
+            *) continue ;;
+        esac
+        requests+=(artifacts "$folder" "$rel")
+    done
+    # The repository as /workspace is bound from it ("$repo"), not the login node's physical path:
+    # run_views.py resolves both on the node where the container starts.
+    printf '_agentrun_views="$(python3 %q %q %q' "$ROOT_DIR/runtime/agentrun/run_views.py" "$run_dir" "$repo"
+    [ "${#requests[@]}" -eq 0 ] || printf ' %q' "${requests[@]}"
+    printf ')" || { printf %q >&2; exit 1; }\n' 'agentrun: リポジトリの中の run の置き場所（.agent-runs）を隠せなかったので、起動しません\n'
+    printf 'if [ -n "$_agentrun_views" ]; then mapfile -t AGENTRUN_HIDDEN_ARGS <<< "$_agentrun_views"; fi\n'
+}
+
+# apptainer splits --bind and --home at "," (several binds) and ":" (source:destination:options),
+# and --env values at ",": a path or value with one of them would mount or set something else.
+bind_path_ok() {
+    case "$1" in
+        *,*|*:*|*$'\n'*)
+            printf '%s のパスに「,」か「:」があり、apptainer の bind に渡せません（名前を変えたフォルダで実行してください）: %s\n' "$2" "$1" >&2
+            return 2 ;;
+    esac
+}
+
+# Everything a launch binds from the host or passes with --env, before anything is prepared.
+# (Extensions check their own folders and values: extensions.py.)
+bind_paths_ok() {
+    local run_dir="$1" repo="$2" bind key
+    bind_path_ok "$repo" '作業リポジトリ' || return $?
+    bind_path_ok "$run_dir" 'run フォルダ' || return $?
+    bind_path_ok "$ROOT_DIR" 'agentrun の置き場所' || return $?
+    for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do
+        case "$bind" in
+            *,*|*$'\n'*)
+                printf -- '--bind に「,」は使えません（apptainer が bind の区切りと読みます）: %s\n' "$bind" >&2
+                return 2 ;;
+        esac
+    done
+    for key in "${REVIEW_ENV_KEYS[@]}" "${PASSED_ENV_KEYS[@]}"; do
+        case "${!key:-}" in
+            *,*|*$'\n'*)
+                printf '環境変数 %s の値に「,」か改行があり、apptainer の --env に渡せません: %s\n' "$key" "${!key}" >&2
+                return 2 ;;
+        esac
+    done
+}
+
+# --repo must be a folder and --goal a file, before anything is prepared or submitted.
+check_repo_and_goal() {
+    [ -d "$REPO" ] || { printf '作業リポジトリのフォルダがありません: %s\n' "$REPO" >&2; return 2; }
+    [ -z "$GOAL" ] || [ -f "$GOAL" ] || { printf '目標ファイル（--goal）がありません: %s\n' "$GOAL" >&2; return 2; }
 }
 
 # GitHub CLI broker: GH_TOKEN from secrets/gh.env is given only to a separate
@@ -1030,6 +1185,7 @@ command_reviews() {
 apptainer_command() {
     local mode="$1" agent="$2" run_dir="$3" gpus="$4" repo="${5:-$PWD}" launch="${6:-batch}"
     local nv="" image="$ROOT_DIR/runtime/apptainer/base-system.sif"
+    bind_paths_ok "$run_dir" "$repo" || return $?
     [ "$gpus" -gt 0 ] && nv=" --nv"
     local cmd runtime_setup="" extension_path="" extensions extension_kind extension_line
     local -a extension_binds=() extension_env=()
@@ -1066,6 +1222,8 @@ apptainer_command() {
     # Do not inherit implicit host mounts or inject GitHub broker credentials.
     printf '%s\n' 'unset APPTAINER_BIND APPTAINER_BINDPATH APPTAINER_MOUNT SINGULARITY_BIND SINGULARITY_BINDPATH SINGULARITY_MOUNT'
     printf '%s\n' 'unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN APPTAINERENV_GH_TOKEN APPTAINERENV_GITHUB_TOKEN APPTAINERENV_GH_ENTERPRISE_TOKEN APPTAINERENV_GITHUB_ENTERPRISE_TOKEN SINGULARITYENV_GH_TOKEN SINGULARITYENV_GITHUB_TOKEN SINGULARITYENV_GH_ENTERPRISE_TOKEN SINGULARITYENV_GITHUB_ENTERPRISE_TOKEN'
+    # The host-side helpers below (run_views.py, the overseer's service) need Python 3.7 or later.
+    python_check_lines
     printf 'source %q\n' "$ROOT_DIR/runtime/agentrun/process-cleanup.sh"
     # Freeze the submission user's identity, but check the path only on the node.
     local submit_user
@@ -1090,6 +1248,8 @@ apptainer_command() {
     printf 'export APPTAINERENV_SLURM_JOB_END_TIME="${SLURM_JOB_END_TIME:-}"\n'
     # The session is one step of a job other sessions share; closing it leaves the job running.
     [ -z "${OVERLAP_JOB:-}${HOLD_JOB:-}" ] || printf 'export APPTAINERENV_AGENTRUN_SHARED_JOB=1\n'
+    protected_run_lines "$run_dir"
+    hidden_runs_lines "$run_dir" "$repo"
     printf 'apptainer exec%s --containall --cleanenv --no-mount hostfs,bind-paths,cwd --pwd /workspace --home %q:%q --bind %q:%q --bind %q:%q --bind %q:%q --bind %q:%q' \
         "$nv" \
         "$run_dir/home" "/home/sandbox" \
@@ -1098,6 +1258,9 @@ apptainer_command() {
         "$run_dir/scratch" "/scratch:rw" \
         "$run_dir/cache" "/cache:rw"
     printf ' "${AGENTRUN_NODE_SCRATCH_ARGS[@]}"'
+    # /runs is writable, but not the files the host trusts; the repository's runs folders are views.
+    printf ' ${AGENTRUN_PROTECTED_ARGS[@]+"${AGENTRUN_PROTECTED_ARGS[@]}"}'
+    printf ' ${AGENTRUN_HIDDEN_ARGS[@]+"${AGENTRUN_HIDDEN_ARGS[@]}"}'
     printf ' --bind /etc/resolv.conf:/etc/resolv.conf:ro --bind /etc/hosts:/etc/hosts:ro'
     # --containall omits /dev/full, which bubblewrap's inner /dev expects.
     printf ' --bind /dev/full:/dev/full'
@@ -1120,8 +1283,7 @@ apptainer_command() {
             "$ROOT_DIR/runtime/agentrun/overseer-client"
     fi
     local review_key
-    for review_key in "${REVIEW_ENV_KEYS[@]}" AGENTRUN_TIMEZONE AGENTRUN_SESSION_LOG_INTERVAL \
-        AGENTRUN_TERMINAL_RELAY AGENTRUN_INBOX_QUIET; do
+    for review_key in "${REVIEW_ENV_KEYS[@]}" "${PASSED_ENV_KEYS[@]}"; do
         if [ -n "${!review_key:-}" ]; then
             printf ' --env %q' "$review_key=${!review_key}"
         fi
@@ -1167,33 +1329,78 @@ report_run_dir() {
     fi
 }
 
+# Is GOAL the goal.yaml of the run being resumed (RESUME_SOURCE)?
+saved_goal_of_resume() {
+    [ -n "${RESUME_SOURCE:-}" ] && [ "$(basename "$1")" = goal.yaml ] || return 1
+    [ "$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" = "$(cd "$RESUME_SOURCE" 2>/dev/null && pwd -P)" ]
+}
+
+# copy_saved_goal SOURCE_RUN DEST: SOURCE_RUN/goal.yaml, a regular file read without following links.
+copy_saved_goal() {
+    python3 - "$ROOT_DIR/runtime/agentrun" "$1" "$2" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import safe_files
+source = Path(sys.argv[2]).resolve()
+limit = 1 << 20
+try:
+    data = safe_files.read(source / "goal.yaml", source, limit)
+except (OSError, ValueError) as error:
+    print("safe_files: {}".format(error), file=sys.stderr)
+    sys.exit(1)
+if len(data) > limit:
+    print("目標ファイルが大きすぎます（1 MiB まで）", file=sys.stderr)
+    sys.exit(1)
+Path(sys.argv[3]).write_bytes(data)
+PY
+}
+
+# Callers run it as `write_plan … || return $?`, and bash ignores set -e inside such a call (and in
+# everything it calls): every step that can fail returns on its own, so a failure never goes on
+# to a half-prepared launch.
 write_plan() {
     local mode="$1" agent="$2" repo="$3" goal="$4" gpus="$5" time_limit="$6" prompt="$7" run_dir="$8" partition="${9:-}" launch="${10:-batch}"
     local cpus mem _runs_dir _run_base
     cpus="${CPUS:-$(profile_cpus "$mode")}"
     mem="${MEM:-$(profile_mem "$mode")}"
-    repo="$(cd "$repo" && pwd)"
+    [ -d "$repo" ] || { printf '作業リポジトリのフォルダがありません: %s\n' "$repo" >&2; return 2; }
+    repo="$(cd "$repo" && pwd)" || return $?
+    if [ -n "$goal" ] && [ ! -f "$goal" ]; then
+        if [ -n "${RESUME_SOURCE:-}" ]; then
+            # The saved goal file is gone: the resumed conversation already knows its goal.
+            printf '警告: 保存された目標ファイルがないので、目標ファイルなしで再開します: %s\n' "$goal" >&2
+            goal=""
+        else
+            printf '目標ファイル（--goal）がありません: %s\n' "$goal" >&2
+            return 2
+        fi
+    fi
+    bind_paths_ok "$run_dir" "$repo" || return $?
     _runs_dir="$(dirname "$run_dir")"
     _run_base="$(basename "$run_dir")"
-    make_layout "$run_dir"
+    make_layout "$run_dir" || return $?
+    record_runs_folder "$_runs_dir"
+    # Made now so that it is bound read-only in the container (PROTECTED_RUN_FILES).
+    mkdir -p "$run_dir/saved_settings" || return $?
     local session_args=(init "$run_dir" "$agent" "$repo" "$mode")
     [ -z "${RESUME_SOURCE:-}" ] || session_args+=("$RESUME_SOURCE")
     session_tool "${session_args[@]}" || return $?
-    generate_container_config "$run_dir" "$agent" "$mode"
+    generate_container_config "$run_dir" "$agent" "$mode" || return $?
     if [ "$agent" = "claude" ]; then
         # Claude atomically replaces settings.json for /effort and other settings.
         # A file bind mount cannot be renamed over, even if mounted read-write.
-        cp "$run_dir/container_config/settings.json" "$run_dir/home/.claude/settings.json"
-        mkdir -p "$run_dir/scratch/claude"
+        cp "$run_dir/container_config/settings.json" "$run_dir/home/.claude/settings.json" || return $?
+        mkdir -p "$run_dir/scratch/claude" || return $?
     fi
     if [ "$agent" = "codex" ]; then
-        link_codex_shared_assets "$run_dir"
+        link_codex_shared_assets "$run_dir" || return $?
     fi
     if [ "$agent" = "antigravity" ]; then
         # agy rewrites settings.json at startup and for /model, /config and /permissions,
         # and /mcp edits mcp_config.json, so both are copies rather than file mounts.
-        cp "$run_dir/container_config/settings.json" "$run_dir/home/.gemini/antigravity-cli/settings.json"
-        cp "$run_dir/container_config/mcp_config.json" "$run_dir/home/.gemini/config/mcp_config.json"
+        cp "$run_dir/container_config/settings.json" "$run_dir/home/.gemini/antigravity-cli/settings.json" || return $?
+        cp "$run_dir/container_config/mcp_config.json" "$run_dir/home/.gemini/config/mcp_config.json" || return $?
     fi
     if [ -n "${RESUME_SOURCE:-}" ] && [ "${RESUME_FRESH_CONFIG:-0}" -ne 1 ]; then
         settings_tool restore "$RESUME_SOURCE" "$run_dir" || return $?
@@ -1208,22 +1415,29 @@ write_plan() {
     # Registered extensions (agentrun extension add): recorded in the run, hooks into its settings.
     extension_tool apply "$run_dir" "$agent" "$ROOT_DIR" || return $?
     if gh_broker_enabled; then
-        cat > "$run_dir/home/.gitconfig" <<'GITCONFIG'
+        cat > "$run_dir/home/.gitconfig" <<'GITCONFIG' || return $?
 [url "agentrun://github.com/"]
     insteadOf = https://github.com/
     insteadOf = git@github.com:
     insteadOf = ssh://git@github.com/
 GITCONFIG
-        chmod 600 "$run_dir/home/.gitconfig"
+        chmod 600 "$run_dir/home/.gitconfig" || return $?
     fi
     write_prompt "$run_dir/prompt.txt" "$mode" "$agent" "$repo" "$prompt" "$launch" \
-        "$mem" "$cpus" "$gpus" "$time_limit" "$partition"
-    if [ -n "$goal" ]; then
-        cp "$goal" "$run_dir/goal.yaml"
+        "$mem" "$cpus" "$gpus" "$time_limit" "$partition" || return $?
+    if [ -n "$goal" ] && saved_goal_of_resume "$goal"; then
+        # The run being resumed had /runs/goal.yaml writable: a link there (to a key of the
+        # person's, say) must not be followed into the new run. Without it, no goal file.
+        if ! copy_saved_goal "$RESUME_SOURCE" "$run_dir/goal.yaml"; then
+            printf '警告: 保存された目標ファイル（%s）が通常のファイルではないので、目標ファイルなしで再開します\n' "$goal" >&2
+            printf 'mode: %s\nagent: %s\n' "$mode" "$agent" > "$run_dir/goal.yaml" || return $?
+        fi
+    elif [ -n "$goal" ]; then
+        cp "$goal" "$run_dir/goal.yaml" || return $?
     else
-        printf 'mode: %s\nagent: %s\n' "$mode" "$agent" > "$run_dir/goal.yaml"
+        printf 'mode: %s\nagent: %s\n' "$mode" "$agent" > "$run_dir/goal.yaml" || return $?
     fi
-    cat > "$run_dir/capsule.yaml" <<EOF
+    cat > "$run_dir/capsule.yaml" <<EOF || return $?
 run_id: $(basename "$run_dir")
 mode: $mode
 agent: $agent
@@ -1237,42 +1451,69 @@ hold_job: ${HOLD_JOB:-}
 overseer: $([ "${OVERSEER:-0}" -eq 1 ] && printf 'true' || printf 'false')
 EOF
     apptainer_command "$mode" "$agent" "$run_dir" "$gpus" "$repo" "$launch" > "$run_dir/apptainer_exec.sh" || return $?
-    sed -i '1i#!/usr/bin/env bash\nset -euo pipefail' "$run_dir/apptainer_exec.sh"
-    cat > "$run_dir/submit.sbatch" <<EOF
+    sed -i '1i#!/usr/bin/env bash\nset -euo pipefail' "$run_dir/apptainer_exec.sh" || return $?
+    # What the host runs from the run folder runs only as written here (run_checked.sh): the agent
+    # can write in the run folder (/runs) while the scripts wait or run.
+    EXEC_SHA256="$(file_sha256 "$run_dir/apptainer_exec.sh")" || return $?
+    cat > "$run_dir/submit.sbatch" <<EOF || return $?
 #!/usr/bin/env bash
 #SBATCH --job-name=agentrun-$mode-$agent
 EOF
-    slurm_partition_args "$partition" >> "$run_dir/submit.sbatch"
-    cat >> "$run_dir/submit.sbatch" <<EOF
+    slurm_partition_args "$partition" >> "$run_dir/submit.sbatch" || return $?
+    cat >> "$run_dir/submit.sbatch" <<EOF || return $?
 #SBATCH --time=$time_limit
 #SBATCH --mem=$mem
 #SBATCH --cpus-per-task=$cpus
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 EOF
-    printf '#SBATCH --gres=gpu:%s\n' "$gpus" >> "$run_dir/submit.sbatch"
-    slurm_log_directives "$run_dir" >> "$run_dir/submit.sbatch"
-    cat >> "$run_dir/submit.sbatch" <<EOF
+    printf '#SBATCH --gres=gpu:%s\n' "$gpus" >> "$run_dir/submit.sbatch" || return $?
+    slurm_log_directives "$run_dir" >> "$run_dir/submit.sbatch" || return $?
+    # The body is one block ending in exit: bash reads all of it before it runs any of it.
+    cat >> "$run_dir/submit.sbatch" <<EOF || return $?
 
+{
 set -euo pipefail
 run_dir=$(printf '%q' "$run_dir")
 repo=$(printf '%q' "$repo")
 runs_dir=$(printf '%q' "$_runs_dir")
 run_base=$(printf '%q' "$_run_base")
 session_helper=$(printf '%q' "$ROOT_DIR/runtime/agentrun/sessions.py")
+safe_files=$(printf '%q' "$ROOT_DIR/runtime/agentrun/safe_files.py")
+source $(printf '%q' "$ROOT_DIR/runtime/agentrun/process-cleanup.sh")
 cleanup_done=0
+python_ok=0
+# A file in live/ written after the container ran: never through a link, a folder or a fifo there.
+# (Without a usable python3 the job ends before the container: a plain file is written then.)
+_write_live() {
+    if [ "\$python_ok" -eq 1 ]; then
+        printf '%s' "\$2" | timeout --kill-after=2s 10s python3 "\$safe_files" write "\$run_dir" "live/\$1" --mode 644 200>&- && return 0
+    elif [ -d "\$run_dir/live" ] && [ ! -L "\$run_dir/live" ] && [ ! -L "\$run_dir/live/\$1" ] && \\
+        { [ ! -e "\$run_dir/live/\$1" ] || [ -f "\$run_dir/live/\$1" ]; }; then
+        printf '%s' "\$2" > "\$run_dir/live/\$1" 200>&- && return 0
+    fi
+    printf 'live/%s を書けませんでした\n' "\$1" >&2
+}
 _cleanup_home() {
     local cleanup_rc=\$?
     local final_rc=\${rc:-\$cleanup_rc}
     [ "\$cleanup_done" -eq 0 ] || return 0
     cleanup_done=1
     trap '' HUP INT TERM
-    timeout --kill-after=2s 15s bash -c 'source "\$1"; _agentrun_cleanup_home "\$2"' bash $(printf '%q' "$ROOT_DIR/runtime/agentrun/process-cleanup.sh") "\$run_dir" 200>&- || \
+    # The agent wrote in the run folder until now: links it left at the names written below go first.
+    [ "\$python_ok" -eq 0 ] || timeout --kill-after=1s 5s python3 "\$safe_files" prepare-run "\$run_dir" 200>&- || true
+    # The credential-bearing home goes first, before anything else can use up the job's time.
+    timeout --kill-after=2s 15s bash -c 'source "\$1"; _agentrun_cleanup_home "\$2"' bash $(printf '%q' "$ROOT_DIR/runtime/agentrun/process-cleanup.sh") "\$run_dir" 200>&- || \\
         printf '一時homeの削除を完了できませんでした: %s/home（exit=%s、詳細: live/home_cleanup.log）\n' "\$run_dir" "\$?" >&2
-    timeout --kill-after=2s 10s python3 "\$session_helper" finalize "\$run_dir" --exit-code "\$final_rc" 200>&- || \
-        printf 'セッションの終了記録を完了できませんでした。保存済みの会話はresume時に再検出します。\n' >&2
-    if [ -f "\$run_dir/artifacts/run_title.txt" ]; then
-        _title="\$(tr ' ' '-' < "\$run_dir/artifacts/run_title.txt" | tr -cd 'a-zA-Z0-9_-')"
+    timeout --kill-after=1s 5s bash -c 'source "\$1"; _agentrun_cleanup_views "\$2"' bash $(printf '%q' "$ROOT_DIR/runtime/agentrun/process-cleanup.sh") "\$run_dir" 200>&- || true
+    if [ "\$python_ok" -eq 1 ]; then
+        timeout --kill-after=2s 10s python3 "\$session_helper" finalize "\$run_dir" --exit-code "\$final_rc" 200>&- || \\
+            printf 'セッションの終了記録を完了できませんでした。保存済みの会話はresume時に再検出します。\n' >&2
+    fi
+    # The agent wrote the title: a link there (to a file of the person's) is not read into the
+    # folder's name, and only the start of a large file is read. The container has exited by now.
+    if [ -f "\$run_dir/artifacts/run_title.txt" ] && [ ! -L "\$run_dir/artifacts/run_title.txt" ]; then
+        _title="\$(head -c 65536 < "\$run_dir/artifacts/run_title.txt" | tr ' ' '-' | tr -cd 'a-zA-Z0-9_-')"
         if [ -n "\$_title" ]; then
             _renamed="\$runs_dir/\${run_base}_\${_title}"
             if timeout --kill-after=2s 5s bash -c '
@@ -1287,36 +1528,59 @@ _cleanup_home() {
         fi
     fi
     exec 200>&-
-    date -Iseconds > "\$run_dir/live/session_finished.txt.tmp"
-    mv "\$run_dir/live/session_finished.txt.tmp" "\$run_dir/live/session_finished.txt"
+    _write_live session_finished.txt "\$(date -Iseconds)
+"
+}
+# The run ends before its container starts: say why where status reads it.
+_not_started() {
+    rc=1
+    _write_live status.json "{\"status\":\"failed\",\"exit_code\":\"1\",\"reason\":\"\$1\",\"agent\":\"$agent\",\"mode\":\"$mode\",\"job_id\":\"\${SLURM_JOB_ID:-}\"}
+"
+    _write_live exit_code.txt "1
+"
+    exit 1
 }
 trap _cleanup_home EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+$(python_check_lines '_not_started python_too_old')
+python_ok=1
 printf '%s\n' "\${SLURM_JOB_ID:-}" > "\$run_dir/live/slurm_job_id.txt"
 python3 -c 'import os; keys = ["SLURM_JOB_ID", "SLURM_JOB_PARTITION", "SLURM_CPUS_PER_TASK", "SLURM_MEM_PER_NODE", "SLURM_GPUS", "SLURMD_NODENAME", "SLURM_JOB_NAME", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "PATH", "PWD", "HOME", "LANG", "LC_ALL", "HOSTNAME", "SHELL", "TMPDIR", "USER"]; print("\\n".join(key + "=" + repr(os.environ[key]) for key in sorted(keys) if key in os.environ))' > "\$run_dir/artifacts/environment.txt"
 apptainer --version > "\$run_dir/artifacts/container.txt" 2>/dev/null || true
 
 # Match interactive runs: refuse concurrent git operations in this repository.
-exec 200>"\$repo/.agentrun.lock"
+# The lock lives where agents write (/workspace): never opened through a link they left there.
+if [ -L "\$repo/.agentrun.lock" ]; then
+    printf 'ロックファイル %s がシンボリックリンクになっているので、起動しません（消してからやり直してください）\n' "\$repo/.agentrun.lock" >&2
+    _not_started lock_file_is_a_link
+fi
+exec 200>>"\$repo/.agentrun.lock"
 if ! flock -n 200; then
     printf 'このリポジトリ（%s）では既に agentrun が動いています。\n' "\$repo" >&2
-    exit 1
+    _not_started repository_in_use
 fi
 set +e
-bash "\$run_dir/apptainer_exec.sh" 200>&- 2>>"\$run_dir/live/stderr.log"
+bash $(printf '%q' "$ROOT_DIR/runtime/agentrun/run_checked.sh") $EXEC_SHA256 "\$run_dir/apptainer_exec.sh" 200>&- 2>>"\$run_dir/live/stderr.log"
 rc=\$?
+# The agent wrote in the run folder until now: links it left at the names written below go first.
+timeout --kill-after=1s 5s python3 "\$safe_files" prepare-run "\$run_dir" 200>&- || true
 set -e
-printf '%s\n' "\$rc" > "\$run_dir/live/exit_code.txt"
+_write_live exit_code.txt "\$rc
+"
 if [ "\$rc" -eq 0 ]; then
-    printf '{"status":"success","agent":"$agent","mode":"$mode","job_id":"%s"}\n' "\${SLURM_JOB_ID:-}" > "\$run_dir/live/status.json"
+    _write_live status.json "\$(printf '{"status":"success","agent":"$agent","mode":"$mode","job_id":"%s"}' "\${SLURM_JOB_ID:-}")
+"
 else
-    printf '{"status":"failed","exit_code":"%s","agent":"$agent","mode":"$mode","job_id":"%s"}\n' "\$rc" "\${SLURM_JOB_ID:-}" > "\$run_dir/live/status.json"
+    _write_live status.json "\$(printf '{"status":"failed","exit_code":"%s","agent":"$agent","mode":"$mode","job_id":"%s"}' "\$rc" "\${SLURM_JOB_ID:-}")
+"
 fi
 exit "\$rc"
+}
 EOF
-    chmod +x "$run_dir/apptainer_exec.sh" "$run_dir/submit.sbatch"
+    chmod +x "$run_dir/apptainer_exec.sh" "$run_dir/submit.sbatch" || return $?
+    SUBMIT_SHA256="$(file_sha256 "$run_dir/submit.sbatch")" || return $?
     local -a saved_options=(save "$run_dir" "--repo=$repo" "--mem=$mem" "--cpus=$cpus"
         "--time=$time_limit" "--partition=$partition" "--gpus=$gpus" "--goal=$goal"
         "--secrets-file=${SECRETS_FILE:-}" "--gh-env-file=${GH_ENV_FILE:-}" "--overlap-job=${OVERLAP_JOB:-}")
@@ -1324,6 +1588,9 @@ EOF
     for saved_bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do saved_options+=("--bind=$saved_bind"); done
     if fuse_enabled; then saved_options+=(--allow-fuse); fi
     settings_tool "${saved_options[@]}" || return $?
+    # launch.json is what a resume replays (repository, binds, secrets): its digest goes where no
+    # container sees, so a resume can tell this file from one changed afterwards.
+    record_launch_digest "$run_dir" || return $?
 }
 
 settings_tool() {
@@ -2188,6 +2455,7 @@ command_dry_run() {
         [ -n "$PROMPT" ] || { printf '作業の指示（PROMPT）を指定してください\n' >&2; exit 2; }
     fi
     local id run_dir
+    check_repo_and_goal || return $?
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
     REPO="$(cd "$REPO" && pwd)"
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then choose_holder interactive || return $?
@@ -2300,6 +2568,10 @@ run_interactive_session() {
         [ "$cleanup_done" -eq 0 ] || return 0
         cleanup_done=1
         trap '' HUP INT TERM
+        # The agent wrote in the run folder until now: links it left at the names written below go first.
+        if [ "$agent_started" -eq 1 ]; then
+            timeout --kill-after=1s 5s python3 "$ROOT_DIR/runtime/agentrun/safe_files.py" prepare-run "$run_dir" 200>&- || true
+        fi
         if [ "$session_started" -eq 1 ]; then
             # TTY自体が応答しない場合も、終了処理全体を止めない。
             timeout --foreground --kill-after=1s 3s bash -c '
@@ -2349,6 +2621,8 @@ run_interactive_session() {
         [ "$announce" -eq 0 ] || _post_step_end "$step_rc"
         [ "$step_rc" -eq 0 ] || \
             printf '一時homeの削除を完了できませんでした: %s/home（exit=%s、詳細: live/home_cleanup.log）\n' "$run_dir" "$step_rc" >&2
+        # After the home: the view of the repository's runs folders, made when the session started.
+        timeout --kill-after=1s 5s bash -c 'source "$1"; _agentrun_cleanup_views "$2"' bash "$ROOT_DIR/runtime/agentrun/process-cleanup.sh" "$run_dir" 200>&- || true
         exec 200>&-
     }
 
@@ -2385,12 +2659,15 @@ run_interactive_session() {
     copy_auth_credentials "$run_dir"
     # An overseer's workspace is a shared notes folder, not a repository with git work: several
     # overseers (a group chat, for one) may run at once, so each locks only its own run.
-    if [ -f "$run_dir/overseer.json" ]; then
-        exec 200>"$run_dir/live/.session.lock"
-    else
-        exec 200>"$repo_abs/.agentrun.lock"
-    fi
-    if ! flock -n 200; then
+    local lock_file="$repo_abs/.agentrun.lock"
+    [ ! -f "$run_dir/overseer.json" ] || lock_file="$run_dir/live/.session.lock"
+    # The lock lives where agents write (/workspace): never opened through a link they left there.
+    if [ -L "$lock_file" ]; then
+        printf 'ロックファイル %s がシンボリックリンクになっているので、起動しません（消してからやり直してください）\n' "$lock_file" >&2
+        rc=1
+    elif ! exec 200>>"$lock_file"; then
+        rc=1
+    elif ! flock -n 200; then
         printf 'このリポジトリ（%s）では既に agentrun が動いています。git の操作がぶつからないよう、起動しません。\n' "$repo_abs" >&2
         rc=1
     else
@@ -2398,7 +2675,9 @@ run_interactive_session() {
         session_started=1
         agent_started=1
         # ロックを持つlauncher/監視processと、FDを継承しないsrunを分ける。
-        python3 "$ROOT_DIR/runtime/agentrun/interactive-runner.py" "$run_dir" srun "$@" bash "$run_dir/apptainer_exec.sh" <&0 &
+        # The script runs only as write_plan wrote it (EXEC_SHA256; run_checked.sh).
+        python3 "$ROOT_DIR/runtime/agentrun/interactive-runner.py" "$run_dir" srun "$@" \
+            bash "$ROOT_DIR/runtime/agentrun/run_checked.sh" "$EXEC_SHA256" "$run_dir/apptainer_exec.sh" <&0 &
         runner_pid=$!
         wait "$runner_pid" || rc=$?
         runner_pid=""
@@ -2426,6 +2705,8 @@ command_prepare() {
         [ -n "$PROMPT" ] || { printf '作業の指示（PROMPT）を指定してください\n' >&2; exit 2; }
     fi
     local run_dir
+    check_repo_and_goal || return $?
+    bind_paths_ok "$PWD/.agent-runs" "$(cd "$REPO" && pwd)" || return $?
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
     if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then choose_holder interactive || return $?
     elif [ "$SUBMIT" -eq 1 ]; then choose_holder batch || return $?; fi
@@ -2454,8 +2735,9 @@ command_prepare() {
     printf '投入用スクリプト: %s\n' "$run_dir/submit.sbatch"
     if [ "$SUBMIT" -eq 1 ]; then
         copy_auth_credentials "$run_dir"
-        if [ -n "$HOLD_JOB" ]; then history_tool submit "$run_dir" --hold "$HOLD_JOB"
-        else history_tool submit "$run_dir"; fi
+        # A hold job may check that submit.sbatch is still the text write_plan recorded.
+        if [ -n "$HOLD_JOB" ]; then AGENTRUN_SUBMIT_SHA256="$SUBMIT_SHA256" history_tool submit "$run_dir" --hold "$HOLD_JOB"
+        else AGENTRUN_SUBMIT_SHA256="$SUBMIT_SHA256" history_tool submit "$run_dir"; fi
     else
         printf '認証情報はまだ配置していません。--submit を付けて実行すると、sbatch の前に配置します\n'
     fi
@@ -2577,6 +2859,8 @@ load_resume_settings() {
     local broker_path="${saved[0]}" count="${saved[1]}"
     saved_args=("${saved[@]:2:count}")
     saved_env=("${saved[@]:2+count}")
+    # Which values are the run's own and which the person gave now (resume_settings_reach_out).
+    RESUME_SAVED_ARGS=("${saved_args[@]+"${saved_args[@]}"}")
     # The caller keeps this local so it remains available when generating the plan.
     DEFAULT_GH_ENV_FILE="${broker_path:-$_RESUME_DEFAULT_GH_ENV_FILE}"
     parse_run_args "${saved_args[@]}" "$@"
@@ -2600,6 +2884,7 @@ load_resume_settings() {
 resume_summary() {
     local source="$1" bind key
     printf '\n再開する設定\n  元の実行: %q\n  エージェント / モード: %s / %s\n  作業リポジトリ: %q\n' "$source" "$AGENT" "$mode" "$REPO" >&2
+    [ "${OVERSEER:-0}" -ne 1 ] || printf '  監督セッションとして再開（すべてのプロジェクトの会話の記録を読めます）\n' >&2
     if [ -n "$OVERLAP_JOB" ]; then
         printf '  overlap: %s\n' "$OVERLAP_SUMMARY" >&2
     else
@@ -2623,11 +2908,112 @@ resume_summary() {
     fi
 }
 
+# The run being resumed was started as an overseer: its marker (overseer.json) and its capsule.yaml
+# (`overseer: true`, written by write_plan and bound read-only in the container since v1.0.1) agree.
+# An ordinary run's container could create the marker, which is bound only when it exists: a marker
+# without that line is not followed, and the run resumes as an ordinary one.
+# Usage: resume_overseer_status SOURCE_RUN
+resume_overseer_status() {
+    local source="$1" capsule="$1/capsule.yaml"
+    overseer_tool is-overseer "$source" || return 1
+    if [ -f "$capsule" ] && [ ! -L "$capsule" ] \
+        && [ "$(sed -n 's/^overseer:[[:space:]]*//p' "$capsule" 2>/dev/null | sed -n '1p')" = true ]; then
+        return 0
+    fi
+    printf '警告: この run の overseer.json は起動時の記録（capsule.yaml）と合わないので、監督セッションとしては再開しません: %s\n' "$source" >&2
+    return 1
+}
+
+# The resume value of OPTION came from the run's saved settings (RESUME_SAVED_ARGS, kept by
+# load_resume_settings), not from an override on the command line or in the wizard. The wizard
+# passes the saved values back as overrides, so a value is the saved one when it is equal to it.
+# Usage: resume_value_saved OPTION VALUE
+resume_value_saved() {
+    local option="$1" value="$2" index
+    local -a saved=("${RESUME_SAVED_ARGS[@]+"${RESUME_SAVED_ARGS[@]}"}")
+    for ((index = 0; index + 1 < ${#saved[@]}; index++)); do
+        [ "${saved[index]}" = "$option" ] || continue
+        [ "${saved[index + 1]}" != "$value" ] || return 0
+        index=$((index + 1))
+    done
+    return 1
+}
+
+# FUSE was on in the run's saved settings (the last of --allow-fuse / --no-allow-fuse, or a saved
+# `--bind /dev/fuse`, which parse_run_args folds into it).
+resume_fuse_saved() {
+    local word fuse=0 index
+    local -a saved=("${RESUME_SAVED_ARGS[@]+"${RESUME_SAVED_ARGS[@]}"}")
+    for ((index = 0; index < ${#saved[@]}; index++)); do
+        word="${saved[index]}"
+        case "$word" in
+            --allow-fuse) fuse=1 ;;
+            --no-allow-fuse) fuse=0 ;;
+            --bind) [ "${saved[index + 1]:-}" = "" ] || [ "${saved[index + 1]%%:*}" != "$FUSE_DEVICE" ] || fuse=1
+                index=$((index + 1)) ;;
+        esac
+    done
+    [ "$fuse" -eq 1 ]
+}
+
+# The resume settings taken from the run's saved settings go beyond what a fresh launch from this
+# checkout would use: extra binds, FUSE, a repository other than the conversation's, a goal file
+# other than the run's own, or secrets files other than the defaults. What the person gives for this
+# resume (an option on the command line, a bind added in the wizard) is theirs and is not counted.
+# Usage: resume_settings_reach_out SESSION_REPO SOURCE_RUN
+resume_settings_reach_out() {
+    local session_repo="$1" source="${2:-}" default repo_real source_real runs_parent bind saved_path index
+    for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do
+        ! resume_value_saved --bind "$bind" || return 0
+    done
+    [ "$ALLOW_FUSE" -ne 1 ] || ! resume_fuse_saved || return 0
+    if resume_value_saved --repo "$REPO"; then
+        repo_real="$(cd "$REPO" 2>/dev/null && pwd -P)" || return 0
+        [ "$repo_real" = "$(cd "$session_repo" 2>/dev/null && pwd -P)" ] || return 0
+        if [ -n "$source" ]; then
+            # session.json sits in the same run folder as launch.json, so the agent could have changed
+            # both: the repository is also held against where the run folder lies, which no container
+            # moves (the folder that holds .agent-runs).
+            source_real="$(cd "$source" 2>/dev/null && pwd -P)" || return 0
+            runs_parent="$(cd "$source_real/../.." 2>/dev/null && pwd -P)" || return 0
+            [ "$repo_real" = "$runs_parent" ] || return 0
+        fi
+    fi
+    if [ -n "${GOAL:-}" ] && resume_value_saved --goal "$GOAL"; then
+        [ -n "$source" ] || return 0
+        # A goal file is copied into the new run, where the agent reads it: only the run's own one
+        # stays inside (write_plan copies it without following links).
+        source_real="$(cd "$source" 2>/dev/null && pwd -P)" || return 0
+        [ "$(basename "$GOAL")" = goal.yaml ] \
+            && [ "$(cd "$(dirname "$GOAL")" 2>/dev/null && pwd -P)" = "$source_real" ] || return 0
+    fi
+    if [ -n "${SECRETS_FILE:-}" ]; then
+        default="$(cd "$(dirname "$DEFAULT_SECRETS_FILE")" 2>/dev/null && pwd -P)/$(basename "$DEFAULT_SECRETS_FILE")"
+        if [ "$SECRETS_FILE" != "$default" ]; then
+            # parse_run_args keeps the file by its physical path: the saved one is compared the same way.
+            local -a saved=("${RESUME_SAVED_ARGS[@]+"${RESUME_SAVED_ARGS[@]}"}")
+            for ((index = 0; index + 1 < ${#saved[@]}; index++)); do
+                [ "${saved[index]}" = --secrets-file ] || continue
+                saved_path="${saved[index + 1]}"
+                saved_path="$(cd "$(dirname "$saved_path")" 2>/dev/null && pwd -P)/$(basename "$saved_path")" || continue
+                [ "$SECRETS_FILE" != "$saved_path" ] || return 0
+            done
+        fi
+    fi
+    if [ -n "${GH_ENV_FILE:-}" ]; then
+        # The broker's file comes from the saved settings only (no option names another one).
+        default="$(cd "$(dirname "$_RESUME_DEFAULT_GH_ENV_FILE")" 2>/dev/null && pwd -P)/$(basename "$_RESUME_DEFAULT_GH_ENV_FILE")"
+        [ "$GH_ENV_FILE" = "$default" ] || return 0
+    fi
+    return 1
+}
+
 command_resume() {
     local target="" list=0 preview=0 source fields run_dir mode status=0
     local RESUME_FRESH_CONFIG=0 DEFAULT_GH_ENV_FILE="$DEFAULT_GH_ENV_FILE"
     local _RESUME_DEFAULT_GH_ENV_FILE="$DEFAULT_GH_ENV_FILE"
     local -A RESUME_ENV_INPUT=()
+    local -a RESUME_SAVED_ARGS=()
     remember_review_environment
     local -a overrides=()
     while [ "$#" -gt 0 ]; do
@@ -2655,7 +3041,11 @@ command_resume() {
     else source="$(session_tool pick "$PWD/.agent-runs")" || return $?; fi
     if [ "$preview" -eq 1 ]; then session_tool preview "$source"; return $?; fi
     # An overseer conversation resumes as one (with its reader service), from wherever it is resumed.
-    if overseer_tool is-overseer "$source"; then OVERSEER=1; fi
+    # Its marker (overseer.json) alone does not decide: an ordinary run's container could create it.
+    local overseer_from_run=0
+    if [ "${OVERSEER:-0}" -ne 1 ]; then
+        resume_overseer_status "$source" && { OVERSEER=1; overseer_from_run=1; }
+    fi
     fields="$(session_tool fields "$source")" || return $?
     local -a values
     mapfile -t values <<< "$fields"
@@ -2666,6 +3056,7 @@ command_resume() {
     load_resume_settings "$source" "${overrides[@]}" || return $?
     AGENT="${values[0]}"
     [ -d "$REPO" ] || { printf '再開先の repo がありません: %s\n' "$REPO" >&2; return 2; }
+    bind_paths_ok "$(dirname "$source")/.resume" "$(cd "$REPO" && pwd)" || return $?
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
     choose_holder interactive || return $?
     if [ -n "$OVERLAP_JOB" ]; then
@@ -2673,7 +3064,20 @@ command_resume() {
         apply_overlap_job || return $?
     fi
     resume_summary "$source" || return $?
-    if [ "${_AGENTRUN_RESUME_CONFIRMED:-0}" -ne 1 ]; then
+    # launch.json is in the run folder, which its container could write: settings that reach out of
+    # the defaults (binds, FUSE, another repository, other secrets) are asked about unless this
+    # launcher recorded the file as it saved it, even when the caller (wizard, hold resume) confirmed
+    # already. A run without launch.json (an earlier version's) is read from its apptainer_exec.sh,
+    # which its container could write as well.
+    # An overseer's reader service reads every project's sessions: a run that becomes one by what its
+    # own folder says (a version without capsule.yaml bound read-only) is asked about the same way.
+    local confirm_anyway=0
+    if ! launch_digest_known "$source" && { [ "$overseer_from_run" -eq 1 ] || resume_settings_reach_out "${values[1]}" "$source"; }; then
+        confirm_anyway=1
+        printf '\n警告: この run の起動設定（launch.json、無ければ apptainer_exec.sh）は、agentrun が保存したときのままだと確かめられません（以前の版で作った run か、保存のあとで書き換えられたものです）。\n上の作業リポジトリ・目標ファイル・bind mount・秘密情報ファイル%sを確かめてから答えてください。\n' \
+            "$([ "$overseer_from_run" -eq 1 ] && printf '・監督セッションとしての再開')" >&2
+    fi
+    if [ "${_AGENTRUN_RESUME_CONFIRMED:-0}" -ne 1 ] || [ "$confirm_anyway" -eq 1 ]; then
         # Confirmation precedes run allocation, auth staging, and all scheduler calls.
         WIZARD_UI=plain wizard_confirm 'この設定を引き継いで再開しますか？' 0 || status=$?
         case "$status" in

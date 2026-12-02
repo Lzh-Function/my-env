@@ -11,8 +11,10 @@ from pathlib import Path
 import re
 import socket
 import sqlite3
+import stat
 import tempfile
 
+import safe_files
 from sessions import AGY_REQUEST
 
 
@@ -25,14 +27,30 @@ AGY_LOGS = ".gemini/antigravity-cli/brain/*/.system_generated/logs"
 TURN_STAMP = re.compile(r"^### (?:User|Assistant) · (\S+)$", re.MULTILINE)
 # A session log line: "- 2026-11-20 16:40 <what the turn did>" (the time in AGENTRUN_TIMEZONE).
 LOG_LINE = re.compile(r"^-\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})\s+(.+?)\s*$")
+SESSION_LOG_LIMIT = 16 * 1024 * 1024  # bytes of live/session_log.md read (the agent writes it)
+RUN_FILE_LIMIT = 64 * 1024 * 1024  # bytes of any other file of a run folder read here
+
+
+def run_file(run, rel, limit=RUN_FILE_LIMIT, errors="replace"):
+    """The text of run/rel, read without following symbolic links (the agent can write the run folder).
+
+    None when it is missing, is a link or not a regular file anywhere on the way, or cannot be
+    read (or, with errors="strict", is not UTF-8).
+    """
+    try:
+        raw = safe_files.read(Path(run) / rel, run, limit)
+        return raw[:limit].decode("utf-8", errors)
+    except (OSError, ValueError):  # UnicodeError and safe_files.UnsafePath are ValueErrors
+        return None
 
 
 def session_log(run):
     """The run's live/session_log.md as [{"time", "text"}]; a line without a time keeps time None."""
-    try:
-        text = (run / "live/session_log.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
+    return parse_session_log(run_file(run, "live/session_log.md", SESSION_LOG_LIMIT) or "")
+
+
+def parse_session_log(text):
+    """Session log text as [{"time", "text"}]; a line without a time keeps time None."""
     lines = []
     for line in ANSI.sub("", text).splitlines():
         line = line.strip()
@@ -70,9 +88,35 @@ def atomic_text(path, text):
         Path(name).unlink(missing_ok=True)
 
 
-def records(path, warnings):
-    """Read the entire transcript, tolerating only a torn final JSONL record."""
-    with path.open(encoding="utf-8") as stream:
+def open_transcript(path, root=None):
+    """A text stream of a transcript. With root, no step below root (the file included) may be a
+    symbolic link and the file must be a regular one: the agent can write its session store."""
+    if root is None:
+        return Path(path).open(encoding="utf-8")
+    relative = Path(os.path.normpath(path)).relative_to(os.path.normpath(root)).parts
+    if not relative or ".." in relative:
+        raise safe_files.UnsafePath(f"{path} is not inside {root}")
+    parent = safe_files.open_dir(Path(root), relative[:-1])
+    try:
+        descriptor = os.open(relative[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise safe_files.UnsafePath(f"{Path(path).name}: a symbolic link or not a regular file") from error
+    finally:
+        os.close(parent)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise safe_files.UnsafePath(f"{Path(path).name}: not a regular file")
+    return os.fdopen(descriptor, encoding="utf-8")
+
+
+def records(path, warnings, root=None):
+    """Read the entire transcript. A record that is not JSON (a torn line, or one an interrupted
+    write left joined to the next) or not an object is left out with a warning; the rest is kept.
+    With root, the file is read without following symbolic links below root."""
+    skipped = []
+    with open_transcript(path, root) as stream:
         for number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
@@ -82,10 +126,15 @@ def records(path, warnings):
                 if not line.endswith("\n"):
                     warnings.add(f"{path.name}:{number}: incomplete final record omitted")
                     break
-                raise ValueError(f"{path.name}:{number}: invalid JSONL record") from None
+                skipped.append(number)
+                continue
             if not isinstance(record, dict):
-                raise ValueError(f"{path.name}:{number}: expected a JSON object")
+                skipped.append(number)
+                continue
             yield record
+    if skipped:
+        shown = ", ".join(map(str, skipped[:5])) + (", …" if len(skipped) > 5 else "")
+        warnings.add(f"{path.name}: {len(skipped)} invalid JSONL record(s) omitted (line {shown})")
 
 
 def text_content(value):
@@ -132,8 +181,17 @@ def within(path, root):
     return path.resolve().is_relative_to(root.resolve())
 
 
+def inside(path, root):
+    """Whether path lies under root by its name alone (.. collapsed, links not followed)."""
+    path, root = os.path.normpath(path), os.path.normpath(root)
+    return path != root and Path(path).is_relative_to(root)
+
+
 def companion_output(value, run, store, warnings):
-    """Resolve only persisted run files, never arbitrary paths from a transcript."""
+    """Resolve only persisted run files, never arbitrary paths from a transcript.
+
+    The scratch folders and the session store are the agent's to write, so no step of the path
+    below them may be a symbolic link (one could point anywhere on the host)."""
     name = str(value).strip()
     mappings = (("/home/sandbox/.reviewer/claude/.claude/projects/", store / ".claude/projects"),
                 ("/reviewer-sessions/claude/.claude/projects/", store / ".claude/projects"),
@@ -144,25 +202,55 @@ def companion_output(value, run, store, warnings):
         if name.startswith(prefix):
             path = root / name[len(prefix):]
             break
-    if not path.is_absolute() or not any(within(path, root) for root in (
-            store, run / "scratch", run / "reviews/runtime/claude/scratch")):
+    roots = [root for root in (store, run / "scratch", run / "reviews/runtime/claude/scratch")
+             if path.is_absolute() and inside(path, root)]
+    if not roots:
         warnings.add("An external tool output is outside persisted session/scratch storage")
         return "[External output was not archived: outside persisted storage.]"
-    if not path.is_file():
+    root = roots[0]
+    path = Path(os.path.normpath(path))
+    if root != store and not safe_files.no_links(root, run):
+        warnings.add(f"Companion output folder is a symbolic link; not archived: {path.name}")
+        return f"[Companion output was not archived (a symbolic link): {path.name}]"
+    if not path.exists() and not path.is_symlink():
         warnings.add(f"Missing companion output: {path.name}")
         return f"[Companion output is missing: {path.name}]"
     if path.suffix == ".jsonl":
         return f"[Subagent transcript is stored separately: {path.name}]"
     try:
-        return path.read_text(encoding="utf-8")
+        raw = safe_files.read(path, root)
+    except FileNotFoundError:
+        warnings.add(f"Missing companion output: {path.name}")
+        return f"[Companion output is missing: {path.name}]"
+    except (OSError, ValueError):
+        warnings.add(f"Companion output is a symbolic link or not a regular file; not archived: {path.name}")
+        return f"[Companion output was not archived (a symbolic link or not a regular file): {path.name}]"
+    try:
+        return raw.decode("utf-8")
     except UnicodeError:
         warnings.add(f"Non-text companion output: {path.name}")
         return f"[Non-text companion output: {path.name}]"
 
 
-def codex_transcript(path, warnings):
+def turn(entries, role, stamp, text):
+    """One message as Markdown; with entries (a list), also kept as ("turn", role, stamp, text)."""
+    text = clean(text)
+    if entries is not None:
+        entries.append(("turn", role, str(stamp), text.strip()))
+    return f"\n### {role} · {stamp}\n\n{text}\n"
+
+
+def tool_call(entries, name, stamp, arguments):
+    """Keep a tool call as ("tool", name, stamp, its arguments) when entries are collected."""
+    if entries is not None:
+        entries.append(("tool", str(name), str(stamp), clean(arguments)))
+
+
+def codex_transcript(path, warnings, entries=None, root=None):
+    """(metadata, Markdown) of a Codex rollout. With entries (a list), every message is also added to
+    it as a tuple (see turn); with root, the file is read without following links below root."""
     metadata = {}; calls = {}; has_messages = False
-    for record in records(path, warnings):
+    for record in records(path, warnings, root):
         payload = record.get("payload", {})
         if not isinstance(payload, dict):
             continue
@@ -178,7 +266,7 @@ def codex_transcript(path, warnings):
     if metadata.get("history_base"):
         warnings.add(f"{path.name}: this transcript references earlier paginated/forked history")
     parts = []; seen = set()
-    for record in records(path, warnings):
+    for record in records(path, warnings, root):
         payload = record.get("payload", {})
         if not isinstance(payload, dict):
             continue
@@ -193,7 +281,7 @@ def codex_transcript(path, warnings):
                 text = text_content(payload.get("content", []))
                 key = ("message", payload.get("id")) if payload.get("id") else None
                 if text.strip() and (key is None or key not in seen):
-                    parts.append(f"\n### {payload['role'].title()} · {record.get('timestamp', '')}\n\n{clean(text)}\n")
+                    parts.append(turn(entries, payload["role"].title(), record.get("timestamp", ""), text))
                     seen.add(key)
             elif typ == "reasoning":
                 # Codex keeps the reasoning itself encrypted; only its readable summary, if any, is kept.
@@ -239,15 +327,17 @@ def codex_transcript(path, warnings):
                 role = "User" if typ == "user_message" else "Assistant"
                 text = payload.get("message", "")
                 if isinstance(text, str) and text.strip():
-                    parts.append(f"\n### {role} · {record.get('timestamp', '')}\n\n{clean(text)}\n")
+                    parts.append(turn(entries, role, record.get("timestamp", ""), text))
         elif record.get("type") == "compacted":
             parts.append("\n_Context compacted; original records above remain part of this archive._\n")
     return metadata, "".join(parts)
 
 
-def claude_transcript(path, run, store, warnings):
+def claude_transcript(path, run, store, warnings, entries=None):
+    """(metadata, Markdown) of a Claude Code transcript in the session store `store` (read without
+    following links below it). With entries, messages and tool calls are also collected there."""
     metadata = {}; parts = []; seen = set(); calls = {}
-    for record in records(path, warnings):
+    for record in records(path, warnings, store):
         if record.get("type") not in ("user", "assistant"):
             continue
         for key in ("sessionId", "version", "cwd", "gitBranch", "agentId", "isSidechain"):
@@ -273,12 +363,13 @@ def claude_transcript(path, run, store, warnings):
             if typ == "text" and role in ("user", "assistant") and not record.get("isMeta"):
                 text = block.get("text", "")
                 if isinstance(text, str) and text.strip():
-                    parts.append(f"\n### {role.title()} · {record.get('timestamp', '')}\n\n{clean(text)}\n")
+                    parts.append(turn(entries, role.title(), record.get("timestamp", ""), text))
             elif typ == "thinking" and isinstance(block.get("thinking"), str) and block["thinking"].strip():
                 parts.append(thinking(record.get("timestamp", ""), block["thinking"]))
             elif typ == "tool_use":
                 ident = block.get("id", "")
                 calls[ident] = block.get("name", "tool")
+                tool_call(entries, calls[ident], record.get("timestamp", ""), json_text(block.get("input", {})))
                 parts.append(detail(f"Tool call: {calls[ident]} · {ident} · {record.get('timestamp', '')}", json_text(block.get("input", {})), "json"))
             elif typ == "tool_result":
                 ident = block.get("tool_use_id", "")
@@ -304,17 +395,18 @@ def claude_transcript(path, run, store, warnings):
 AGY_TIMES = re.compile(r"^(?:Created At|Completed At): .*\n?", re.MULTILINE)
 
 
-def antigravity_transcript(path, warnings):
+def antigravity_transcript(path, warnings, entries=None, root=None):
     """agy's transcript log: one JSON object per step, in step order.
 
     USER_INPUT steps are what the person (or agentrun's launch prompt) sent, and
     PLANNER_RESPONSE steps are the model's thinking, reply and the tools it called. Each tool's
     result is a later step of its own (GENERIC, status ERROR when it failed), in the
-    order the calls were made.
+    order the calls were made. With entries (a list), messages and tool calls are also collected
+    there; with root, the file is read without following links below root.
     """
     metadata = {"conversation_id": path.parents[2].name, "transcript": path.name}
     parts, pending = [], []
-    for record in records(path, warnings):
+    for record in records(path, warnings, root):
         kind = str(record.get("type", "STEP"))
         stamp = record.get("created_at", "")
         step = record.get("step_index", "")
@@ -327,17 +419,18 @@ def antigravity_transcript(path, warnings):
             if record.get("source") not in (None, "USER_EXPLICIT"):
                 metadata.setdefault("started_by", record.get("source"))
             if text.strip():
-                parts.append(f"\n### User · {stamp}\n\n{clean(text)}\n")
+                parts.append(turn(entries, "User", stamp, text))
         elif kind == "PLANNER_RESPONSE":
             if isinstance(record.get("thinking"), str) and record["thinking"].strip():
                 parts.append(thinking(stamp, record["thinking"]))
             if content.strip():
-                parts.append(f"\n### Assistant · {stamp}\n\n{clean(content)}\n")
+                parts.append(turn(entries, "Assistant", stamp, content))
             for call in record.get("tool_calls") or []:
                 if not isinstance(call, dict):
                     continue
                 name = str(call.get("name", "tool"))
                 pending.append(name)
+                tool_call(entries, name, stamp, json_text(call.get("args", {})))
                 parts.append(detail(f"Tool call: {name} · {step} · {stamp}",
                                     json_text(call.get("args", {})), "json"))
         elif kind == "GENERIC":
@@ -440,52 +533,71 @@ def export_run(run, data, store):
         for provider in PROVIDERS:
             reviewer_store = store / "reviewers" / provider
             paths.extend((p, provider, "reviewer", reviewer_store) for p in native_paths(reviewer_store, provider))
+        archived = 0
         for path, provider, role, native_store in paths:
-            if not within(path, store):
-                raise ValueError("Transcript points outside its session store")
+            # The session store is the CLI's home in the container: a transcript there may be a
+            # symbolic link, or broken. Such a file is left out with a note; the others are kept.
+            if not inside(path, store) or not safe_files.no_links(path, store):
+                warnings.add(f"{path.name}: a symbolic link in the session store; not archived")
+                continue
             name = path.stem
-            if provider == "codex":
-                metadata, body = codex_transcript(path, warnings)
-            elif provider == "antigravity":
-                metadata, body = antigravity_transcript(path, warnings)
-                name = metadata["conversation_id"]
-            else:
-                metadata, body = claude_transcript(path, run, native_store, warnings)
+            try:
+                if provider == "codex":
+                    metadata, body = codex_transcript(path, warnings, root=native_store)
+                elif provider == "antigravity":
+                    metadata, body = antigravity_transcript(path, warnings, root=native_store)
+                    name = metadata["conversation_id"]
+                else:
+                    metadata, body = claude_transcript(path, run, native_store, warnings)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                # A broken file (UnicodeError, a link: safe_files.UnsafePath, records of another shape)
+                warnings.add(f"{path.name}: could not be read; not archived ({error})")
+                continue
+            archived += 1
             metadata["file"] = str(path.relative_to(store))
             metadata.update(provider=provider, role=role)
             transcript_metadata.append(metadata)
             parts.append(f"\n## Session: {name} ({role}, {provider})\n\n{fence(json_text(metadata), 'json')}{body}")
         reviews = []
+        # The run folder is /runs in the container: its files are read without following links.
         directories = [*(run / "reviews").glob("review-*"), *(run / "reviews").glob("thread-*/review-*")]
         for directory in sorted(directories, key=lambda d: d.name):
-            if not directory.is_dir() or not within(directory, run / "reviews"):
+            if not safe_files.no_links(directory, run) or not directory.is_dir():
                 continue
-            state_path = directory / "state.json"
-            if not state_path.is_file():
+            raw = run_file(run, directory.relative_to(run) / "state.json", errors="strict")
+            if raw is None:
                 continue
-            state = json.loads(state_path.read_text())
+            try:
+                state = json.loads(raw)
+            except ValueError:
+                state = None
+            if not isinstance(state, dict):
+                warnings.add(f"{directory.name}/state.json is not a JSON object; review left out")
+                continue
             review = {k: state.get(k) for k in ("review_id", "review_thread_id", "round", "provider",
                       "session_id", "status", "target_id", "verdict", "error")}
             reviews.append(review)
             parts.append(f"\n## Review: {directory.name}\n\n{fence(json_text(review), 'json')}")
             for name in ("conversation.md", "review_findings.json", "response.json"):
-                path = directory / name
-                if path.is_file() and within(path, directory):
-                    parts.append(f"\n### {name}\n\n" + fence(path.read_text(), "json" if name.endswith(".json") else "markdown"))
+                text = run_file(run, directory.relative_to(run) / name, errors="strict")
+                if text is not None:
+                    parts.append(f"\n### {name}\n\n" + fence(text, "json" if name.endswith(".json") else "markdown"))
         info = {k: data[k] for k in ("run_id", "agent", "repo", "mode", "session_key", "parent_run_id") if k in data}
-        try:
-            info["title"] = (run / "artifacts/run_title.txt").read_text(encoding="utf-8").strip().splitlines()[0]
-        except (FileNotFoundError, IndexError):
-            pass  # the agent has not written a title (yet)
+        # The agent writes artifacts/: never through a link; a title that is not UTF-8 is no title.
+        title_lines = (run_file(run, "artifacts/run_title.txt", 64 * 1024, errors="strict") or "").strip().splitlines()
+        if title_lines:  # else the agent has not written a title (yet)
+            info["title"] = title_lines[0]
         info.update(archive_id=archive_id, run_parent=str(run.parent.resolve()),
                     launcher_cwd=data.get("launcher_cwd"),
                     archived_at=datetime.now(timezone.utc).isoformat(), archive_host=socket.gethostname(),
                     transcripts=transcript_metadata, reviews=reviews, warnings=sorted(warnings))
-        # The agent's own one-line summaries of its turns (written for the session log hook).
-        log = session_log(run)
+        # The agent's own one-line summaries of its turns (written for the session log hook),
+        # read once without following links: the copy is exactly what was parsed.
+        log_text = run_file(run, "live/session_log.md", SESSION_LOG_LIMIT) or ""
+        log = parse_session_log(log_text)
         if log:
             info["session_log"] = log
-            atomic_text(target / "session_log.md", (run / "live/session_log.md").read_text(encoding="utf-8", errors="replace"))
+            atomic_text(target / "session_log.md", log_text)
         markdown = "# Conversation archive\n\n" + fence(json_text({k: v for k, v in info.items() if k not in ("transcripts", "session_log")}), "json")
         markdown += "".join(parts) if parts else "\nNo persisted conversation records were found.\n"
         markdown = chronological(markdown)
@@ -513,9 +625,10 @@ def export_run(run, data, store):
                 (archive_id, data["run_id"], info["run_parent"], data["agent"], data["repo"],
                  info["launcher_cwd"], data["session_key"], str(markdown_path),
                  json_text(info), markdown, info["archived_at"]))
-        status = {"status": "success" if paths else "empty", "archive_host": info["archive_host"],
+        # "empty" also when every transcript found was left out (the warnings say why).
+        status = {"status": "success" if archived else "empty", "archive_host": info["archive_host"],
                   "archive_id": archive_id,
                   "markdown": str(markdown_path), "database": str(database),
-                  "transcripts": len(paths), "warnings": sorted(warnings)}
+                  "transcripts": archived, "warnings": sorted(warnings)}
         atomic_text(run / "live/history_export.json", json_text(status) + "\n")
         return status

@@ -170,9 +170,11 @@ def events(run, state):
     if not (isinstance(directory, str) and DIRECTORY.fullmatch(directory)):
         directory = state["review_id"]
     try:
-        lines = (run / "reviews" / directory / "events.jsonl").read_text().splitlines()
-    except OSError:
+        content = (run / "reviews" / directory / "events.jsonl").read_text()
+    except (OSError, ValueError):
         return []
+    # 区切りは改行だけ。str.splitlines は JSON の文字列中の U+2028 などでも行を割ってしまう。
+    lines = content.split("\n")
     records = []
     for line in lines:
         try:

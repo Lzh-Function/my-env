@@ -18,14 +18,15 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .chat import AGENTS, NAMES, Group
+from .chat import AGENTS, NAMES, ROUNDS_MAX, Group, write_text
 
 CONCLUSION = "【結論】"
 MESSAGE_LIMIT = 15000  # characters of one turn's message (agentrun's inbox takes 16000 for kind "group")
+ENTRY_LIMIT = 6000  # characters of one entry in a turn's message: a longer one keeps its start and its end
+ENTRY_TAIL = 1500
 TURN_TIMEOUT = 30 * 60
 READY_TIMEOUT = 15 * 60
 PASS = re.compile(r"^\s*PASS\s*[。.!！]?\s*$", re.IGNORECASE)
-ROUNDS_MAX = 20
 
 FIRST = ("あなたは代表です。ユーザーの発言に、まず自分の考えを述べてください。ほかのモデルに意見を求めたいことがあれば"
          "書いてください（このあと順番が回ります）。ほかの意見を聞くまでもなく答えられるなら、本文を「{c}」で始めて"
@@ -48,6 +49,14 @@ class Stopped(Exception):
 
 def clock(seconds: float) -> str:
     return datetime.fromtimestamp(seconds).strftime("%H:%M")
+
+
+def shorten(text: str, limit: int = ENTRY_LIMIT, tail: int = ENTRY_TAIL) -> str:
+    """One entry cut to about LIMIT characters: its start and its end, with how much was left out."""
+    if len(text) <= limit:
+        return text
+    head = limit - tail - 40
+    return f"{text[:head]}\n（…長すぎるため、途中の {len(text) - head - tail} 字を省きました…）\n{text[-tail:]}"
 
 
 def is_pass(text: str) -> bool:
@@ -166,10 +175,11 @@ class Moderator:
         lines = []
         for entry in new:
             who = NAMES.get(entry["who"], entry["who"])
-            text = "（パス）" if entry["kind"] == "pass" else entry["text"]
+            text = "（パス）" if entry["kind"] == "pass" else shorten(str(entry["text"]))
             lines.append(f"[{clock(entry['at'])} {who}] {text}")
         dropped = 0
-        while lines and len(head) + sum(len(line) + 2 for line in lines) + len(instruction) + 200 > MESSAGE_LIMIT:
+        # The oldest go first; the newest is always passed on (it is cut to ENTRY_LIMIT above).
+        while len(lines) > 1 and len(head) + sum(len(line) + 2 for line in lines) + len(instruction) + 200 > MESSAGE_LIMIT:
             lines.pop(0)
             dropped += 1
         if dropped:
@@ -229,9 +239,10 @@ class Moderator:
             self.talk(resumed)
         except Stopped:
             self.note("話し合いを止めました")
-        finally:
-            # What the user had said when the talk began is handled, even when the lead could not answer.
-            self.update(active=False, answered=max([int(self.state.get("answered", 0))] + said))
+        # What the user had said when the talk began is handled, even when the lead could not answer.
+        # Not when the moderator itself is stopped (SIGTERM from `group stop` or the end of the job,
+        # SIGHUP, Ctrl-C) or fails: the talk stays active, and the next moderator asks the lead to sum up.
+        self.update(active=False, answered=max([int(self.state.get("answered", 0))] + said))
 
     def talk(self, resumed: bool) -> None:
         lead = self.state["lead"]
@@ -284,9 +295,7 @@ class Moderator:
         if not entries or entries[-1]["n"] != entry["n"]:
             return
         entries[-1] = entry
-        temporary = self.group.record.with_name(".chat.jsonl.tmp")
-        temporary.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries), encoding="utf-8")
-        temporary.replace(self.group.record)
+        write_text(self.group.record, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
 
     # The loop ---------------------------------------------------------------------------------
 
@@ -387,7 +396,7 @@ def moderate(folder: Path) -> int:
 
     if os.environ.get("SLURM_JOB_ID") and os.environ.get("SLURM_STEP_ID"):
         # `agentrun group stop` cancels this step.
-        (group.folder / "moderator.step").write_text(f"{os.environ['SLURM_JOB_ID']}.{os.environ['SLURM_STEP_ID']}\n")
+        write_text(group.folder / "moderator.step", f"{os.environ['SLURM_JOB_ID']}.{os.environ['SLURM_STEP_ID']}\n")
     moderator = Moderator(group, None)
     moderator.ask = SessionAsker(group, status=moderator.status)
     members = "、".join(m + ("（代表）" if m == group.state()["lead"] else "") for m in group.members)

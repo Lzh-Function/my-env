@@ -13,7 +13,8 @@ Three parts live here.
   socket and reads, when asked, the original records: each run's session log, its batch report
   and the CLI's own conversation files. Nothing is copied ahead of time and no hook does any
   work per turn. The overseer never sees run folders (they hold credential copies); the
-  service returns text only, from files that resolve inside the run or its conversation store.
+  service returns text only, from files inside the run or its conversation store, read without
+  following symbolic links (the agents can write both).
 - The data functions both use.
 """
 
@@ -36,10 +37,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import inbox
+import safe_files
 import sessions
 from common_util import live, registered_runs, replace_text
 from history_export import (antigravity_transcript, claude_transcript, codex_transcript, history_root,
-                            native_paths, session_log)
+                            native_paths, open_transcript, session_log)
 from history_index import GOAL, INTERACTIVE_PROMPT, RUN_TIME, log_time, one_line, spoken, subagent_parent
 from obsidian_note import zone
 
@@ -48,13 +50,11 @@ PROJECTS = "projects"
 WORKSPACE = "overseer"
 MARKER = "overseer.json"
 SOCKET_NAME = "sessions.sock"
-TURN = re.compile(r"^### (User|Assistant) · ([^\n]*)\n\n(.*?)(?=\n### |\n## |\n<details>|\Z)",
-                  re.MULTILINE | re.DOTALL)
-TOOL_CALL = re.compile(r"^<details>\n<summary>Tool call: ([^·<]*?) · [^·<]* · ([^<]*)</summary>\n\n(`{3,})json\n(.*?)\n\3\n",
-                       re.MULTILINE | re.DOTALL)
 REPLY_LIMIT = 400_000
 QUOTE_MIN = 8  # characters of the user's words a send must quote
 SENT_LOG = "sent_messages.jsonl"  # in the overseer run's live/: what it sent
+SENT_LOG_LIMIT = 4 * 1024 * 1024  # bytes read from its end (the overseer's agent can write live/)
+MESSAGE_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,127}")  # inbox.put's IDs: a time and a random part
 REPLY_CHARS = 1500
 WAIT_LIMIT = 600
 TURN_LIMIT = 6_000
@@ -327,24 +327,21 @@ def within_window(moment: datetime | None, since: datetime | None, until: dateti
 # ---------------------------------------------------------------------------
 
 def safe_file(path: Path, root: Path) -> Path | None:
-    """The file when it is a regular file that resolves inside root (an agent may plant symlinks)."""
+    """The file when it is a regular file under root with no symbolic link on the way below root
+    (the file itself included): agents can plant links in their run folders and session stores."""
     try:
-        resolved = path.resolve()
-        if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
+        if not safe_files.no_links(path, root) or not path.is_file():
             return None
     except OSError:
         return None
-    return resolved
+    return path
 
 
 def read_text(path: Path, root: Path, limit: int = FILE_LIMIT) -> str:
-    found = safe_file(path, root)
-    if not found:
-        return ""
+    """The text of a file under root, read without following links ("" when it cannot be)."""
     try:
-        with found.open("rb") as stream:
-            raw = stream.read(limit + 1)
-    except OSError:
+        raw = safe_files.read(path, root, limit)
+    except (OSError, ValueError):
         return ""
     text = raw[:limit].decode("utf-8", errors="replace")
     return text + ("\n…(truncated)\n" if len(raw) > limit else "")
@@ -373,6 +370,12 @@ class Run:
     def store(self) -> Path:
         return sessions.state_dir(self.path, self.data)
 
+    def store_is_safe(self) -> bool:
+        """The conversation store is .sessions/KEY next to the run, and neither step is a symbolic link
+        (the folder of runs itself may be one the person made)."""
+        sessions_dir = self.path.parent / ".sessions"
+        return not sessions_dir.is_symlink() and not self.store.is_symlink() and self.store.is_dir()
+
     @once
     def started(self) -> datetime | None:
         created = self.data.get("created_at")
@@ -388,6 +391,8 @@ class Run:
         times = []
         for folder in ("live", "artifacts"):
             directory = self.path / folder
+            if not safe_files.no_links(directory, self.path):
+                continue
             try:
                 times += [entry.stat().st_mtime for entry in directory.iterdir() if entry.is_file() and not entry.is_symlink()]
             except OSError:
@@ -415,9 +420,7 @@ class Run:
 
     @once
     def log(self) -> list[dict]:
-        if not safe_file(self.path / "live/session_log.md", self.path):
-            return []
-        return session_log(self.path)
+        return session_log(self.path)  # read without following links
 
     def report(self) -> str:
         return read_text(self.path / "artifacts/report.md", self.path)
@@ -467,33 +470,45 @@ CACHE_CHARS = 50_000_000  # converted text kept across requests (about 100-200 M
 
 def transcript_files(run: Run) -> list[tuple[Path, str]]:
     store = run.store
+    if not run.store_is_safe():
+        return []
     return [(path, run.agent) for path in native_paths(store, run.agent) if safe_file(path, store)]
 
 
-def converted(run: Run, path: Path) -> tuple[dict, str]:
-    stat = path.stat()
+def entries_size(entries: list) -> int:
+    return sum(len(entry[3]) for entry in entries)
+
+
+def converted(run: Run, path: Path) -> tuple[dict, list]:
+    """(metadata, entries) of one transcript: its messages and tool calls as history_export reads
+    them, ("turn", role, time, text) and ("tool", name, time, arguments), oldest first.
+
+    Taken straight from the records, never parsed back from the archive's Markdown: a message
+    may hold any heading or tag, and a tool output may look like a message."""
+    stat = path.lstat()
     key = (str(path), stat.st_size, stat.st_mtime_ns)
     with _CACHE_LOCK:
         if key in _CACHE:
             _CACHE.move_to_end(key)
             return _CACHE[key]
     warnings: set = set()
+    entries: list = []
     if run.agent == "codex":
-        metadata, body = codex_transcript(path, warnings)
+        metadata, _ = codex_transcript(path, warnings, entries, root=run.store)
     elif run.agent == "antigravity":
-        metadata, body = antigravity_transcript(path, warnings)
+        metadata, _ = antigravity_transcript(path, warnings, entries, root=run.store)
     else:
-        metadata, body = claude_transcript(path, run.path, run.store, warnings)
+        metadata, _ = claude_transcript(path, run.path, run.store, warnings, entries)
     metadata["file"] = str(path.relative_to(run.store))
     with _CACHE_LOCK:
         for old in [k for k in _CACHE if k[0] == key[0]]:
             del _CACHE[old]
-        _CACHE[key] = (metadata, body)
-        total = sum(len(text) for _, text in _CACHE.values())
+        _CACHE[key] = (metadata, entries)
+        total = sum(entries_size(value) for _, value in _CACHE.values())
         while len(_CACHE) > 1 and total > CACHE_CHARS:
-            _, (_, text) = _CACHE.popitem(last=False)
-            total -= len(text)
-    return metadata, body
+            _, (_, value) = _CACHE.popitem(last=False)
+            total -= entries_size(value)
+    return metadata, entries
 
 
 def turns(run: Run, tools: bool) -> list[tuple[datetime | None, str, str]]:
@@ -505,25 +520,24 @@ def turns(run: Run, tools: bool) -> list[tuple[datetime | None, str, str]]:
     found = []
     for path, provider in transcript_files(run):
         try:
-            metadata, body = converted(run, path)
-        except (OSError, ValueError) as error:
+            metadata, entries = converted(run, path)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             found.append((None, "note", f"could not read {path.name}: {error}"))
             continue
         if subagent_parent(provider, metadata) is not None:
             continue
-        events = [(m.start(), "turn", m) for m in TURN.finditer(body)]
-        if tools:
-            events += [(m.start(), "tool", m) for m in TOOL_CALL.finditer(body)]
-        for _, kind, match in sorted(events, key=lambda item: item[0]):
+        for kind, role, stamp, text in entries:
             if kind == "tool":
-                found.append((stamp_time(match.group(2)), "tool", f"{match.group(1).strip()} {one_line(match.group(4), 300)}"))
+                if tools:
+                    found.append((stamp_time(stamp), "tool", f"{role.strip()} {one_line(text, 300)}"))
                 continue
-            role, text = match.group(1), match.group(3).strip()
+            if not text:
+                continue
             if role == "User" and text.startswith(inbox.PREFIXES):
                 role = "Message"  # typed in by the terminal relay: an inbox message, not the person
             elif role == "User" and not spoken(text):
                 continue
-            found.append((stamp_time(match.group(2)), role, text))
+            found.append((stamp_time(stamp), role, text))
     never = datetime.max.replace(tzinfo=timezone.utc)
     return sorted(found, key=lambda item: item[0] or never)
 
@@ -544,7 +558,7 @@ def describe_run(run: Run) -> str:
         lines.append(f"    goal: {one_line(run.goal(), 200)}")
     if log:
         lines.append(f"    session log: {len(log)} lines; last: {log[-1]['time'] or '?'} {one_line(log[-1]['text'], 160)}")
-    if (run.path / "artifacts/report.md").is_file():
+    if safe_file(run.path / "artifacts/report.md", run.path):
         lines.append("    report: yes (agentrun-sessions report)")
     if run.data.get("parent_run_id"):
         lines.append(f"    resumed from: {run.data['parent_run_id']}")
@@ -667,8 +681,17 @@ def sent_log(own: Path | None) -> Path | None:
     return own / "live" / SENT_LOG if own is not None else None
 
 
-def request_send(runs: list[Run], args: dict, own: Path | None) -> str:
-    if own is not None and (marker(own) or {}).get("group"):
+def in_group(own: Path | None, group: str | None = None) -> bool:
+    """Whether this overseer is a member of a group chat. The service reads that once, when it starts
+    (before the session's container, so the agent cannot have changed overseer.json yet), and
+    passes it as `group`; None reads the run's mark now (the one-off `ask`)."""
+    if group is not None:
+        return bool(group)
+    return own is not None and bool((marker(own) or {}).get("group"))
+
+
+def request_send(runs: list[Run], args: dict, own: Path | None, group: str | None = None) -> str:
+    if in_group(own, group):
         raise ValueError("this session is a member of a group chat, which does not send messages; "
                          "tell the user to send it with `agentrun send` or from a plain overseer session")
     text = str(args.get("text") or "")
@@ -700,8 +723,12 @@ def request_send(runs: list[Run], args: dict, own: Path | None) -> str:
                   "sent_at": message["created_at"]}
         log = sent_log(own)
         if log is not None:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            try:  # live/ is the overseer agent's to write: never through a link it left there
+                safe_files.append(log, json.dumps(record, ensure_ascii=False) + "\n", own)
+            except (OSError, ValueError) as error:
+                lines.append(f"sent: {label} ({message['id']}), but it could not be recorded for "
+                             f"`agentrun-sessions sent`: {error}")
+                continue
         lines.append(f"sent: {label} ({message['id']}, {'interactive' if run.interactive() else 'batch'})")
     lines.append("It reaches a working agent at its next tool call or stop, and an idle interactive session once "
                  "its user has not typed for a minute. Check with `agentrun-sessions sent` (--wait to collect replies).")
@@ -749,25 +776,72 @@ def wait_reply(run_path: Path, ident: str, timeout: float, limit: int | None = N
         time.sleep(max(0.05, min(poll, deadline - time.monotonic())))
 
 
-def sent_states(own: Path | None, last: int) -> list[dict]:
+def sent_records(own: Path | None) -> list[dict]:
+    """The lines of the sent log that have the shape request_send writes; others are skipped."""
     log = sent_log(own)
+    if log is None:
+        return []
+    try:
+        with open_transcript(log, own) as stream:  # a regular file, no link on the way
+            binary = stream.buffer
+            size = binary.seek(0, os.SEEK_END)
+            binary.seek(max(0, size - SENT_LOG_LIMIT))
+            raw = binary.read(SENT_LOG_LIMIT)
+    except (OSError, ValueError):
+        return []
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if size > SENT_LOG_LIMIT:
+        lines = lines[1:]  # the newest records; the first line may be cut
     records = []
-    if log is not None and log.is_file():
-        for line in log.read_text(encoding="utf-8").splitlines():
-            try:
-                records.append(json.loads(line))
-            except ValueError:
-                continue
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(record, dict) and isinstance(record.get("id"), str) and MESSAGE_ID.fullmatch(record["id"])
+                and isinstance(record.get("run"), str) and isinstance(record.get("label"), str)
+                and isinstance(record.get("text"), str) and isinstance(record.get("sent_at"), (int, float))
+                and not isinstance(record.get("sent_at"), bool)):
+            records.append(record)
+    return records
+
+
+def sent_run(runs: list[Run], recorded: str) -> Run | None:
+    """The listed run a sent record names: the run at that path, or the same run renamed when it
+    ended (the clean-up moves RUN to RUN_<title> in the same folder; its session.json keeps
+    run_id RUN). None when no listed run, or more than one, matches."""
+    for run in runs:
+        if str(run.path) == recorded:
+            return run
+    path = Path(recorded)
+    renamed = [run for run in runs if run.path.parent == path.parent and run.data.get("run_id") == path.name
+               and run.name.startswith(path.name + "_")]
+    return renamed[0] if len(renamed) == 1 else None
+
+
+def sent_states(own: Path | None, last: int, runs: list[Run] | None = None) -> list[dict]:
+    """The state of the last messages this overseer sent.
+
+    The log is in the overseer's own live/, which its agent can write, so a record counts only
+    when it names one of the runs the service lists (`runs`, from the projects in the shared
+    folder; sent_run also finds a run renamed when it ended): a record cannot make the service
+    read a folder of the agent's choosing. A record that names no listed run is still shown,
+    marked unlisted, from its own fields."""
+    listed = runs if runs is not None else []
     states = []
-    for record in records[-last:]:
-        run_path = Path(record["run"])
+    for record in sent_records(own)[-last:]:
+        run = sent_run(listed, record["run"])
+        if run is None:
+            # Shown from the record alone: nothing is read from the path it names.
+            states.append(dict(record, unlisted=True))
+            continue
+        run_path = run.path
         message = inbox.state(run_path / "live", record["id"]) or {}
         state = dict(record)
         if isinstance(message.get("delivered_at"), (int, float)):
             state["delivered_at"], state["via"] = message["delivered_at"], message.get("via")
             if inbox.stopped_at(run_path / "live") > message["delivered_at"]:
                 try:
-                    run = Run(run_path, sessions.manifest(run_path))
                     state["reply"] = reply_after(run, message["delivered_at"])
                 except (OSError, ValueError) as error:
                     state["reply"] = f"(could not read the conversation: {error})"
@@ -784,8 +858,9 @@ def request_sent(runs: list[Run], args: dict, own: Path | None) -> str:
     wait = max(0.0, min(float(args.get("wait") or 0), WAIT_LIMIT))
     deadline = time.monotonic() + wait
     while True:
-        states = sent_states(own, last)
-        open_ = [s for s in states if "reply" not in s and not s.get("ended") and not s.get("missing")]
+        states = sent_states(own, last, runs)
+        open_ = [s for s in states if "reply" not in s and not s.get("ended") and not s.get("missing")
+                 and not s.get("unlisted")]
         if not open_ or time.monotonic() >= deadline:
             break
         time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
@@ -799,6 +874,8 @@ def request_sent(runs: list[Run], args: dict, own: Path | None) -> str:
                      "hook-midturn": "during work"}.get(state.get("via"), state.get("via"))
             status = f"delivered {local(datetime.fromtimestamp(state['delivered_at'], timezone.utc))} ({where})"
             status += "; replied" if "reply" in state else "; the agent has not finished its reply yet"
+        elif state.get("unlisted"):
+            status = "the session is no longer in the shared list (it was removed, or its project is not shared now)"
         elif state.get("missing"):
             status = "not found in the session's inbox"
         elif state.get("ended"):
@@ -816,7 +893,10 @@ REQUESTS = {"list": request_list, "log": request_log, "read": request_read, "rep
 OWN_REQUESTS = {"send": request_send, "sent": request_sent}
 
 
-def answer(shared: Path, skip: Path | None, request: dict, own: Path | None = None) -> dict:
+def answer(shared: Path, skip: Path | None, request: dict, own: Path | None = None,
+           group: str | None = None) -> dict:
+    """One request of the in-container command. `group`: whether this overseer is in a group chat,
+    as the service read it when it started ("" for no; None reads the run's mark now)."""
     command = request.get("command")
     handler = REQUESTS.get(command) or OWN_REQUESTS.get(command)
     if handler is None:
@@ -824,7 +904,12 @@ def answer(shared: Path, skip: Path | None, request: dict, own: Path | None = No
     args = request.get("args") if isinstance(request.get("args"), dict) else {}
     try:
         runs = all_runs(shared, skip)
-        text = handler(runs, args, own) if command in OWN_REQUESTS else handler(runs, args)
+        if command == "send":
+            text = request_send(runs, args, own, group)
+        elif command in OWN_REQUESTS:
+            text = handler(runs, args, own)
+        else:
+            text = handler(runs, args)
     except ValueError as error:
         return {"error": str(error)}
     if len(text) > REPLY_LIMIT:
@@ -881,7 +966,12 @@ def sweep_stale(own_folder: Path) -> list[Path]:
     return removed
 
 
-def serve(socket_path: Path, shared: Path, skip: Path | None, own: Path | None = None) -> int:
+def serve(socket_path: Path, shared: Path, skip: Path | None, own: Path | None = None,
+          group: str | None = None) -> int:
+    # Read now, before the session's container starts (the launch script waits for the socket):
+    # a group chat member does not send, whatever its agent later does to overseer.json.
+    if group is None:
+        group = ((marker(own) or {}).get("group") or "") if own is not None else ""
     if socket_path.parent.name.startswith(SOCKET_FOLDER):
         for folder in sweep_stale(socket_path.parent):
             print(f"overseer reader: removed the folder of a service that is gone: {folder}", file=sys.stderr, flush=True)
@@ -891,7 +981,7 @@ def serve(socket_path: Path, shared: Path, skip: Path | None, own: Path | None =
             line = self.rfile.readline(1024 * 1024)
             try:
                 request = json.loads(line)
-                reply = answer(shared, skip, request, own) if isinstance(request, dict) else {"error": "bad request"}
+                reply = answer(shared, skip, request, own, group) if isinstance(request, dict) else {"error": "bad request"}
             except ValueError:
                 reply = {"error": "bad request"}
             except Exception as error:  # noqa: BLE001 - one bad request must not stop the service
@@ -949,6 +1039,8 @@ def main(argv: list[str]) -> int:
     run_serve.add_argument("--shared", type=Path, required=True)
     run_serve.add_argument("--skip", type=Path)
     run_serve.add_argument("--self", dest="own", type=Path, help="the overseer's own run (for send)")
+    run_serve.add_argument("--group", default=None,
+                           help="the group chat this overseer is a member of (default: from its run's overseer.json, read at start)")
     ask = sub.add_parser("ask", help="answer one request without the service (for tests and checks)")
     ask.add_argument("command", choices=sorted(REQUESTS))
     ask.add_argument("--shared", type=Path)
@@ -969,7 +1061,7 @@ def main(argv: list[str]) -> int:
         print(value["shared"])
         return 0
     if options.action == "serve":
-        return serve(options.socket, options.shared, options.skip, options.own)
+        return serve(options.socket, options.shared, options.skip, options.own, options.group)
     shared = options.shared or shared_dir()
     if shared is None:
         print("共有フォルダが設定されていません。", file=sys.stderr)

@@ -1,6 +1,5 @@
 """Bounded, explicit review inputs. No repository code is executed here."""
 
-import difflib
 import errno
 import fnmatch
 import hashlib
@@ -16,6 +15,11 @@ from pathlib import Path
 MAX_FILE = 64 * 1024 * 1024
 MAX_TOTAL = 512 * 1024 * 1024
 MAX_FILES = 10000
+# A recheck diffs a changed text file only up to this size and line count (each side); larger
+# changes are listed in prior/changes.json without a line diff (see line_diff).
+DIFF_FILE_BYTES = 4 * 1024 * 1024
+DIFF_LINES = 20000
+DIFF_SECONDS = 120
 PRIVATE = {
     ".git",
     ".agent-runs",
@@ -31,8 +35,26 @@ PRIVATE = {
     "node_modules",
     ".venv",
     "__pycache__",
+    # Folders that conventionally hold credentials under ordinary file names
+    # (secrets/db_password.txt, .kube/config, .docker/config.json).
+    "secrets",
+    ".secrets",
+    ".kube",
+    ".docker",
 }
 SPECIAL = {"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".mcp.json"}
+# Credentials commonly left in a repository. The snapshot goes to another provider, so these are
+# never copied, even when they are not ignored by Git.
+SECRET_NAMES = {
+    "auth.json", ".credentials.json", "antigravity-oauth-token", ".netrc", "_netrc",
+    ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".envrc", ".htpasswd", ".s3cfg",
+    ".boto", ".dockercfg", "credentials.json", "id_rsa", "id_dsa", "id_ecdsa",
+    "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk", "secrets.yaml", "secrets.yml", "secrets.json",
+    "secrets.toml", "secrets.env", ".secrets", "kubeconfig",
+}
+SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".env")
+SECRET_PATTERNS = ("*credentials*.json", "client_secret*.json", "service-account*.json",
+                   "service_account*.json", "*.tfstate", "*.tfstate.backup")
 
 
 class InputTooLarge(ValueError):
@@ -70,6 +92,11 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
+def text(value):
+    """Git output as text; a file name that is not UTF-8 stays visible instead of failing."""
+    return value.decode("utf-8", "backslashreplace")
+
+
 def git(repo, *args, binary=False):
     result = subprocess.run(
         [
@@ -92,12 +119,16 @@ def git(repo, *args, binary=False):
 def private(path):
     return any(
         part in PRIVATE
-        or part == ".env"
+        or part in SECRET_NAMES
         or part.startswith(".env.")
-        or part.endswith((".pem", ".key"))
-        or part in {"auth.json", ".credentials.json", "antigravity-oauth-token"}
+        or part.endswith(SECRET_SUFFIXES)
+        or any(fnmatch.fnmatchcase(part.lower(), pattern) for pattern in SECRET_PATTERNS)
         for part in Path(path).parts
     )
+
+
+class NotRegularFile(ValueError):
+    pass
 
 
 def safe_file(path, roots):
@@ -138,10 +169,12 @@ def read_file(path, roots):
         )
     finally:
         os.close(directory)
+    # A directory (a submodule, a nested repository) opens too; refuse it before reading.
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise NotRegularFile("Input is not a regular file: " + str(path))
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError("Input is not a regular file: " + str(path))
         if before.st_size > MAX_FILE:
             raise InputTooLarge(path, before.st_size)
         content = stream.read(MAX_FILE + 1)
@@ -267,21 +300,33 @@ def capture(
     # Without Git (base None) only the brief and the included files are captured, with no patch.
     head = status = index_hash = None
     names, changed = set(), set()
+    entries, omitted, excluded, total = [], [], [], 0
+    undecodable = set()
+
+    def listed(output):
+        """Paths from `git ... -z`; a name that is not UTF-8 cannot be recorded, so it is excluded."""
+        result = set()
+        for raw in output.split(b"\0"):
+            if not raw:
+                continue
+            try:
+                result.add(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                if raw not in undecodable:
+                    undecodable.add(raw)
+                    excluded.append({"path": str(repo / text(raw)), "reason": "file name is not UTF-8"})
+        return result
+
     if base is not None:
         base = git(repo, "rev-parse", "--verify", base + "^{commit}")
         head = git(repo, "rev-parse", "HEAD")
         status = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", binary=True)
         index_hash = digest(git(repo, "ls-files", "--stage", "-z", binary=True))
-        names = set(git(repo, "ls-files", "-z", binary=True).decode().split("\0")) - {""}
-        changed = set(git(repo, "diff", "--name-only", "-z", "--no-renames", base, binary=True)
-                      .decode().split("\0")) - {""}
+        names = listed(git(repo, "ls-files", "-z", binary=True))
+        changed = listed(git(repo, "diff", "--name-only", "-z", "--no-renames", base, binary=True))
         # New files the worker has not added yet are part of the work; .gitignore marks what is not.
-        changed.update(
-            set(git(repo, "ls-files", "-z", "--others", "--exclude-standard", binary=True).decode().split("\0"))
-            - {""}
-        )
+        changed.update(listed(git(repo, "ls-files", "-z", "--others", "--exclude-standard", binary=True)))
         names.update(changed)
-    entries, omitted, excluded, total = [], [], [], 0
     # Leave room for the manifest, patch, and subsequent round context.
     payload_limit = MAX_TOTAL - min(MAX_FILE, MAX_TOTAL // 4)
 
@@ -316,6 +361,13 @@ def capture(
                 raise
             # A tracked link is not followed; its target is reviewed only where it is tracked itself.
             excluded.append({"path": str(path), "reason": "symlink (not followed)"})
+            return
+        except NotRegularFile:
+            if explicit:
+                raise
+            # A submodule (gitlink) or an untracked nested repository is listed as a folder.
+            excluded.append({"path": str(path),
+                             "reason": "not a regular file (submodule, nested repository or special file)"})
             return
         except InputTooLarge as error:
             if explicit:
@@ -401,7 +453,7 @@ def capture(
         "repo": str(repo),
         "base": base,
         "head": head,
-        "status": status.decode() if status is not None else None,
+        "status": text(status) if status is not None else None,
         "index_sha256": index_hash,
         "worker_start": baseline,
         "files": entries,
@@ -451,14 +503,14 @@ def current(manifest, roots):
         try:
             if (
                 git(manifest["repo"], "rev-parse", "HEAD") != manifest["head"]
-                or git(
+                or text(git(
                     manifest["repo"],
                     "status",
                     "--porcelain=v1",
                     "-z",
                     "--untracked-files=no",
                     binary=True,
-                ).decode()
+                ))
                 != manifest["status"]
             ):
                 return False
@@ -526,45 +578,136 @@ def supplement(paths, repo, run, destination):
     return write_supplement(plan_supplement(paths, repo, run, destination), destination)
 
 
-def compare_snapshots(previous, current_manifest, old_input, new_input):
-    """Compare captured bytes, never mutable original files, for a recheck."""
+class DiffUnavailable(Exception):
+    """The line diff of one file could not be made; the reason goes to diff_omitted."""
+
+
+def line_diff(old, new, name, deadline, cancelled=None, limit=None):
+    """Unified diff of two captured copies (None for a side that does not exist), as bytes.
+
+    Git's Myers diff runs in its own process group, so a slow file is stopped at the deadline or
+    on cancel instead of holding the review (difflib can take minutes on many repeated lines).
+    Raises InterruptedError on cancel and DiffUnavailable for a time, size or tool failure.
+    """
+    command = ["git", "diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--text",
+               "--diff-algorithm=myers", "--unified=3", "--",
+               str(old) if old is not None else os.devnull, str(new) if new is not None else os.devnull]
+    # Settings of the user or the system must not change the patch (prefixes, colour, tools).
+    environment = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CEILING_DIRECTORIES=os.path.dirname(str(new if new is not None else old)))
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
+                                       cwd=os.path.dirname(str(new if new is not None else old)),
+                                       env=environment, start_new_session=True)
+        except OSError as error:
+            raise DiffUnavailable(f"line diff tool unavailable ({error.strerror or error}); "
+                                  "read after_path in full") from error
+        try:
+            while True:
+                if cancelled is not None and cancelled.is_set():
+                    raise InterruptedError("Review cancelled while comparing snapshots")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DiffUnavailable("time limit for the line diff of this recheck; read after_path in full")
+                if limit is not None and os.fstat(output.fileno()).st_size > limit:
+                    raise DiffUnavailable("line diff size limit; read after_path in full")
+                try:
+                    process.wait(timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if process.returncode not in (0, 1):
+                errors.seek(0)
+                raise DiffUnavailable("line diff failed: "
+                                      + errors.read(2048).decode("utf-8", "replace").strip()[:500])
+            if limit is not None and os.fstat(output.fileno()).st_size > limit:
+                raise DiffUnavailable("line diff size limit; read after_path in full")
+            output.seek(0)
+            patch = output.read()
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()
+    # Git names the captured copies; name the original instead, as before/<name> and after/<name>.
+    hunk = patch.find(b"\n@@")
+    if not patch.startswith(b"@@"):
+        if hunk < 0:
+            return b""
+        patch = patch[hunk + 1:]
+    return ("--- before/" + name + "\n+++ after/" + name + "\n").encode("utf-8", "backslashreplace") + patch
+
+
+def compare_snapshots(previous, current_manifest, old_input, new_input, cancelled=None,
+                      seconds=DIFF_SECONDS):
+    """Compare captured bytes, never mutable original files, for a recheck.
+
+    Line diffs are bounded: a file over DIFF_FILE_BYTES or DIFF_LINES, a diff that would not fit
+    the input limit, a diff still running when the time is up and files left after it are listed
+    with diff_omitted instead. A cancel stops the diff that is running.
+    """
+    deadline = time.monotonic() + seconds
+    budget = MAX_TOTAL - sum(e.get("size", 0) for e in current_manifest["files"])
     before = {e["original"]: e for e in previous["files"]}
     after = {e["original"]: e for e in current_manifest["files"]}
-    changes, patches = [], []
+    changes, patches, size = [], [], 0
+
+    def copy(directory, entry):
+        """The captured copy to diff, or None for a side without one; checks the diff limits."""
+        if not entry.get("path"):
+            return None
+        path = directory / entry["path"]
+        content = path.read_bytes()
+        if len(content) > DIFF_FILE_BYTES:
+            raise InputTooLarge(path, len(content))
+        if len(content.decode("utf-8").splitlines()) > DIFF_LINES:
+            raise InputTooLarge(path, len(content))
+        return path
+
     for name in sorted(before.keys() | after.keys()):
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError("Review cancelled while comparing snapshots")
         old, new = before.get(name, {}), after.get(name, {})
         if old.get("sha256") == new.get("sha256"):
             continue
-        changes.append(
-            {
-                "original": name,
-                "before_sha256": old.get("sha256"),
-                "after_sha256": new.get("sha256"),
-                "before_path": old.get("path"),
-                "after_path": new.get("path"),
-            }
-        )
-        if all(not e.get("path") or e.get("text") for e in (old, new)):
-            a = (
-                (old_input / old["path"]).read_text().splitlines(keepends=True)
-                if old.get("path")
-                else []
-            )
-            b = (
-                (new_input / new["path"]).read_text().splitlines(keepends=True)
-                if new.get("path")
-                else []
-            )
-            patches.extend(
-                difflib.unified_diff(
-                    a, b, fromfile="before/" + name, tofile="after/" + name
-                )
-            )
-    patch = "".join(patches).encode()
-    if (
-        len(patch) + sum(e.get("size", 0) for e in current_manifest["files"])
-        > MAX_TOTAL
-    ):
+        change = {
+            "original": name,
+            "before_sha256": old.get("sha256"),
+            "after_sha256": new.get("sha256"),
+            "before_path": old.get("path"),
+            "after_path": new.get("path"),
+        }
+        changes.append(change)
+        if not all(not e.get("path") or e.get("text") for e in (old, new)):
+            continue
+        if time.monotonic() >= deadline:
+            change["diff_omitted"] = "time limit for the line diff of this recheck; read after_path in full"
+            continue
+        try:
+            a, b = copy(old_input, old), copy(new_input, new)
+        except InputTooLarge:
+            change["diff_omitted"] = (f"file over the line diff limit ({DIFF_FILE_BYTES // 1024 // 1024} MiB "
+                                      f"or {DIFF_LINES} lines); read after_path in full")
+            continue
+        except (OSError, UnicodeError):
+            change["diff_omitted"] = "captured copy unavailable"
+            continue
+        if a is None and b is None:
+            continue
+        try:
+            diff = line_diff(a, b, name, deadline, cancelled, budget - size)
+        except DiffUnavailable as error:
+            change["diff_omitted"] = str(error)
+            continue
+        if size + len(diff) > budget:
+            change["diff_omitted"] = "line diff size limit; read after_path in full"
+            continue
+        patches.append(diff)
+        size += len(diff)
+    patch = b"".join(patches)
+    if len(patch) > budget:
         raise ValueError("Recheck input and prior diff exceed size limit")
     atomic_json(new_input / "prior/changes.json", changes)
     (new_input / "prior/changes.patch").write_bytes(patch)

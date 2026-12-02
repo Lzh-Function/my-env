@@ -103,6 +103,7 @@ def watch(parent, run_id, poll_interval=5):
                 empty_queries = 0
                 print(str(error), file=sys.stderr, flush=True)
             time.sleep(poll_interval)
+        remove_left_home(run)
         try:
             status = archive(run)
         except Exception as error:
@@ -114,6 +115,30 @@ def watch(parent, run_id, poll_interval=5):
         info.pop("error", None)
         info.update(status="archived", archive=status)
         atomic_text(control, json_text(info) + "\n")
+
+
+def remove_left_home(run):
+    """A job that ended without its own clean-up (cancelled while it waited, a node failure, a killed
+    runner) leaves the credentials copied into RUN/home on the shared disk: remove them, keeping the
+    CLI settings first as the clean-up does. A run that finished normally has no home left."""
+    if run is None or (run / "live/session_finished.txt").is_file():
+        return
+    home = run / "home"
+    if home.is_symlink():
+        home.unlink()  # never what it points to
+        return
+    if not home.is_dir():
+        return
+    try:
+        subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "run_settings.py"), "capture", str(run)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # the settings are a convenience; the credentials go regardless
+    shutil.rmtree(home, ignore_errors=True)
+    if not home.exists():
+        print("ジョブが後始末をせずに終わったので、認証ファイルの入った一時 home を消しました。", file=sys.stderr, flush=True)
+    else:
+        print(f"注意: 一時 home を消し切れませんでした: {home}", file=sys.stderr, flush=True)
 
 
 def submit(run, hold=None):

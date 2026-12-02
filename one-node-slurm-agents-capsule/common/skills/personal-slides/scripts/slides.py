@@ -9,6 +9,7 @@ Subcommands: doctor, ingest, find, show, layouts, build, check, render.
 import argparse
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import zipfile
 
 from lxml import etree
 import ooxml
@@ -70,6 +72,34 @@ def read_json(path, default=None):
         return json.loads(Path(path).read_text())
     except FileNotFoundError:
         return default
+
+
+# PowerPoint templates (.potx) differ from decks only in the main part's content type, which
+# python-pptx refuses to open.
+TEMPLATE_MAIN = b"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
+PRESENTATION_MAIN = b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+
+
+def as_presentation(path):
+    """Return the package bytes with a .potx main part retyped as a deck, or None if it already is one."""
+    with zipfile.ZipFile(path) as source:
+        types = source.read("[Content_Types].xml")
+        if TEMPLATE_MAIN not in types:
+            return None
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                data = source.read(item.filename)
+                if item.filename == "[Content_Types].xml":
+                    data = data.replace(TEMPLATE_MAIN, PRESENTATION_MAIN)
+                target.writestr(item, data)
+    return buffer.getvalue()
+
+
+def open_template(path):
+    """Open a template with python-pptx, including one saved as .potx (libraries ingested it unchanged)."""
+    converted = as_presentation(path)
+    return Presentation(io.BytesIO(converted) if converted is not None else str(path))
 
 
 # ---------------------------------------------------------------- library
@@ -526,7 +556,7 @@ class Builder:
 
     def __init__(self, library):
         self.library = library
-        self.prs = Presentation(library.template)
+        self.prs = open_template(library.template)
         self.sources = {}
         self.copied = {}
         self.reserved = set()
@@ -1121,7 +1151,20 @@ def command_ingest(args):
         template = Path(args.template)
         if template.suffix.lower() not in (".pptx", ".potx"):
             fail("the template must be .pptx or .potx (convert .ppt first)")
-        shutil.copyfile(template, library.root / "template.pptx")
+        # A .potx is stored as a deck so python-pptx (layouts, build) can open it; check that it
+        # opens before it replaces the library's template.
+        incoming = library.root / "template.pptx.tmp"
+        try:
+            converted = as_presentation(template)
+            if converted is None:
+                shutil.copyfile(template, incoming)
+            else:
+                incoming.write_bytes(converted)
+            Presentation(str(incoming))
+        except Exception as error:  # noqa: BLE001 -- python-pptx raises several kinds for a bad package
+            incoming.unlink(missing_ok=True)
+            fail(f"the template {template} cannot be opened as a PowerPoint file: {error}")
+        os.replace(incoming, library.root / "template.pptx")
         library.meta["template"] = "template.pptx"
         library.meta["template_source"] = str(template.resolve())
     files = []
@@ -1154,11 +1197,16 @@ def command_ingest(args):
         try:
             model = ooxml.extract(library.deck_path(deck))
         except Exception as error:  # noqa: BLE001 -- one unreadable deck must not stop the library
+            if deck not in added:
+                # A deck already in the library keeps its copy, its entry and its previous model; a
+                # reader bug or a passing I/O error must not delete what the user ingested.
+                print(f"[warn] {deck}: reading it again failed ({error}); kept the library copy and its "
+                      "previous model; run `ingest --reextract` again later")
+                continue
             print(f"[fail] {deck}: {error}")
             library.meta["decks"].pop(deck)
             library.deck_path_unchecked(deck).unlink(missing_ok=True)
-            if deck in added:
-                added.remove(deck)
+            added.remove(deck)
             continue
         write_json(library.model_path(deck), model)
         (library.root / "text").mkdir(exist_ok=True)
@@ -1246,7 +1294,7 @@ def command_raw(args):
 
 def command_layouts(args):
     library = Library(args.library)
-    prs = Presentation(library.template)
+    prs = open_template(library.template)
     for master_number, master in enumerate(prs.slide_masters, 1):
         for layout in master.slide_layouts:
             placeholders = [f"ph:{p.placeholder_format.idx}={p.placeholder_format.type.name.lower()}"

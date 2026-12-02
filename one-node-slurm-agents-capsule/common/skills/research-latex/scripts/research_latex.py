@@ -341,10 +341,29 @@ def command_render(args: argparse.Namespace) -> int:
 COMMENT = re.compile(r"(?<!\\)%.*")
 NUMBER = re.compile(r"(?<![A-Za-z\d.])\d+(?:(?:,|\{,\})\d{3})*(?:\.\d+)?(?!\d)")
 # Arguments that hold keys, paths or layout values rather than claims.
+# A length (5cm, 2pt) is layout only where TeX takes one: a whole [option] or {argument}, after
+# "key=", after a spacing primitive or a length register (\parskip 2pt), with its glue
+# ("6pt plus 2pt minus 1fil"), or as a TikZ coordinate whose parts carry units: (2cm,1cm), (30:1cm).
+# In prose "95 in the test set" or "a 5 mm crystal" are claims.
+UNITS = r"(?:pt|mm|cm|em|ex|in|bp|sp|pc|dd|cc|mu)"
+LENGTH = r"-?\d*\.?\d+\s*" + UNITS
+GLUE_TAIL = (r"(?:\s*plus\s*-?\d*\.?\d+\s*(?:fil{1,3}|" + UNITS + r")\b)?"
+             r"(?:\s*minus\s*-?\d*\.?\d+\s*(?:fil{1,3}|" + UNITS + r")\b)?")
+GLUE = LENGTH + r"\b" + GLUE_TAIL
+# After "=" a unit written apart from its number ("= 5 cm") is a key value only when the value ends
+# there (",", "]", "}", glue or the end of the line); "accuracy = 95 in the set" is a claim.
+KEY_GLUE = (r"(?:-?\d*\.?\d+" + UNITS + r"\b|-?\d*\.?\d+\s+" + UNITS
+            + r"(?=\s*(?:[,\]}]|plus\b|minus\b|$)))" + GLUE_TAIL)
+COORDINATE_PART = r"\s*-?\d*\.?\d+" + UNITS + r"?\s*"
 NON_CLAIM = re.compile(
     r"\\(?:label|ref|cref|Cref|eqref|autoref|pageref|nameref|cite\w*|\w*cite|includegraphics|input|include"
     r"|url|href|begin|end|vspace|hspace|fontsize|setlength|addtolength)\*?(?:\[[^\]]*\])*(?:\{[^{}]*\})*"
-    r"|\d*\.?\d+\s*(?:pt|mm|cm|em|ex|in|bp)\b|\d*\.?\d+\\(?:text|line|column|paper)width|\\\\\[[^\]]*\]"
+    r"|(?<=[\[{])\s*-?\d*\.?\d+" + UNITS + r"\s*(?=[\]},])"
+    r"|=\s*" + KEY_GLUE + r"|\\(?:vspace\*?|hspace\*?"
+    r"|[A-Za-z]*(?:skip|kern|sep|indent|width|height|depth|margin|offset|rule))(?![A-Za-z])\s*=?\s*" + GLUE
+    + r"|\((?=[^()]*\d" + UNITS + r"(?![A-Za-z]))" + COORDINATE_PART + r"[,:]" + COORDINATE_PART
+    + r"(?:," + COORDINATE_PART + r")?\)"
+    r"|\d*\.?\d+\\(?:text|line|column|paper)width|\\\\\[[^\]]*\]"
     r"|_(?:\{[^{}]*\}|\d+)")  # math subscripts are indices, not quantities
 SOURCE_MARK = re.compile(r"\\(?:cite\w*|\w*cite|ref|cref|Cref|eqref|autoref|pageref|label)\b")
 CITE_WITH_LOCATION = re.compile(r"\\\w*cite\w*\*?\[[^\]]+\]")

@@ -27,6 +27,22 @@ REMOVED_REVIEW_ENV = (
 )
 CONFIG = {"claude": ".claude/settings.json", "codex": ".codex/config.toml",
           "antigravity": ".gemini/antigravity-cli/settings.json"}
+ROOT = Path(__file__).resolve().parents[2]
+# A resume carries a JSON settings file the CLI rewrote in the session (/model, /effort,
+# /permissions, /config, statusLine) over as it was, except for its guards: those come from this
+# agentrun's current definitions, since the saved file was writable from the container (a hook
+# removed or a deny rule dropped there must not last) and an update may have changed them.
+# GUARDS: keys taken whole from the current definition (removed when it has none);
+# DENY: lists that keep every current entry (the person's own additions stay).
+# Codex keeps its guards outside config.toml (/etc/codex/requirements.toml, read-only), so its
+# file is carried over whole.
+GUARDS = {
+    "claude": ("hooks", "disableAllHooks", "allowManagedHooksOnly"),
+    "antigravity": ("enableTerminalSandbox", "disableAllHooks"),
+}
+# Deny rules earlier versions had and this one dropped on purpose: not carried over from a saved file.
+RETIRED_DENY = {"claude": ("Bash(git push *)",)}
+DENY = {"claude": ("permissions", "deny"), "antigravity": ("permissions", "deny")}
 VALUE_OPTIONS = (
     "repo",
     "mem",
@@ -36,6 +52,11 @@ VALUE_OPTIONS = (
     "gpus",
     "goal",
 )
+# A run that joined a running job (--overlap, a hold job) took these from that job (the whole
+# allocation, often a node), not from the person: a resume that replays them would ask for a
+# dedicated job of that size. They are left to the profile and the resume's own options.
+SHARED_JOB_OPTIONS = ("cpus", "gpus", "partition")
+JOB = re.compile(r"[0-9]+")
 # Old launch.json files may also hold reviewers / target-diff / target-report / agents
 # from the removed review modes; args() replays only the options listed above.
 MAX_SIZE = 2 * 1024 * 1024
@@ -118,9 +139,12 @@ def bind(spec, cwd):
     parts = spec.split(":")
     if not parts[0] or len(parts) > 3:
         raise ValueError(f"bind の形式が不正です: {spec}")
+    given = Path(parts[0]).expanduser()
     parts[0] = absolute(parts[0], cwd)
     if len(parts) == 1:
-        parts.append(parts[0])
+        # Apptainer mounts `--bind SRC` at SRC as written: keep that path (links in it unresolved)
+        # as the destination, or a resume would mount it somewhere else (/data -> /gpfs/data).
+        parts.append(os.path.abspath(str(given if given.is_absolute() else cwd / given)))
     if not parts[1].startswith("/") or (
         len(parts) == 3 and parts[2] not in ("ro", "rw")
     ):
@@ -244,20 +268,79 @@ def load(run):
     ]
     if any("\0" in value for value in strings):
         raise ValueError("設定に NUL 文字は使えません")
+    if not data.get("legacy"):
+        same_repo(run, data)
     return data
+
+
+def same_repo(run, data):
+    """launch.json and session.json name the same repository (the launcher writes both, resolved).
+    What the resume confirmation shows (the wizard shows session.json) is then what is mounted;
+    a run folder where they differ was edited and is not resumed from."""
+    saved = data["options"].get("repo", "")
+    try:
+        recorded = manifest(run).get("repo", "")
+    except (OSError, ValueError):
+        return
+    if saved and isinstance(recorded, str) and recorded and saved != recorded:
+        raise ValueError(
+            f"保存された起動設定（launch.json）の作業リポジトリ {saved} が、"
+            f"セッション情報（session.json）の {recorded} と一致しません。run フォルダが書き換えられた"
+            "可能性があるので、この設定では再開しません"
+        )
+
+
+def shared_job(run, data):
+    """The job a run joined (overlap_job / hold_job in launch.json, else in capsule.yaml), or ""."""
+    for key in ("overlap_job", "hold_job"):
+        value = data.get(key)
+        if isinstance(value, str) and JOB.fullmatch(value):
+            return value
+    try:
+        text = read(run / "capsule.yaml", run).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if key in ("overlap_job", "hold_job") and JOB.fullmatch(value.strip()):
+            return value.strip()
+    return ""
+
+
+def replayed_bind(spec, repo=""):
+    """A saved `SRC:DEST` whose DEST is the written path of SRC through a link (`--bind /data/proj`
+    with /data -> /gpfs/data) is replayed as `--bind DEST` while DEST still leads to SRC: the same
+    mount, and an override `--bind /data/proj` on resume is then seen as the same destination by
+    parse_run_args. A path in the repository (/workspace, the agent's to change) keeps its
+    resolved source."""
+    parts = spec.split(":")
+    if len(parts) != 2 or parts[0] == parts[1]:
+        return spec
+    try:
+        if not (parts[0].startswith("/") and parts[1].startswith("/")) or (repo and any(
+                os.path.commonpath([path, repo]) == repo for path in (parts[0], os.path.normpath(parts[1])))):
+            return spec
+        if os.path.realpath(parts[1]) == parts[0] and os.path.realpath(parts[0]) == parts[0]:
+            return parts[1]
+    except (OSError, ValueError):
+        pass
+    return spec
 
 
 def args(run):
     data = load(run)
     result = []
+    shared = shared_job(run, data)
     for key in VALUE_OPTIONS:
+        if shared and key in SHARED_JOB_OPTIONS:
+            continue
         if key in data["options"]:
             value = data["options"][key]
             if key == "goal" and value and (run / "goal.yaml").is_file():
                 value = str(run / "goal.yaml")
             result.extend(["--" + key, value])
     for spec in data["binds"]:
-        result.extend(["--bind", spec])
+        result.extend(["--bind", replayed_bind(spec, data["options"].get("repo", ""))])
     result.append("--allow-fuse" if data["allow_fuse"] else "--no-allow-fuse")
     result.extend(
         ["--secrets-file", data["secrets_file"]]
@@ -320,27 +403,54 @@ def capture(run):
         atomic(run / "saved_settings" / path.name, data, run)
 
 
+def current_config(destination, agent):
+    """The settings this agentrun generates for the new run (container_config, written by
+    write_plan before restore), else the repository's agents/<agent>/settings.json."""
+    path = destination / "container_config" / Path(CONFIG[agent]).name
+    try:
+        values = json.loads(read(path, destination))
+    except FileNotFoundError:
+        values = json.loads(read(ROOT / "agents" / agent / Path(CONFIG[agent]).name))
+    if not isinstance(values, dict):
+        raise ValueError(f"生成したエージェント設定が JSON オブジェクトではありません: {path}")
+    return values
+
+
+def with_guards(saved, current, agent):
+    """The saved settings, with the guards of the current definition put back."""
+    merged = dict(saved)
+    for key in GUARDS[agent]:
+        if key in current:
+            merged[key] = current[key]
+        else:
+            merged.pop(key, None)
+    section, name = DENY[agent]
+    required = (current.get(section) or {}).get(name) or []
+    own = merged.get(section)
+    own = dict(own) if isinstance(own, dict) else {}
+    kept = own.get(name) if isinstance(own.get(name), list) else []
+    retired = RETIRED_DENY.get(agent, ())
+    if required or any(item in retired for item in kept):
+        own[name] = list(required) + [item for item in kept if item not in required and item not in retired]
+        merged[section] = own
+    return merged
+
+
 def restore(source, destination):
     path = config_source(source)
     if path is None:
         return
     data = read(path, source)
     try:
-        config_values(path, data)
+        values = config_values(path, data)
     except (ValueError, UnicodeError) as error:
         raise ValueError(
             "保存されたエージェント設定を読めません。--fresh-config で初期設定から再開できます"
         ) from error
     agent = manifest(source)["agent"]
-    if agent == "claude":
-        values = json.loads(data)
-        permissions = values.get("permissions", {})
-        denied = permissions.get("deny", [])
-        if "Bash(git push *)" in denied:
-            permissions["deny"] = [
-                value for value in denied if value != "Bash(git push *)"
-            ]
-            data = (json.dumps(values, ensure_ascii=False, indent=2) + "\n").encode()
+    if agent in GUARDS:
+        data = (json.dumps(with_guards(values, current_config(destination, agent), agent),
+                           ensure_ascii=False, indent=2) + "\n").encode()
     atomic(destination / "home" / CONFIG[agent], data, destination)
     atomic(destination / "container_config" / path.name, data, destination)
 
@@ -367,6 +477,7 @@ def main():
     parser.add_argument("--secrets-file", default="")
     parser.add_argument("--gh-env-file", default="")
     parser.add_argument("--overlap-job", default="")
+    parser.add_argument("--hold-job", default="")
     options = parser.parse_args()
     run = options.run.resolve()
     if options.action == "save":
@@ -386,10 +497,11 @@ def main():
                 key: os.environ[key] for key in REVIEW_ENV if key in os.environ
             },
         }
-        if options.overlap_job:
-            # Informational only: `args` never replays it, since the shared
-            # allocation is gone by the time a run is resumed.
-            data["overlap_job"] = options.overlap_job
+        for key in ("overlap_job", "hold_job"):
+            if getattr(options, key):
+                # Never replayed (the shared allocation is gone by the time a run is resumed);
+                # args() then also leaves out the cpus/gpus/partition taken from that job.
+                data[key] = getattr(options, key)
         atomic(
             run / "launch.json",
             (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode(),

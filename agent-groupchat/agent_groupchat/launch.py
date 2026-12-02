@@ -3,11 +3,14 @@
 Runs on the login node (`agentrun group start` / `resume`). The three models are overseer sessions
 started with agentrun itself (`agentrun overseer --overlap JOB`), each in its own tmux window, so
 they keep a terminal like any interactive session. The moderator is a step of the same job; the
-user's input pane is a plain process on the login node. They share the group folder.
+user's input pane is a plain process on the login node. They share the group folder, which is in the
+shared folder but outside the overseer's workspace, so no session's container can reach it: the
+windows' scripts run on the login node, and what `stop` cancels is read from it.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -16,7 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .chat import Group
+from . import chat
+from .chat import Group, write_text
 from .moderator import agentrun_modules
 
 HERE = Path(__file__).resolve().parent.parent
@@ -34,7 +38,7 @@ def launcher() -> str:
     return value
 
 
-def groups_parent() -> Path:
+def shared_folder() -> Path:
     agentrun_modules()
     import overseer  # agentrun's, on sys.path now
 
@@ -42,7 +46,173 @@ def groups_parent() -> Path:
     if shared is None:
         raise ValueError("グループチャットには共有フォルダが必要です。agentrun shared set DIR で設定してください"
                          "（parent と計算ノードから同じパスで見えるフォルダ）")
-    return overseer.workspace(shared) / "groups"
+    return shared
+
+
+def groups_parent() -> Path:
+    """Where groups are made: the shared folder's groups/, which no container sees."""
+    return chat.groups_parent(shared_folder())
+
+
+def group_parents() -> list[Path]:
+    """Where groups are found: groups/, then where v1.0.0 made them (overseer/groups/)."""
+    shared = shared_folder()
+    return [chat.groups_parent(shared), chat.legacy_parent(shared)]
+
+
+def is_legacy(group: Group) -> bool:
+    """A group made by v1.0.0 inside the overseer's workspace (writable from its sessions)."""
+    try:
+        return group.folder.resolve().parent == chat.legacy_parent(shared_folder()).resolve()
+    except ValueError:
+        return False
+
+
+def open_folder(name: str, parent_fd: int) -> int:
+    """A folder under PARENT_FD, refusing a link at its name (a container may have put one there)."""
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+
+
+LEFT_SCRIPTS = (".sh", ".env")
+
+
+def clear_legacy_scripts(shared: Path | None = None) -> int:
+    """Remove the windows' scripts of the groups in overseer/groups/ (also .moved-NAME): v1.0.0 wrote
+    the terminal's whole environment (tokens too) into them, inside the overseer's workspace, where
+    every overseer session reads it. Running windows keep the script they opened. Each folder is
+    opened without following links, so nothing outside overseer/groups/ is removed.
+    Returns how many files were removed."""
+    if shared is None:
+        shared = shared_folder()
+    removed = 0
+    try:
+        top = os.open(str(shared), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return 0
+    opened = [top]
+    try:
+        for name in chat.LEGACY:
+            opened.append(open_folder(name, opened[-1]))
+        parent = opened[-1]
+        for name in os.listdir(parent):
+            try:
+                folder = open_folder(name, parent)
+            except OSError:
+                continue
+            try:
+                windows = open_folder("windows", folder)
+            except OSError:
+                os.close(folder)
+                continue
+            try:
+                for entry in os.listdir(windows):
+                    if entry.endswith(LEFT_SCRIPTS):
+                        try:
+                            os.unlink(entry, dir_fd=windows)
+                            removed += 1
+                        except OSError:
+                            pass
+            finally:
+                os.close(windows)
+                os.close(folder)
+    except OSError:
+        pass
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+    return removed
+
+
+def warn_legacy_scripts() -> None:
+    """Clear the scripts left by v1.0.0, and tell the user (at the first command that finds them)."""
+    try:
+        removed = clear_legacy_scripts()
+    except (ValueError, ImportError, SystemExit):
+        return  # no shared folder (or agentrun is not loaded): no group to clear
+    if removed:
+        print(f"注意: 以前の版（v1.0.0）で作ったグループの窓のスクリプト {removed} 個を消しました。"
+              "これらには起動した端末の環境変数（GH_TOKEN などのトークンも）がそのまま書かれていて、"
+              "監督セッションから読める場所（overseer/groups/*/windows/）にありました。"
+              "そこにあったトークンや鍵は入れ替えてください。", file=sys.stderr)
+
+
+def overseer_runs(shared: Path) -> Path:
+    agentrun_modules()
+    import overseer
+
+    return overseer.workspace(shared) / ".agent-runs"
+
+
+def is_overseer_run(run: Path, shared: Path) -> bool:
+    """RUN is written as a run folder of the overseer (directly in its .agent-runs), as a launch writes it.
+    The parent folders are compared with links resolved: `agentrun overseer resume` writes the resolved
+    path, while the shared folder is kept as it was given."""
+    text = str(run)
+    return (os.path.normpath(text) == text and not run.name.startswith(".") and run.name not in ("latest",)
+            and os.path.realpath(str(run.parent)) == os.path.realpath(str(overseer_runs(shared))))
+
+
+def move_legacy(group: Group) -> Group:
+    """Copy a group from overseer/groups/ to groups/ before running it again, taking only what checks
+    out: the overseer sessions could write that folder, so the windows' scripts, the step files and
+    the lines waiting in said/ are not carried over, a member's run is taken only from the overseer's
+    run folder, and no line of the old record starts a new talk by itself. The old folder is renamed
+    .moved-NAME, without the scripts."""
+    settings = group.settings()  # checks the members
+    state = group.state()  # normalised
+    shared = shared_folder()
+    parent = groups_parent()
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = parent / group.name
+    number = 1
+    while target.exists():
+        number += 1
+        target = parent / f"{group.name}-{number}"
+    target.mkdir(mode=0o700)
+    for sub in ("said", "members", "windows"):
+        (target / sub).mkdir(mode=0o700)
+    moved = Group(target)
+    kept = {k: settings[k] for k in ("version", "members", "created_at") if k in settings}
+    chat.write_json(target / "group.json", kept)
+    moved.save_state(state)
+    record = group.record
+    entries = group.entries() if record.is_file() and not record.is_symlink() else []
+    entries = [e for e in entries if e.get("who") in (*chat.AGENTS, "user", "moderator")
+               and e.get("kind") in chat.KINDS and isinstance(e.get("text"), str)
+               and isinstance(e.get("at"), (int, float))]
+    write_text(target / "chat.jsonl", "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+    # A line of the old record that no talk took up is not answered on its own after the move: anyone
+    # in an overseer session could have added it. A talk cut off (active) is still summed up.
+    said = [e["n"] for e in entries if e["who"] == "user" and isinstance(e.get("n"), int)]
+    if said and not state["active"]:
+        state["answered"] = max([int(state.get("answered", 0))] + said)
+        moved.save_state(state)
+    dropped = []
+    for agent in settings["members"]:
+        for path in (group.run_file(agent), group.previous_file(agent)):
+            if path.is_file() and not path.is_symlink():
+                run = group.read_run(path)
+                if run is not None and is_overseer_run(run, shared):
+                    write_text(target / "members" / path.name, f"{run}\n")
+                elif run is not None:
+                    dropped.append(agent)
+    try:
+        waiting = [p for p in group.said.iterdir() if p.suffix == ".json" and not p.name.startswith(".")]
+    except OSError:
+        waiting = []
+    try:
+        group.folder.rename(group.folder.with_name(f".moved-{group.name}"))
+    except OSError:
+        pass
+    warn_legacy_scripts()  # the old folder keeps the record only
+    print(f"グループを {target} に移しました（前の置き場所 {group.folder} は、監督セッションから書き換えられる場所だったため）。"
+          "前の場所の記録（会話・参加者の run・状態）は、監督セッションから書き換えられていたかもしれません。"
+          "見覚えのない発言がないか、agentrun group show で確かめてください。")
+    if waiting:
+        print(f"前の場所の said/ に残っていた未処理の発言 {len(waiting)} 件は取り込みませんでした。必要なら入力欄でもう一度発言してください。")
+    if dropped:
+        print(f"監督セッションの run の置き場所の外を指していたので、前の会話を引き継がずに新しく起動します: {', '.join(sorted(set(dropped)))}")
+    return moved
 
 
 def hold_module():
@@ -90,22 +260,52 @@ def choose_job(overlap: str, partition: str, yes: bool) -> str:
 # ---------------------------------------------------------------------------
 
 def environment_lines(extra: dict) -> list[str]:
-    """This terminal's environment for a window: a running tmux server keeps the environment it
-    started with (perhaps inside an old allocation), so its Slurm variables are dropped first."""
-    lines = ["for _name in $(compgen -e); do case \"$_name\" in SLURM_*|SRUN_*|SBATCH_*|SALLOC_*) unset \"$_name\" ;; esac; done"]
+    """This terminal's environment for a window, as lines of a file the window reads once and removes."""
     values = {k: v for k, v in os.environ.items() if k not in LOCAL_ENV and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)}
     values.update(extra)
-    lines += [f"export {key}={shlex.quote(value)}" for key, value in sorted(values.items())]
-    return lines
+    return [f"export {key}={shlex.quote(value)}" for key, value in sorted(values.items())]
+
+
+def create_new(path: Path, text: str, mode: int) -> None:
+    """Write a file that did not exist (whatever was at the name, link or file, is removed first)."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
 
 
 def script(group: Group, name: str, body: list[str], after: str) -> Path:
+    """The window's script. The values of the environment are not in it: they are in NAME.env (0600),
+    which the script reads and removes as it starts. A running tmux server keeps the environment it
+    started with (perhaps inside an old allocation), so its Slurm variables are dropped first. The
+    whole script is one function, read before anything runs."""
+    group.windows.mkdir(exist_ok=True, mode=0o700)
     path = group.windows / f"{name}.sh"
-    lines = ["#!/usr/bin/env bash", *environment_lines({"AGENTRUN_GROUP": str(group.folder)}), *body,
-             f"printf '\\n%s\\n' {shlex.quote(after)}", 'exec "${SHELL:-/bin/bash}"', ""]
-    path.write_text("\n".join(lines))
-    path.chmod(0o700)
+    environment = group.windows / f"{name}.env"
+    create_new(environment, "\n".join(environment_lines({})) + "\n", 0o600)
+    lines = ["#!/usr/bin/env bash", "agentrun_group_window() {",
+             "for _name in $(compgen -e); do case \"$_name\" in SLURM_*|SRUN_*|SBATCH_*|SALLOC_*) unset \"$_name\" ;; esac; done",
+             f"_agentrun_env={shlex.quote(str(environment))}",
+             'if [ -f "$_agentrun_env" ]; then . "$_agentrun_env"; rm -f "$_agentrun_env"; fi',
+             "unset _agentrun_env _name",
+             f"export AGENTRUN_GROUP={shlex.quote(str(group.folder))}",
+             *body,
+             f"printf '\\n%s\\n' {shlex.quote(after)}", 'exec "${SHELL:-/bin/bash}"', "}",
+             "agentrun_group_window", "exit", ""]
+    create_new(path, "\n".join(lines), 0o700)
     return path
+
+
+def remove_environments(group: Group) -> None:
+    """The environment files a window never read (it did not start)."""
+    try:
+        for path in group.windows.glob("*.env"):
+            path.unlink()
+    except OSError:
+        pass
 
 
 def member_script(group: Group, agent: str, job: str, delay: int, resume_run: Path | None) -> Path:
@@ -121,8 +321,14 @@ def member_script(group: Group, agent: str, job: str, delay: int, resume_run: Pa
     return script(group, agent, body, "このセッションは終わりました。窓を閉じるには exit を入力します。")
 
 
+def moderator_step_name(group: Group) -> str:
+    """The Slurm step name of the group's moderator: `stop` checks it before cancelling the step."""
+    return f"agentrun-group-{group.name}"[:120]
+
+
 def moderator_script(group: Group, job: str) -> Path:
-    body = [f"srun --jobid={job} --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 --job-name=agentrun-group "
+    body = [f"srun --jobid={job} --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 "
+            f"--job-name={shlex.quote(moderator_step_name(group))} "
             f"{shlex.quote(str(TOOL))} moderate {shlex.quote(str(group.folder))} </dev/null"]
     return script(group, "moderator", body, "司会が止まりました。続けるには agentrun group resume を実行します。")
 
@@ -160,7 +366,7 @@ def open_windows(group: Group, job: str, resume: bool) -> str:
     pane = tmux("split-window", "-v", "-P", "-F", "#{pane_id}", "-t", f"{name}:chat", "-l", str(INPUT_LINES),
                 "bash " + shlex.quote(str(input_script(group)))).strip()
     for index, agent in enumerate(group.members):
-        run = group.member_run(agent) if resume else None
+        run = group.resume_run(agent) if resume else None
         # Staggered: each launch stages files and calls Slurm.
         path = member_script(group, agent, job, index * 3, run)
         tmux("new-window", "-d", "-t", f"{name}:", "-n", agent, "bash " + shlex.quote(str(path)))
@@ -201,14 +407,60 @@ def start(members: list[str], lead: str, rounds: int, overlap: str, partition: s
     return attach(name, attach_now)
 
 
-def step_of(run: Path) -> str:
-    """JOB.STEP of a run's session, or "" while it is not known."""
+def step_of(run: Path, job: str = "") -> str:
+    """JOB.STEP of a run's session, or "" while it is not known. The session can write these files
+    (its live/ folder), so with JOB given only a step of that job (the group's) is taken."""
     try:
-        job = (run / "live/slurm_job_id.txt").read_text().strip()
+        found = (run / "live/slurm_job_id.txt").read_text().strip()
         step = (run / "live/slurm_step_id.txt").read_text().strip()
     except OSError:
         return ""
-    return f"{job}.{step}" if job.isdigit() and step.isdigit() else ""
+    if job and found != job:
+        return ""
+    return f"{found}.{step}" if found.isdigit() and step.isdigit() else ""
+
+
+def other_job(run: Path, job: str) -> bool:
+    """The run says it runs in a job other than the group's (its live/ is the session's to write)."""
+    try:
+        found = (run / "live/slurm_job_id.txt").read_text().strip()
+    except OSError:
+        return False
+    return bool(found) and found != job
+
+
+def moderator_step(group: Group) -> str:
+    """The moderator's JOB.STEP, checked against the group's job."""
+    path = group.folder / "moderator.step"
+    try:
+        text = path.read_text().strip() if not path.is_symlink() else ""
+    except OSError:
+        return ""
+    job = str(group.settings().get("job") or "")
+    if re.fullmatch(r"\d+\.\d+", text):
+        return text if not job or text.split(".")[0] == job else ""
+    return ""
+
+
+def step_name(step: str) -> str | None:
+    """The name Slurm gives the running step JOB.STEP, or None when it is not listed (or squeue fails).
+    The step ids come from files a container can write; the name comes from Slurm."""
+    if not re.fullmatch(r"\d+\.\d+", step) or not shutil.which("squeue"):
+        return None
+    result = subprocess.run(["squeue", "-h", "--steps", "-j", step.split(".")[0], "-o", "%i|%j"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        return None
+    for line in result.stdout.splitlines():
+        found, _, name = line.partition("|")
+        if found.strip() == step:
+            return name.strip()
+    return None
+
+
+def session_step_name(run: Path) -> str:
+    """What agentrun names a session's step (srun --job-name, hold.py's dispatch)."""
+    return f"agentrun-{run.name}"[:120]
 
 
 def step_gone(run: Path) -> bool:
@@ -245,20 +497,58 @@ def resume(group: Group, overlap: str, partition: str, yes: bool, attach_now: bo
     if alive:
         raise ValueError(f"このグループのセッションがまだ動いています: {', '.join(alive)}。"
                          "agentrun group stop で止めてから再開してください")
-    missing = [agent for agent in group.members if group.member_run(agent) is None]
+    missing = [agent for agent in group.members if group.resume_run(agent) is None]
     if missing:
         print(f"前の会話がないので、新しく起動します: {', '.join(missing)}")
     job = choose_job(overlap, partition, yes)
+    if is_legacy(group):
+        group = move_legacy(group)
     state = group.state()
     state["absent"] = []
     group.save_state(state)
+    group.retire_runs()
     name = open_windows(group, job, resume=True)
     return attach(name, attach_now)
 
 
+MODERATOR_WAIT = 15  # seconds for the moderator to leave after SIGTERM, before the sessions are stopped
+
+
+def moderator_names(group: Group) -> set[str]:
+    """The step names a moderator of this group has: its own, or (started by v1.0.0, so only for a
+    group still in overseer/groups/) the name every group's moderator had."""
+    return {moderator_step_name(group)} | ({"agentrun-group"} if is_legacy(group) else set())
+
+
+def stop_moderator(group: Group, moderator: str) -> None:
+    """End the moderator before the sessions: stopped while it waits for a model, it leaves the talk
+    active (to be summed up on resume). Ending a session first would make the moderator mark that
+    model absent, run the talk to its end with nobody left, and mark the question answered."""
+    import time
+
+    if not group.moderated():
+        return
+    if not moderator:
+        print("このグループの司会を確かめられなかったので、司会は止めていません（tmux の chat の窓で確かめてください）。")
+        return
+    name = step_name(moderator)
+    if name not in moderator_names(group):
+        print(f"司会のステップ {moderator} は、Slurm 上の名前（{name or 'なし'}）がこのグループの司会のものではないので、"
+              "止めませんでした（tmux の chat の窓で確かめてください）。")
+        return
+    subprocess.run(["scancel", "--signal=TERM", moderator], capture_output=True)
+    deadline = time.monotonic() + MODERATOR_WAIT
+    while time.monotonic() < deadline and group.moderated():
+        time.sleep(0.2)
+    if group.moderated():
+        print("司会がまだ止まっていませんが、セッションを止めます。")
+
+
 def stop(group: Group, yes: bool, wait: float = 120) -> int:
-    """End the group's sessions the way `agentrun hold cancel` does (their step ends and each launcher
-    cleans up in its window), end the moderator's step, then close the tmux session."""
+    """End the group's moderator, then its sessions the way `agentrun hold cancel` does (their step
+    ends and each launcher cleans up in its window), then close the tmux session. What a session's
+    live/ says about its step is checked with Slurm (the step's job and name) before anything is
+    cancelled: the session can write those files."""
     import time
 
     from common_util import live
@@ -266,8 +556,9 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
     hold = hold_module()
     settings = group.settings()
     name = settings.get("tmux", "")
+    job = str(settings.get("job") or "")
     alive = running_members(group)
-    moderator = (group.folder / "moderator.step").read_text().strip() if (group.folder / "moderator.step").exists() else ""
+    moderator = moderator_step(group)
     if not alive and not group.moderated() and not session_alive(name):
         print("このグループは動いていません。")
         return 0
@@ -279,34 +570,56 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
         if answer.strip().lower() not in ("y", "yes"):
             print("止めませんでした。")
             return 0
+    stop_moderator(group, moderator)
     runs = [group.member_run(agent) for agent in alive]
+    if is_legacy(group):
+        # Made by v1.0.0 inside the overseer's workspace: members/*.run may have been rewritten
+        # from a session, so only a run in the overseer's own run folder is stopped.
+        shared = shared_folder()
+        for run in [run for run in runs if not is_overseer_run(run, shared)]:
+            print(f"{run} は監督セッションの run の置き場所の外なので止めませんでした（tmux の窓で確かめてください）")
+            runs.remove(run)
+    targets = []
+    steps = {}
+    for run in runs:
+        if job and other_job(run, job):
+            print(f"{run.name} は、このグループのジョブ {job} の step として動いていないので止めませんでした（tmux の窓で確かめてください）")
+            continue
+        step = step_of(run, job)
+        if step:
+            found = step_name(step)
+            if found is None and step_gone(run):
+                continue  # it has ended; its launcher cleans up
+            if found != session_step_name(run):
+                print(f"{run.name} の step {step} は、Slurm 上の名前（{found or 'なし'}）がこのセッションのものではないので"
+                      "止めませんでした（tmux の窓で確かめてください）")
+                continue
+            steps[run] = step
+        targets.append(run)  # without a step yet, `hold cancel` takes it back from the hold job
     # SIGTERM first: each session ends through its own traps (the overseer's reader service removes its
     # folder in /tmp). A plain scancel of a step kills at once; it is only the fallback.
-    for run in runs:
-        step = step_of(run)
-        if step:
-            subprocess.run(["scancel", "--signal=TERM", step], capture_output=True)
-    if re.fullmatch(r"\d+\.\d+", moderator) and group.moderated():
-        subprocess.run(["scancel", "--signal=TERM", moderator], capture_output=True)
+    for run, step in steps.items():
+        subprocess.run(["scancel", "--signal=TERM", step], capture_output=True)
     gentle = time.monotonic() + 10
-    while time.monotonic() < gentle and any(live(run) and not step_gone(run) for run in runs):
+    while time.monotonic() < gentle and any(live(run) and not step_gone(run) for run in targets):
         time.sleep(1)
-    for run in runs:
+    for run in targets:
         if live(run) and not step_gone(run):
             try:
                 hold.cancel(run)
             except ValueError as error:
                 print(f"止められませんでした: {error}")
     deadline = time.monotonic() + wait
-    while time.monotonic() < deadline and any(live(run) and not step_gone(run) for run in runs):
+    while time.monotonic() < deadline and any(live(run) and not step_gone(run) for run in targets):
         time.sleep(1)
-    while time.monotonic() < deadline and any(live(run) for run in runs):
+    while time.monotonic() < deadline and any(live(run) for run in targets):
         time.sleep(1)  # each launcher saves the conversation and removes its home
-    left = [run.name for run in runs if live(run)]
+    left = [run.name for run in targets if live(run)]
     if left:
         print(f"後片付けが終わっていないセッションがあります: {', '.join(left)}（tmux の窓で確かめてください）")
     if session_alive(name):
         tmux("kill-session", "-t", f"={name}")
         print(f"tmux のセッション {name} を閉じました。")
+    remove_environments(group)
     print("グループを止めました。続けるには agentrun group resume を実行します。")
     return 0

@@ -5,13 +5,27 @@ Handles all agent tool formats:
   - Claude/Codex Bash:      tool_input.command (Antigravity run_command, via worker_hook.py)
   - Claude Read/Edit/Write: tool_input.file_path
   - Codex apply_patch:      tool_input.command (the patch text; only its file headers are checked)
+
+Shell commands are checked twice. First the whole text the v1.0 way (the regular expressions
+below), then command by command (shell_words.py): every line, every part of a pipeline or a
+list, $( ), backquotes and `bash -c`, with env/timeout/nohup/... prefixes and absolute program
+paths seen through, and words with quotes, globs (`.cred*`, `.en[v]`) or brace lists removed
+the way the shell would expand them. What either check refuses is refused. When a quote or
+$( ) is left open, or the line cannot be split, the whole text is also searched for ssh/sudo
+at the start of any line. Like the other guards it prevents mistakes; it is not the isolation
+boundary (the container is).
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
+import posixpath
 import re
 import sys
+
+sys.dont_write_bytecode = True  # no __pycache__ beside the hooks (the folder is shared, often read-only)
+from shell_words import COMMAND_START, commands, name, unclosed, words
 
 # Secret and auth files, matched as paths. Kept to concrete file names so that
 # ordinary words such as "token" (tokenizer, --max-new-tokens) or "secret" are
@@ -23,6 +37,10 @@ SECRET_PATH_RE = re.compile(
     r"|(^|[\s/'\"=:])secrets/|\.bashrc\b|\.workspace_rc\b)",
     re.IGNORECASE,
 )
+# The same files as names, for a glob or a brace list that would expand to one (.cred*, .en[v], .{env,x}).
+SECRET_NAMES = (".env", ".credentials.json", "auth.json", "id_rsa", "id_ed25519", ".bashrc", ".workspace_rc",
+                ".ssh", "secrets")
+GLOB_CHARS = set("*?[")
 DESTROY_RE = re.compile(
     r"rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+[/~]"
     r"|rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+[/~]"
@@ -30,6 +48,13 @@ DESTROY_RE = re.compile(
 )
 # ssh and sudo are forbidden regardless of arguments
 FORBIDDEN_CMD_RE = re.compile(r"(^|[|;&]\s*)\s*(ssh|sudo)\s")
+FORBIDDEN_PROGRAMS = {"ssh", "sudo"}
+# For a line with an open quote or $( ): ssh/sudo at any command start of any line.
+FORBIDDEN_TEXT_RE = re.compile(COMMAND_START + r"(ssh|sudo)(\s|$)", re.MULTILINE)
+# rm -r of these (or of everything in them) is refused even without -f.
+CONTAINER_HOME = "/home/sandbox"
+PROTECTED_DIRS = {"/", "/home", CONTAINER_HOME, "/workspace", "/runs", "/scratch"}
+HOME_WORDS = ("${HOME}", "$HOME", "~")
 
 # Codex apply_patch file headers: "*** Add File: path", "*** Move to: path", ...
 PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
@@ -48,6 +73,98 @@ def _get_targets(payload: dict) -> tuple[str, list[str]]:
     return command, [path] if path else []
 
 
+def _braces(word: str, limit: int = 64) -> list[str]:
+    """The words a brace list expands to: `.{env,x}` -> `.env`, `.x` (bounded)."""
+    out, todo = [], [word]
+    while todo and len(out) < limit:
+        current = todo.pop()
+        match = re.search(r"\{([^{}]*,[^{}]*)\}", current)
+        if not match:
+            out.append(current)
+            continue
+        for part in match.group(1).split(","):
+            todo.append(current[:match.start()] + part + current[match.end():])
+    return out + todo
+
+
+def _glob_names_secret(word: str) -> bool:
+    """A path whose glob part could match a secret file name (`.cred*`, `.en[v]`, `auth*.json`).
+
+    A pattern must start with at least two plain characters and say enough to aim at a secret:
+    a hidden name (`.b*`), three plain characters first (`id_*`, `sec*`) or four in all (`au*.json`).
+    So `*.json`, `a*`, `id*` or `se*` stay allowed."""
+    for part in word.split("/"):
+        if not GLOB_CHARS & set(part):
+            continue
+        prefix = re.split(r"[*?\[]", part, maxsplit=1)[0]
+        plain = re.sub(r"\[[^\]]*\]|[*?]", "", part)
+        if len(prefix) < 2 or not (prefix.startswith(".") or len(prefix) >= 3 or len(plain) >= 4):
+            continue
+        if any(fnmatch.fnmatchcase(secret, part) for secret in SECRET_NAMES):
+            return True
+    return False
+
+
+def is_secret_word(word: str) -> bool:
+    """A shell word (quotes already removed) naming a secret file, a pattern the shell expands to
+    one, or the ssh folder itself (`cd ~/.ssh`). `grep "auth.*"` or `find -name 'id_*'` are text:
+    their * ? [ { are inside quotes, so the shell does not expand them."""
+    if ".ssh" in word.rstrip("/").split("/"):
+        return True
+    if not getattr(word, "expands", False):
+        return bool(SECRET_PATH_RE.search(word))
+    return any(SECRET_PATH_RE.search(each) or _glob_names_secret(each) for each in _braces(word))
+
+
+def _home_target(target: str) -> str:
+    for home in HOME_WORDS:
+        if target == home or target.startswith(home + "/"):
+            return CONTAINER_HOME + target[len(home):]
+    return target
+
+
+def _protected_target(target: str) -> bool:
+    """`/`, `~`, `$HOME`, `/workspace`, `/runs`, ... themselves (or `.../*`), however they are written."""
+    target = _home_target(target)
+    if not target.startswith("/"):
+        return False
+    while True:  # "dir/*", "dir/.*" and "dir/." remove what is in dir
+        stripped = re.sub(r"/(\*|\.\*|\.)$", "", target)
+        if stripped == target:
+            break
+        target = stripped or "/"
+    target = "/" + posixpath.normpath(target).lstrip("/")
+    return target in PROTECTED_DIRS
+
+
+def _destroys(argv: list[str]) -> bool:
+    """mkfs; `rm -r -f` (however the options are written) of a path from / or the home, as
+    DESTROY_RE refuses in the plain text; and `rm -r` of /, the home, /workspace, /runs, ..."""
+    program = name(argv[0])
+    if program.startswith("mkfs"):
+        return True
+    if program != "rm":
+        return False
+    recursive = force = False
+    targets, options = [], True
+    for arg in argv[1:]:
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("--"):
+            recursive = recursive or arg == "--recursive"
+            force = force or arg == "--force"
+        elif options and arg.startswith("-") and arg != "-":
+            recursive = recursive or "r" in arg or "R" in arg
+            force = force or "f" in arg
+        else:
+            targets.append(arg)
+    if not recursive:
+        return False
+    if force and any(_home_target(t).startswith("/") for t in targets):
+        return True
+    return any(_protected_target(t) for t in targets)
+
+
 def main() -> int:
     raw = sys.stdin.read()
     try:
@@ -61,11 +178,20 @@ def main() -> int:
         print(reason, file=sys.stderr)
         return 2
 
-    if cmd and SECRET_PATH_RE.search(cmd):
+    # The line command by command. A line this cannot split is searched as plain text instead.
+    argvs, checked, plain = [], [], False
+    if cmd:
+        try:
+            argvs, checked, plain = commands(cmd), words(cmd), unclosed(cmd)
+        except Exception:  # noqa: BLE001 - fall back to the plain-text search, never let it through
+            plain = True
+
+    if cmd and (SECRET_PATH_RE.search(cmd) or any(is_secret_word(word) for word in checked)):
         return block("Secret and auth files must not be accessed.")
-    if cmd and DESTROY_RE.search(cmd):
+    if cmd and (DESTROY_RE.search(cmd) or any(_destroys(argv) for argv in argvs)):
         return block("Destructive system commands are not allowed.")
-    if cmd and FORBIDDEN_CMD_RE.search(cmd):
+    if cmd and (FORBIDDEN_CMD_RE.search(cmd) or any(name(argv[0]) in FORBIDDEN_PROGRAMS for argv in argvs)
+                or (plain and FORBIDDEN_TEXT_RE.search(cmd))):
         return block("ssh and sudo are not allowed.")
     for path in paths:
         if SECRET_PATH_RE.search(path):

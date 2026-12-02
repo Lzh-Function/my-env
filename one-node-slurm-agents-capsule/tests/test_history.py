@@ -1002,17 +1002,28 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("incomplete final record", self.markdown())
         self.assertEqual(len(result["warnings"]), 1)
 
-    def test_malformed_record_preserves_previous_archive_and_original_history(self):
+    def test_malformed_record_is_left_out_with_a_note_and_the_rest_is_saved(self):
+        # v1.0.1: one broken line in the middle (an interrupted write joined to the next) used to stop
+        # the whole save; now it is left out with a note and the records around it are kept.
         self.codex()
         collector.archive(self.run)
-        original = self.markdown()
         with self.path.open("a") as stream:
             stream.write("INVALID JSON\n")
-        with self.assertRaisesRegex(ValueError, "invalid JSONL"):
-            collector.archive(self.run)
-        self.assertEqual(self.markdown(), original)
-        self.assertIn("INVALID JSON", self.path.read_text())
-        self.assertEqual(self.database_rows()[0][2], original)
+            stream.write(json.dumps(message("assistant", "answer after the broken line")) + "\n")
+        result = collector.archive(self.run)
+        text = self.markdown()
+        self.assertIn("first answer", text)
+        self.assertIn("answer after the broken line", text)
+        self.assertIn("invalid JSONL record(s) omitted", text)
+        self.assertTrue(any("invalid JSONL" in warning for warning in result["warnings"]))
+        self.assertIn("INVALID JSON", self.path.read_text())  # the original stays as it was
+        self.assertIn("answer after the broken line", self.database_rows()[0][2])
+
+    def block_archive(self):
+        """Make the next save fail: a folder where the archive's conversation.md goes."""
+        target = self.history_root / "runs" / collector.archive_key(self.parent, self.data["run_id"]) / "conversation.md"
+        target.mkdir(parents=True)
+        return target
 
     def test_idempotent_export_resume_and_renamed_run(self):
         self.codex()
@@ -1112,12 +1123,12 @@ class HistoryTests(unittest.TestCase):
 
     def test_manual_cli_export_records_failure_and_can_retry(self):
         self.codex()
-        with self.path.open("a") as stream:
-            stream.write("INVALID JSON\n")
+        blocked = self.block_archive()  # v1.0.1: a broken record no longer fails the save
         result = subprocess.run([str(LAUNCHER), "history", self.data["run_id"]], cwd=self.root,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(json.loads((self.run / "live/history_export.json").read_text())["status"], "failed")
+        blocked.rmdir()
         write_jsonl(self.path, [message("assistant", "retry succeeded")])
         result = subprocess.run([str(LAUNCHER), "history", str(self.run)], cwd=self.root,
                                 capture_output=True, text=True, timeout=10)
@@ -1146,16 +1157,16 @@ class HistoryTests(unittest.TestCase):
 
     def test_collector_failure_retains_sources_and_records_retryable_status(self):
         self.codex()
-        with self.path.open("a") as stream:
-            stream.write("INVALID JSON\n")
+        blocked = self.block_archive()  # v1.0.1: a broken record no longer fails the save
         control = collector.control_path(self.parent, self.data["run_id"])
         control.write_text(json.dumps({"origin_host": socket.gethostname(), "job_ref": "123"}))
         with patch.object(collector, "query_active", return_value=False), patch.object(collector.time, "sleep"):
-            with self.assertRaisesRegex(ValueError, "invalid JSONL"):
+            with self.assertRaises(OSError):
                 collector.watch(self.parent, self.data["run_id"])
         self.assertEqual(json.loads(control.read_text())["status"], "failed")
         self.assertEqual(json.loads((self.run / "live/history_export.json").read_text())["status"], "failed")
         self.assertTrue(self.path.exists())
+        blocked.rmdir()
         write_jsonl(self.path, [message("assistant", "collector retry succeeded")])
         with patch.object(collector, "query_active", return_value=False), patch.object(collector.time, "sleep"):
             collector.watch(self.parent, self.data["run_id"])

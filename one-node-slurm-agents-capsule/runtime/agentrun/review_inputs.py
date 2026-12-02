@@ -10,7 +10,7 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
-from review_snapshot import MAX_FILES, safe_file
+from review_snapshot import MAX_FILES, private, safe_file
 from review_snapshot import read_file as read_snapshot_file
 
 MAX_OUTPUT = 128 * 1024
@@ -37,7 +37,9 @@ def server(directory):
         base = safe_file(root / prefix, (root,))
         result = []
         for path in sorted(base.rglob("*") if base.is_dir() else [base]):
-            if path.is_symlink():
+            # Links are not listed, nor names that count as private now (an input captured by an
+            # older version may hold one); read_file refuses both anyway.
+            if path.is_symlink() or private(path.relative_to(root)):
                 continue
             safe_file(path, (root,))
             if path.is_file():

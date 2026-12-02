@@ -213,9 +213,13 @@ write_plan experiment "$6" "$1" "$4" "$GPUS" "$TIME_LIMIT" task "$5" "$PARTITION
                 self.assertEqual(settings.config_source(run).read_bytes(), expected)
                 new = self.root / "restored" / agent
                 settings.restore(run, new)
-                self.assertEqual(
-                    (new / "home" / settings.CONFIG[agent]).read_bytes(), expected
-                )
+                restored = (new / "home" / settings.CONFIG[agent]).read_bytes()
+                if agent in ("claude", "antigravity"):
+                    # The person's settings come back as saved; its guards were intact, so the
+                    # current guards put back change nothing (run_settings.with_guards, v1.0.1).
+                    self.assertEqual(json.loads(restored), json.loads(expected))
+                else:
+                    self.assertEqual(restored, expected)
                 self.assertEqual(
                     settings.config_source(run).stat().st_mode & 0o777, 0o600
                 )

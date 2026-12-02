@@ -64,6 +64,17 @@ def squeue_running(fields):
     return query(["squeue", "--noheader", "--user", str(os.getuid()), "--states=RUNNING", "--format=" + fields])
 
 
+def running_steps():
+    """The user's running Slurm steps, one job.step ID per line (squeue --steps, %i)."""
+    return query(["squeue", "--steps", "--noheader", "--user", str(os.getuid()), "--format=%i"])
+
+
+def queued_jobs():
+    """The user's jobs that are waiting to start or running, one "JOBID|NAME" per line."""
+    return query(["squeue", "--noheader", "--user", str(os.getuid()),
+                  "--states=PENDING,CONFIGURING,RUNNING,SUSPENDED", "--format=%A|%j"])
+
+
 def registry(store):
     """The launch registry: one link per run that received credentials (auth_sync register)."""
     return Path(store).parent / "active-runs"
