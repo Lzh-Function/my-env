@@ -26,7 +26,15 @@ cleanup() {
 trap cleanup EXIT
 "${compose[@]}" build controller 2>&1 | tee "$artifacts/build.log"
 "${compose[@]}" up --detach --wait --wait-timeout 240 2>&1 | tee "$artifacts/startup.log"
-"${compose[@]}" exec -T --user capsule controller \
-    /opt/test-deps/bin/python /opt/cluster-test/test_cluster.py "$@" 2>&1 | tee "$artifacts/tests.log"
-"${compose[@]}" exec -T --user capsule --workdir /shared/capsule controller \
-    /opt/test-deps/bin/python tests/run_parallel.py --jobs 4 2>&1 | tee "$artifacts/unit-tests.log"
+# SLURM_TEST_PARTS: cluster (the tests against Slurm), unit (the Python tests in the image), or
+# both (the default). CLUSTER_TEST_SHARD=I/N runs group I of N of the cluster tests (CI runs the
+# groups as separate jobs, each with its own cluster).
+parts="${SLURM_TEST_PARTS:-cluster unit}"
+case " $parts " in *" cluster "*)
+    "${compose[@]}" exec -T --user capsule -e CLUSTER_TEST_SHARD="${CLUSTER_TEST_SHARD:-}" controller \
+        /opt/test-deps/bin/python /opt/cluster-test/test_cluster.py "$@" 2>&1 | tee "$artifacts/tests.log" ;;
+esac
+case " $parts " in *" unit "*)
+    "${compose[@]}" exec -T --user capsule --workdir /shared/capsule controller \
+        /opt/test-deps/bin/python tests/run_parallel.py --jobs 4 2>&1 | tee "$artifacts/unit-tests.log" ;;
+esac

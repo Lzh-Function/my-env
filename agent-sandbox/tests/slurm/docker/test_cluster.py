@@ -1460,5 +1460,55 @@ class Runner(unittest.TextTestRunner):
     resultclass = ImmediateResult
 
 
+# Seconds each test took on a CI runner (2026-12): CLUSTER_TEST_SHARD splits the tests into groups of
+# about the same length. A test missing here counts as DEFAULT_SECONDS; a stale figure only makes
+# the groups less even, never drops a test.
+SECONDS = {
+    "test_cross_review_every_provider_cli_mcp_and_central_archive": 112,
+    "test_scheduler_timeout_restores_terminal_and_allows_resume_for_every_agent": 75,
+    "test_group_chat_runs_three_overseers_and_a_moderator_in_a_hold_job": 62,
+    "test_all_agents_all_profiles_real_batch_and_required_outputs": 51,
+    "test_hold_job_keeps_sessions_independent_and_runs_batch_inside": 42,
+    "test_agent_download_and_installer_failures_allow_retry": 35,
+    "test_reviewer_timeout_is_reported_and_worker_continues": 23,
+    "test_absent_node_local_ssd_is_not_created_and_run_still_starts": 18,
+    "test_stuck_host_finalizer_is_bounded_and_native_history_can_resume": 16,
+    "test_missing_peer_auth_does_not_prevent_worker_startup": 16,
+    "test_resume_inherits_settings_and_decline_never_submits_a_job": 14,
+    "test_interactive_completion_history_preview_and_resume_every_agent": 12,
+    "test_overseer_reads_other_projects_through_its_service_on_the_compute_node": 12,
+    "test_sessions_cut_off_by_a_hold_job_resume_in_a_new_one_in_tmux": 11,
+    "test_interactive_helpers_leave_terminal_quiet_after_exit": 11,
+}
+DEFAULT_SECONDS = 5
+
+
+def shard(tests, index, count):
+    """The tests of group index (1-based) of count: the longest first, each to the shortest group."""
+    groups = [[] for _ in range(count)]
+    totals = [0] * count
+    for test in sorted(tests, key=lambda t: (-SECONDS.get(t._testMethodName, DEFAULT_SECONDS), t.id())):
+        least = totals.index(min(totals))
+        groups[least].append(test)
+        totals[least] += SECONDS.get(test._testMethodName, DEFAULT_SECONDS)
+    return groups[index - 1], totals[index - 1]
+
+
+def flat(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from flat(item)
+        else:
+            yield item
+
+
 if __name__ == "__main__":
+    wanted = os.environ.get("CLUSTER_TEST_SHARD", "")
+    if wanted and len(sys.argv) == 1:
+        index, count = (int(part) for part in wanted.split("/"))
+        tests, seconds = shard(list(flat(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))),
+                               index, count)
+        print(f"group {index}/{count}: {len(tests)} tests, about {seconds} s", flush=True)
+        result = Runner(verbosity=2).run(unittest.TestSuite(tests))
+        sys.exit(0 if result.wasSuccessful() else 1)
     unittest.main(verbosity=2, testRunner=Runner)
