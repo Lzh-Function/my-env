@@ -1,22 +1,57 @@
 name: Slurm capsule tests
+# Prose-only changes (the manual, the READMEs) do not run the tests.
 on:
   push:
     paths:
       - 'one-node-slurm-agents-capsule/**'
       - 'agent-groupchat/**'
+      - 'agent-procwatch/**'
       - '.github/workflows/slurm-capsule-tests.yml'
+      - '!one-node-slurm-agents-capsule/docs/**'
+      - '!one-node-slurm-agents-capsule/README.md'
+      - '!agent-groupchat/README.md'
+      - '!agent-procwatch/README.md'
   pull_request:
     paths:
       - 'one-node-slurm-agents-capsule/**'
       - 'agent-groupchat/**'
+      - 'agent-procwatch/**'
       - '.github/workflows/slurm-capsule-tests.yml'
+      - '!one-node-slurm-agents-capsule/docs/**'
+      - '!one-node-slurm-agents-capsule/README.md'
+      - '!agent-groupchat/README.md'
+      - '!agent-procwatch/README.md'
   workflow_dispatch:
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   slurm-docker:
+    # Each job builds the image and starts its own pseudo-cluster: the cluster tests run as three
+    # groups of about the same length (CLUSTER_TEST_SHARD, by the seconds in test_cluster.py),
+    # the Python tests in the image as a fourth job.
+    name: slurm-docker (${{ matrix.part }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: cluster 1/3
+            parts: cluster
+            shard: 1/3
+          - part: cluster 2/3
+            parts: cluster
+            shard: 2/3
+          - part: cluster 3/3
+            parts: cluster
+            shard: 3/3
+          - part: unit
+            parts: unit
+            shard: ''
     defaults:
       run:
         working-directory: one-node-slurm-agents-capsule
@@ -32,10 +67,16 @@ jobs:
             echo "previous=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" >> "$GITHUB_OUTPUT"
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Group chat extension tests
-        working-directory: agent-groupchat
-        run: python3 -m unittest discover -s tests -v
-      - name: Real Slurm and Apptainer tests and Python regression tests
+      - name: Group chat and procwatch extension tests
+        if: matrix.parts == 'unit'
+        working-directory: .
+        run: |
+          (cd agent-groupchat && python3 -m unittest discover -s tests -v)
+          (cd agent-procwatch && python3 -m unittest discover -s tests -v)
+      - name: Real Slurm and Apptainer tests or Python regression tests
+        env:
+          SLURM_TEST_PARTS: ${{ matrix.parts }}
+          CLUSTER_TEST_SHARD: ${{ matrix.shard }}
         run: tests/slurm/docker/run.sh
       - name: Capture runner diagnostics
         if: failure()
@@ -51,17 +92,18 @@ jobs:
         env:
           PREVIOUS_USERNS: ${{ steps.userns.outputs.previous }}
         run: sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$PREVIOUS_USERNS"
-      # Preserve tested filenames that upload-artifact rejects as individual paths.
+      # Logs are kept for a failed job only (packing them took two minutes on every run).
+      # The tar keeps tested filenames that upload-artifact rejects as individual paths.
       - name: Package test logs and artifacts
-        if: always()
+        if: failure()
         run: |
           if [ -d .agent-runs ]; then
             tar -czf "$RUNNER_TEMP/slurm-capsule-test-logs.tar.gz" -C .agent-runs -- .
           fi
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: failure()
         with:
-          name: slurm-capsule-test-logs
+          name: slurm-capsule-test-logs-${{ strategy.job-index }}
           path: ${{ runner.temp }}/slurm-capsule-test-logs.tar.gz
           compression-level: 0
           if-no-files-found: warn

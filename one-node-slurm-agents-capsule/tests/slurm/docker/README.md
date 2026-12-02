@@ -36,7 +36,7 @@ tests/slurm/docker/run.sh
 tests/slurm/docker/run.sh ClusterTests.test_cross_review_both_providers_cli_mcp_and_central_archive
 ```
 
-GitHub Actions の `.github/workflows/slurm-capsule-tests.yml` からも同じスクリプトを実行します。ビルド・起動・テストの失敗は、そのまま検査の失敗として扱います。Slurm や Apptainer が起動できなかった場合に、疑似実装へ切り替えて通過させることはありません。
+GitHub Actions の `.github/workflows/slurm-capsule-tests.yml` からも同じスクリプトを実行します。CI では、`SLURM_TEST_PARTS=cluster` と `CLUSTER_TEST_SHARD=1/3`〜`3/3` でクラスタのテストを 3 組に分け、`SLURM_TEST_PARTS=unit` でユニットテストだけを、それぞれ別の仕事（別の疑似クラスタ）で並行に動かします。手元で `tests/slurm/docker/run.sh` をそのまま実行すると、従来どおり全部を順に動かします。ビルド・起動・テストの失敗は、そのまま検査の失敗として扱います。Slurm や Apptainer が起動できなかった場合に、疑似実装へ切り替えて通過させることはありません。
 
 ## 必要な環境
 
