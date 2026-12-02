@@ -1,10 +1,10 @@
 {
   "repository": "https://github.com/coji/natural-japanese",
-  "version": "1.6.4",
-  "ref": "v1.6.4",
-  "commit": "25a8638b780037a2012e2bb3f624a0b1710666fb",
+  "version": "2.0.0",
+  "ref": "v2.0.0",
+  "commit": "1fb57128a2f0d160e61320154226fdc86343ee2a",
   "path": "skills/natural-japanese",
-  "retrieved_on": "2026-10-31",
+  "retrieved_on": "2026-12-02",
   "license": "MIT",
   "local_changes": [
     "Add a capsule integration section to SKILL.md",

@@ -11,9 +11,10 @@ argument-hint: "[write|score] [quick|full|exp(score のみ)] [対象ファイル
 
 疑わしい箇所の検出は `scripts/lint.py` が機械的に行い、直すかどうかはあなたが文脈を見て決める。AI は自分の書き癖に気づきにくいので、検出を機械に任せている。
 
+
 ## Capsule integration
 
-This copy is bundled from [coji/natural-japanese v1.6.4](https://github.com/coji/natural-japanese/tree/25a8638b780037a2012e2bb3f624a0b1710666fb/skills/natural-japanese);
+This copy is bundled from [coji/natural-japanese v2.0.0](https://github.com/coji/natural-japanese/tree/1fb57128a2f0d160e61320154226fdc86343ee2a/skills/natural-japanese);
 the source commit and local changes are recorded in `UPSTREAM.json`. This section
 takes precedence over the command forms below.
 
@@ -82,6 +83,8 @@ sources. Use research-latex for LaTeX compilation and PDF QA.
 - `/natural-japanese [quick|full] <対象>`:書く・直す(既定)。新しく書くのか、既存の文書を直すのかは対象から判断する
 - `/natural-japanese write [quick|full] <お題や素材>`:新しく書く。§1 から順に進める
 - `/natural-japanese score [quick|full|exp] <ファイル>`:診断だけを行い、文書は書き換えない。最初に `references/diagnose.md` を読む。スコアの算出式と出力の形式はそこにだけ書いてある。診断のあとでリライトを提案してよいが、頼まれるまで直さない
+
+論旨(主張と根拠の対応、矛盾、前提)を見てほしいという依頼は、このスキルの範囲ではない。同じリポジトリの `critical-thinking` スキル(`/critical-thinking logic <ファイル>`、`/critical-thinking somosomo <ファイル>`)に渡す。
 
 モードの指定がなければ、上の基準で選ぶ。自然な言葉での依頼も同じように扱う。「〇〇について書いて」は write、「この文章 AI っぽい?」は score にする。
 
@@ -300,7 +303,7 @@ lint が見るのは文の表面だけである。箇条書きの多い議事録
 
 同じ指摘が2回続けて再発するなら、言い換えを重ねても収束しない。文や段落の組み立てごと書き直すか、理由をつけて残す。
 
-収束したら、仕上げに、直した文書を元の文書と並べ、元にない事実・数値・評価・方針が入っていないかを確かめる(冒頭の規則)。新しく書いた文書なら、素材にない事実が入っていないかを確かめる。新しく書いた文書でも、書いたモデル自身が自然だと感じる言い回しで中身をぼかしやすい。「三つの論点が浮かび上がる」のように、名詞を主語にして中身を言わない書き方がそうだ。§3「読み手が何のことか分からない言い回しは、ふだんの言葉に戻す」の見つけ方で、段落ごとに確かめて直す。
+収束したら、仕上げに、直した文書を元の文書と並べ、元にない事実・数値・評価・方針が入っていないかを確かめる(冒頭の規則)。新しく書いた文書なら、素材にない事実が入っていないかを確かめる。新しく書いた文書でも、書いたモデル自身が自然だと感じる言い回しで中身をぼかしやすい。「三つの論点が浮かび上がる」のように、名詞を主語にして中身を言わない書き方がそうだ。§3「読み手が何のことか分からない言い回しは、ふだんの言葉に戻す」の見つけ方で、段落ごとに確かめて直す。この見つけ方は、ユーザーへの報告や返答の文にも当てる。報告は lint にかけないので、手本にした文書の動詞をそのまま名詞にした言い方(「文章の確かめ」「指摘の突き合わせ」)が、ここにだけ残りやすい。名詞が要る場面では、ふだんの漢語(確認・照合)に戻す。
 
 ### 読み手の分野の言葉と照らし合わせる
 
