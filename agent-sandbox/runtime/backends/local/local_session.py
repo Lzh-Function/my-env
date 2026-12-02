@@ -28,6 +28,7 @@ import pty
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -65,16 +66,14 @@ def start_ticks(pid: int) -> str:
 def write_job(run: Path, pid: int, kind: str) -> dict:
     record = {"version": 1, "backend": "local", "kind": kind, "host": socket.gethostname(), "boot_id": boot_id(),
               "pid": pid, "start": start_ticks(pid), "started_at": time.time()}
-    path = run / JOB
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(record) + "\n")
-    os.replace(temporary, path)
+    safe_files().write(run / JOB, json.dumps(record) + "\n", run)
     return record
 
 
 def read_job(run: Path) -> dict | None:
+    # live/ is writable from the container: never through a link, a fifo or a file without end.
     try:
-        value = json.loads((Path(run) / JOB).read_text())
+        value = json.loads(safe_files().read_text(Path(run) / JOB, Path(run), limit=65536))
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) and isinstance(value.get("pid"), int) else None
@@ -98,13 +97,32 @@ def state(run: Path) -> str:
 def mark_ended(run: Path, code: int) -> None:
     record = read_job(run) or {}
     record.update(ended_at=time.time(), exit_code=code)
-    path = run / JOB
     try:
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(record) + "\n")
-        os.replace(temporary, path)
-    except OSError:
+        safe_files().write(run / JOB, json.dumps(record) + "\n", run)
+    except (OSError, ValueError):
         pass
+
+
+def safe_files():
+    """runtime/agentrun/safe_files.py: writes in the run folder that never follow the agent's links."""
+    if str(CORE) not in sys.path:
+        sys.path.insert(0, str(CORE))
+    import safe_files as module
+    return module
+
+
+def run_log(run: Path, name: str):
+    """A file object appending to live/NAME, or DEVNULL when the agent left a link, a folder or
+    a fifo there (opening a fifo for writing would wait for a reader that never comes)."""
+    try:
+        descriptor = os.open(run / "live" / name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+                             | os.O_NONBLOCK, 0o644)
+    except OSError:
+        return subprocess.DEVNULL
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        return subprocess.DEVNULL
+    return os.fdopen(descriptor, "a")
 
 
 def children() -> dict:
@@ -365,38 +383,46 @@ def finish_for_wrapper(run: Path, code: int) -> None:
     """The wrapper was killed before its own cleanup (it ignored SIGTERM until KILL): do that part here,
     as the Slurm side would find the job ended: no home left, the conversation's end recorded, a status."""
     cleanup = CORE / "process-cleanup.sh"
+    files = safe_files()
+    try:
+        files.prepare_run(run)  # links the agent left at the names written below go first
+    except (OSError, ValueError):
+        return
+    log = run_log(run, "home_cleanup.log")
     try:
         subprocess.run(["timeout", "--kill-after=2s", "15s", "bash", "-c", 'source "$1"; _agentrun_cleanup_home "$2"',
-                        "bash", str(cleanup), str(run)], stderr=open(run / "live/home_cleanup.log", "a"), timeout=30)
+                        "bash", str(cleanup), str(run)], stderr=log, timeout=30)
         subprocess.run([sys.executable, str(CORE / "sessions.py"), "finalize", str(run), "--exit-code", str(code)],
                        stderr=subprocess.DEVNULL, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         pass
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()
     status = run / "live/status.json"
     try:
-        current = json.loads(status.read_text())
+        current = json.loads(files.read_text(status, run, limit=65536))
     except (OSError, ValueError):
         current = {}
     if current.get("status") not in ("success", "failed", "cancelled", "timeout"):
-        status.write_text(json.dumps({"status": "cancelled" if code in (137, 143) else "failed",
-                                      "exit_code": str(code)}) + "\n")
-    (run / "live/exit_code.txt").write_text(f"{code}\n")
-    marker = run / "live/session_finished.txt"
-    temporary = marker.with_name(marker.name + ".tmp")
-    temporary.write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
-    os.replace(temporary, marker)
+        files.write(status, json.dumps({"status": "cancelled" if code in (137, 143) else "failed",
+                                        "exit_code": str(code)}) + "\n", run, mode=0o644)
+    files.write(run / "live/exit_code.txt", f"{code}\n", run, mode=0o644)
+    files.write(run / "live/session_finished.txt", time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n", run, mode=0o644)
 
 
 def archive(run: Path) -> bool:
     """Save the conversation like the Slurm collector does when a batch job ends."""
-    log = run / "live/history_export.log"
+    stream = run_log(run, "history_export.log")
     try:
-        with log.open("a") as stream:
-            result = subprocess.run([sys.executable, str(CORE / "history.py"), "export", str(run)],
-                                    stdout=stream, stderr=stream, timeout=600)
+        result = subprocess.run([sys.executable, str(CORE / "history.py"), "export", str(run)],
+                                stdout=stream, stderr=stream, timeout=600)
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+    finally:
+        if stream is not subprocess.DEVNULL:
+            stream.close()
 
 
 # ---------------------------------------------------------------------------

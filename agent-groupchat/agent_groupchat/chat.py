@@ -1,8 +1,12 @@
 """A group's folder: its settings, the chat record, the user's lines waiting to be read, and state.
 
-The folder is in agentrun's shared folder (overseer/groups/<time>/), which the login node and the
-compute nodes see at one path: the input pane on the login node and the moderator on a compute
-node talk only through these files. Standard library only, Python 3.9+.
+The folder is in agentrun's shared folder (groups/<time>/), which the login node and the compute
+nodes see at one path: the input pane on the login node and the moderator on a compute node talk
+only through these files. It is outside the overseer's workspace (overseer/, bound into every
+overseer session as /workspace): the scripts the login node runs, the user's lines and the steps
+`stop` cancels must not be writable from a container. Groups made before that are in
+overseer/groups/ (LEGACY); they are read where they are and moved on resume.
+Standard library only, Python 3.9+.
 """
 
 from __future__ import annotations
@@ -19,12 +23,26 @@ NAMES = {"user": "ユーザー", "claude": "claude", "codex": "codex", "antigrav
 KINDS = ("say", "pass", "conclusion", "note")
 HEARTBEAT = "moderator.alive"
 HEARTBEAT_FRESH = 60  # seconds: a moderator that wrote its heartbeat this recently is running
+GROUPS = "groups"  # in the shared folder
+LEGACY = ("overseer", "groups")  # where groups were before: inside the overseer's workspace
+ROUNDS_MAX = 20
+
+
+def write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    """Write through a new temporary file (never through a link left at its name), then move it over."""
+    temporary = path.with_name(f".tmp-{os.getpid()}-{path.name}")
+    try:
+        temporary.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    os.replace(temporary, path)
 
 
 def write_json(path: Path, value) -> None:
-    temporary = path.with_name(f".tmp-{os.getpid()}-{path.name}")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    write_text(path, json.dumps(value, ensure_ascii=False, indent=1) + "\n")
 
 
 def read_json(path: Path, default=None):
@@ -86,6 +104,10 @@ class Group:
         value = read_json(self.folder / "group.json")
         if not isinstance(value, dict) or not isinstance(value.get("members"), list):
             raise ValueError(f"{self.folder} はグループチャットのフォルダではありません（group.json がありません）")
+        members = value["members"]
+        # The names go into the windows' scripts: only the known models, each once.
+        if not members or any(m not in AGENTS for m in members) or len(set(members)) != len(members):
+            raise ValueError(f"{self.folder / 'group.json'} の参加者が正しくありません: {members!r}")
         return value
 
     def update_settings(self, **changes) -> None:
@@ -98,21 +120,59 @@ class Group:
         return list(self.settings()["members"])
 
     def state(self) -> dict:
-        value = read_json(self.folder / "state.json", {}) or {}
-        value.setdefault("seen", {})
-        value.setdefault("absent", [])
-        value.setdefault("active", False)
+        try:
+            value = read_json(self.folder / "state.json", {})
+        except ValueError:
+            value = {}  # cut short by a crash: start over from the record
+        value = value if isinstance(value, dict) else {}
+        members = self.members
+        if value.get("lead") not in members:
+            value["lead"] = members[0]
+        rounds = value.get("rounds")
+        if not isinstance(rounds, int) or isinstance(rounds, bool) or not 1 <= rounds <= ROUNDS_MAX:
+            value["rounds"] = 5
+        seen = value.get("seen")
+        value["seen"] = {k: v for k, v in seen.items() if k in members and isinstance(v, int)} \
+            if isinstance(seen, dict) else {}
+        absent = value.get("absent")
+        value["absent"] = [a for a in absent if a in members] if isinstance(absent, list) else []
+        value["active"] = value.get("active") is True
+        if not isinstance(value.get("answered", 0), int):
+            value["answered"] = 0
         return value
 
     def save_state(self, value: dict) -> None:
         write_json(self.folder / "state.json", value)
 
-    def member_run(self, agent: str) -> Path | None:
+    def previous_file(self, agent: str) -> Path:
+        return self.folder / "members" / f"{agent}.previous"
+
+    @staticmethod
+    def read_run(path: Path) -> Path | None:
         try:
-            text = self.run_file(agent).read_text(encoding="utf-8").strip()
+            text = path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return None
-        return Path(text) if text else None
+        return Path(text) if text.startswith("/") and "\n" not in text else None
+
+    def member_run(self, agent: str) -> Path | None:
+        """The run the model's current launch reported (none between a resume and its new run)."""
+        return self.read_run(self.run_file(agent))
+
+    def resume_run(self, agent: str) -> Path | None:
+        """The run to continue the model's conversation from: its last run, even when a resume that
+        cleared it never got as far as reporting a new one."""
+        return self.member_run(agent) or self.read_run(self.previous_file(agent))
+
+    def retire_runs(self) -> None:
+        """Before a resume: keep each model's last run as the one to continue from, and clear the
+        current one, so the moderator waits for the new launch instead of reading the ended run."""
+        for agent in self.members:
+            run = self.member_run(agent)
+            if run is not None:
+                write_text(self.previous_file(agent), f"{run}\n")
+            if self.run_file(agent).exists():
+                write_text(self.run_file(agent), "")
 
     # The chat record ----------------------------------------------------------------------
 
@@ -183,8 +243,22 @@ class Group:
             pass
 
 
-def groups_in(parent: Path) -> list[Group]:
-    try:
-        return sorted((Group(p) for p in parent.iterdir() if (p / "group.json").is_file()), key=lambda g: g.name)
-    except FileNotFoundError:
-        return []
+def groups_parent(shared: Path) -> Path:
+    return shared / GROUPS
+
+
+def legacy_parent(shared: Path) -> Path:
+    return shared.joinpath(*LEGACY)
+
+
+def groups_in(*parents: Path) -> list[Group]:
+    """The groups in these folders, oldest first (of two with one name, the one in the first folder first)."""
+    found = []
+    for order, parent in enumerate(parents):
+        try:
+            paths = list(parent.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        found += [(path.name, order, Group(path)) for path in paths
+                  if not path.name.startswith(".") and (path / "group.json").is_file()]
+    return [group for _name, _order, group in sorted(found, key=lambda item: item[:2])]

@@ -35,6 +35,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import safe_files
 import sessions
 
 LINK = "host-link.json"
@@ -52,18 +53,48 @@ def claude_folder(repo: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(repo))
 
 
-def digest(paths: list) -> str:
-    """One digest over files and folders (path names and contents); missing files count too."""
+def collect(source: Path, is_dir: bool, root: Path | None) -> dict | None:
+    """{relative name: (bytes, mtime)} of a part (a file is under ""), or None when it is missing.
+
+    root is the session store when source lies in it: the store's folders are the CLIs' homes in
+    the container, so nothing there is read through a link (a link fails the sync), and links
+    inside a folder part are left out on both sides."""
+    if root is not None and not safe_files.no_links(source.parent, root):
+        raise safe_files.UnsafePath(f"{source} の途中にシンボリックリンクがあるので、同期しません")
+    if source.is_symlink():
+        if root is not None:
+            raise safe_files.UnsafePath(f"{source} がシンボリックリンクなので、同期しません")
+        source = source.resolve()
+    if not source.exists():
+        return None
+    def one(path: Path) -> tuple:
+        data = safe_files.read(path, root) if root is not None else path.read_bytes()
+        return data, path.lstat().st_mtime
+    if not is_dir:
+        return {"": one(source)}
+    files = {}
+    for folder, folders, names in os.walk(source, followlinks=False):
+        folders[:] = sorted(name for name in folders if not os.path.islink(os.path.join(folder, name)))
+        for name in sorted(names):
+            path = Path(folder) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            files[str(path.relative_to(source))] = one(path)
+    return files
+
+
+def digest(paths: list, root: Path | None = None) -> str:
+    """One digest over the parts (names and contents); missing parts count too."""
     total = hashlib.sha256()
     for path in sorted(paths, key=str):
         path = Path(path)
-        items = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
-        for item in items:
-            total.update(str(item.relative_to(path.parent) if path.is_dir() else item.name).encode())
-            try:
-                total.update(item.read_bytes())
-            except OSError:
-                total.update(b"<missing>")
+        try:
+            files = collect(path, path.is_dir() and not path.is_symlink(), root)
+        except (OSError, ValueError):
+            files = {"<unreadable>": (b"", 0)}
+        total.update(path.name.encode() + b"\0")
+        for name, (data, _) in sorted((files or {"<missing>": (b"", 0)}).items()):
+            total.update(name.encode("utf-8", "surrogateescape") + b"\0" + hashlib.sha256(data).digest())
     return total.hexdigest()
 
 
@@ -195,43 +226,44 @@ def conversations(repo: Path, agents=AGENTS) -> list:
 # Copying between the host and a store
 # ---------------------------------------------------------------------------
 
-def rewrite_jsonl(source: Path, target: Path, old: str, new: str) -> None:
-    """Copy a JSON Lines file, changing the recorded working directory (cwd fields) from old to new."""
-    pattern = re.compile(r'("cwd"\s*:\s*)' + re.escape(json.dumps(old)))
-    replacement = lambda match: match.group(1) + json.dumps(new)  # noqa: E731
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    with source.open(encoding="utf-8", errors="surrogateescape") as reader, \
-            temporary.open("w", encoding="utf-8", errors="surrogateescape") as writer:
-        for line in reader:
-            writer.write(pattern.sub(replacement, line))
-    shutil.copystat(source, temporary)
-    os.replace(temporary, target)
+def rewrite_cwd(data: bytes, old: str, new: str) -> bytes:
+    """A JSON Lines file's recorded working directory (cwd fields) changed from old to new."""
+    pattern = re.compile(rb'("cwd"\s*:\s*)' + re.escape(json.dumps(old).encode()))
+    return pattern.sub(lambda match: match.group(1) + json.dumps(new).encode(), data)
 
 
-def copy_part(source: Path, target: Path, is_dir: bool, old: str, new: str) -> None:
-    """Make target a copy of source (with the working directory changed); a missing source removes target."""
-    if not source.exists():
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
-        elif target.exists() or target.is_symlink():
-            target.unlink()
-        return
-    if is_dir:
-        if target.exists():
-            shutil.rmtree(target)
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        shutil.copytree(source, target, symlinks=True)
-        for path in target.rglob("*.jsonl"):
-            rewrite_jsonl(path, path, old, new)
-        return
-    if source.suffix == ".jsonl":
-        rewrite_jsonl(source, target, old, new)
+def remove(target: Path, root: Path | None) -> None:
+    if root is not None and not safe_files.no_links(target.parent, root):
+        raise safe_files.UnsafePath(f"{target} の途中にシンボリックリンクがあるので、同期しません")
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+
+
+def write_file(path: Path, data: bytes, mtime: float, root: Path | None) -> None:
+    if root is not None:
+        safe_files.write(path, data, root)
     else:
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        shutil.copy2(source, temporary)
-        os.replace(temporary, target)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.write_bytes(data)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    os.utime(path, (mtime, mtime), follow_symlinks=False)
+
+
+def copy_part(source: Path, target: Path, is_dir: bool, old: str, new: str, store: Path, to_store: bool) -> None:
+    """Make target a copy of source (with the working directory changed); a missing source removes target.
+    The side in the store is read and written without following links."""
+    files = collect(source, is_dir, None if to_store else store)
+    root = store if to_store else None
+    remove(target, root)
+    for name, (data, mtime) in (files or {}).items():
+        path = target / name if name else target
+        if path.suffix == ".jsonl":
+            data = rewrite_cwd(data, old, new)
+        write_file(path, data, mtime, root)
 
 
 def mapping(link: dict, store: Path) -> list:
@@ -268,33 +300,53 @@ def parts_for(agent: str, repo: Path, ident: str) -> list:
     raise ValueError(f"知らないエージェントです: {agent}")
 
 
+HOST_FOLDERS = (".claude/projects", ".claude/file-history", ".codex/sessions", AGY)
+
+
+def valid_link(value) -> bool:
+    """The parts stay where a conversation of that agent lives: in the host's CLI folders and,
+    in the store, under the same names (never .., never an absolute path)."""
+    if not isinstance(value, dict) or value.get("agent") not in AGENTS or not isinstance(value.get("parts"), list):
+        return False
+    if not isinstance(value.get("id"), str) or not sessions.NATIVE_ID.fullmatch(value["id"]):
+        return False
+    for item in value["parts"]:
+        if not isinstance(item, dict) or not isinstance(item.get("host"), str) or not isinstance(item.get("store"), str):
+            return False
+        host, rel = Path(item["host"]), Path(item["store"])
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts or ".." in host.parts:
+            return False
+        if not any(host.is_relative_to(home() / folder) for folder in HOST_FOLDERS):
+            return False
+        if not any(rel.is_relative_to(folder) for folder in HOST_FOLDERS):
+            return False
+    return True
+
+
 def read_link(store: Path) -> dict | None:
     try:
-        value = json.loads((store / LINK).read_text())
+        value = json.loads(safe_files.read_text(store / LINK, store, limit=1 << 20))
     except (OSError, ValueError):
         return None
-    return value if isinstance(value, dict) and value.get("parts") else None
+    return value if valid_link(value) else None
 
 
 def write_link(store: Path, link: dict) -> None:
-    temporary = store / f".{LINK}.{os.getpid()}.tmp"
-    temporary.write_text(json.dumps(link, ensure_ascii=False, indent=1) + "\n")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, store / LINK)
+    safe_files.write(store / LINK, json.dumps(link, ensure_ascii=False, indent=1) + "\n", store)
 
 
 def take_from_host(link: dict, store: Path) -> None:
     for host, target, is_dir in mapping(link, store):
-        copy_part(host, target, is_dir, link["repo"], WORKSPACE)
+        copy_part(host, target, is_dir, link["repo"], WORKSPACE, store, to_store=True)
 
 
 def give_to_host(link: dict, store: Path) -> None:
     for host, source, is_dir in mapping(link, store):
-        copy_part(source, host, is_dir, WORKSPACE, link["repo"])
+        copy_part(source, host, is_dir, WORKSPACE, link["repo"], store, to_store=False)
 
 
 def mark(link: dict, store: Path) -> None:
-    link.update(host_digest=digest(host_paths(link)), store_digest=digest(store_paths(link, store)),
+    link.update(host_digest=digest(host_paths(link)), store_digest=digest(store_paths(link, store), store),
                 synced_at=time.time())
 
 
@@ -397,7 +449,7 @@ def sync_in(run: Path) -> str:
         return "unlinked"
     if link.get("branched"):
         return "branched"
-    host_now, store_now = digest(host_paths(link)), digest(store_paths(link, store))
+    host_now, store_now = digest(host_paths(link)), digest(store_paths(link, store), store)
     host_moved, store_moved = host_now != link["host_digest"], store_now != link["store_digest"]
     if host_moved and store_moved:
         link["branched"] = True
@@ -419,7 +471,7 @@ def sync_out(run: Path) -> str:
         return "unlinked"
     if link.get("branched"):
         return "branched"
-    host_now, store_now = digest(host_paths(link)), digest(store_paths(link, store))
+    host_now, store_now = digest(host_paths(link)), digest(store_paths(link, store), store)
     if store_now == link["store_digest"]:
         return "unchanged"
     if host_now != link["host_digest"]:

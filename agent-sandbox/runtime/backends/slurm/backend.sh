@@ -245,15 +245,82 @@ backend_run_interactive() {
     local -a SRUN_ARGS
     interactive_srun_args "$mode" "$(basename "$run_dir")"
     note_hold_member "$run_dir"
+    # The script runs only as write_plan wrote it (EXEC_SHA256; runtime/agentrun/lib/run_checked.sh).
     run_interactive_session "$run_dir" "$repo_abs" "srun ${SRUN_ARGS[*]}" \
-        python3 "$ROOT_DIR/runtime/backends/slurm/interactive-runner.py" "$run_dir" srun "${SRUN_ARGS[@]}" bash "$run_dir/apptainer_exec.sh"
+        python3 "$ROOT_DIR/runtime/backends/slurm/interactive-runner.py" "$run_dir" srun "${SRUN_ARGS[@]}" \
+        bash "$ROOT_DIR/runtime/agentrun/lib/run_checked.sh" "$EXEC_SHA256" "$run_dir/apptainer_exec.sh"
 }
 
 # Start a prepared batch run; its conversation is archived when it ends.
+# On a failure it sets SUBMIT_MAY_HAVE_STARTED=1 when the job may be queued all the same (sbatch
+# succeeded and a later step failed, or nobody can tell): the launcher then keeps its credentials.
 backend_submit() {
-    local run_dir="$1"
-    if [ -n "$HOLD_JOB" ]; then history_tool submit "$run_dir" --hold "$HOLD_JOB"
-    else history_tool submit "$run_dir"; fi
+    local run_dir="$1" rc=0 errors
+    errors="$(mktemp)" || errors=/dev/null
+    # history.py prints its own messages; stderr is also kept to recognise a timed-out sbatch.
+    # The hold job signs submit.sbatch only if it is still the text write_plan recorded.
+    if [ -n "$HOLD_JOB" ]; then
+        AGENTRUN_SUBMIT_SHA256="${SUBMIT_SHA256:-}" history_tool submit "$run_dir" --hold "$HOLD_JOB" 2>"$errors" || rc=$?
+    else
+        AGENTRUN_SUBMIT_SHA256="${SUBMIT_SHA256:-}" history_tool submit "$run_dir" 2>"$errors" || rc=$?
+    fi
+    [ "$errors" = /dev/null ] || { cat "$errors" >&2; }
+    if [ "$rc" -ne 0 ] && slurm_submit_may_have_started "$run_dir" "$errors"; then
+        SUBMIT_MAY_HAVE_STARTED=1
+    fi
+    [ "$errors" = /dev/null ] || rm -f "$errors"
+    return "$rc"
+}
+
+# After history.py submit failed: does the run show signs of a job anyway? Only the launcher has
+# written the run folder so far (no container has run), so what is there can be trusted.
+slurm_submit_may_have_started() {
+    local run_dir="$1" errors="$2" physical script listing
+    # The hold queue writes live/hold_job.txt right after its queue entry.
+    [ ! -s "$run_dir/live/hold_job.txt" ] || return 0
+    # The collector's state file is written only once sbatch (or the hold queue) took the run.
+    if python3 - "$ROOT_DIR/runtime/agentrun" "$run_dir" <<'PY' 2>/dev/null
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import history, sessions
+run = Path(sys.argv[2]).resolve()
+sys.exit(0 if history.control_path(run.parent, sessions.manifest(run)["run_id"]).exists() else 1)
+PY
+    then
+        return 0
+    fi
+    # sbatch was stopped while it waited for the controller: the job may have been queued.
+    grep -q 'timed out' "$errors" 2>/dev/null && return 0
+    if [ -n "$HOLD_JOB" ]; then
+        # Queued in the hold job's folder, though live/hold_job.txt could not be written after it?
+        python3 - "$ROOT_DIR/runtime/backends/slurm" "$ROOT_DIR/runtime/agentrun" "$HOLD_JOB" "$run_dir" <<'PY' 2>/dev/null
+import sys
+from pathlib import Path
+sys.path[:0] = sys.argv[1:3]
+import hold
+record = hold.holder(sys.argv[3])
+if record is None:
+    sys.exit(1)
+run = Path(sys.argv[4]).resolve()
+sys.exit(0 if any(item.exists() for item in hold.queue_items(Path(record["workdir"]), run)) else 1)
+PY
+        # 1: not in the queue; anything else (the check itself failed): cannot tell.
+        [ "$?" -ne 1 ]
+        return $?
+    fi
+    # history.py asks for squeue before it runs sbatch: without it, nothing was submitted.
+    command -v squeue >/dev/null 2>&1 || return 1
+    physical="$(cd "$run_dir" 2>/dev/null && pwd -P)" || physical="$run_dir"
+    # A queue that cannot answer cannot say the job is not there.
+    listing="$(squeue --noheader --user "$(id -u)" --states=all --format='%o' 2>/dev/null)" || return 0
+    while IFS= read -r script; do
+        script="${script%"${script##*[![:space:]]}"}"
+        case "$script" in
+            "$run_dir/submit.sbatch"|"$physical/submit.sbatch") return 0 ;;
+        esac
+    done <<< "$listing"
+    return 1
 }
 
 backend_prepared_note() {

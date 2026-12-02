@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -19,7 +20,12 @@ import time
 
 import sessions
 from common_util import local_state, slurm_query  # noqa: F401 - slurm_query: a bounded subprocess helper (tests use it here)
-from history_export import archive_key, atomic_text, export_run, history_root, json_text
+from history_export import archive_key, atomic_text, export_run, history_root, json_text, run_file, write_status
+
+# How long the collector keeps asking a queue that cannot answer (squeue fails, and sacct cannot
+# confirm the end either) before it gives up and records the failure. A run whose completion
+# marker is there is saved at once instead.
+QUERY_FAILURE_LIMIT = 6 * 3600
 
 
 def archive(run):
@@ -64,6 +70,8 @@ def watch(parent, run_id, poll_interval=5):
         except BlockingIOError:
             return
         empty_queries = 0
+        failing_since = None
+        run = None
         while info.get("backend") == "local":
             # A local batch run archives itself when it ends; this only covers a runner that died.
             run = find_run(parent, run_id)
@@ -83,21 +91,60 @@ def watch(parent, run_id, poll_interval=5):
                 # A run in a hold job ends with its step; the hold job keeps running.
                 if info.get("hold") and finished:
                     break
+                failing_since = None
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 empty_queries = 0
                 print(str(error), file=sys.stderr, flush=True)
+                # The queue cannot say (a job gone from squeue where sacct is not available, after a
+                # restart of this host): the clean-up's completion marker is enough to save it.
+                try:
+                    run = find_run(parent, run_id)
+                except (OSError, ValueError):
+                    run = None
+                if run is not None and (run / "live/session_finished.txt").is_file():
+                    print("ジョブの状態を問い合わせられませんが、セッションの終了の記録があるので保存します。",
+                          file=sys.stderr, flush=True)
+                    break
+                failing_since = failing_since or time.monotonic()
+                if time.monotonic() - failing_since >= QUERY_FAILURE_LIMIT:
+                    message = (f"ジョブの状態を {QUERY_FAILURE_LIMIT // 3600} 時間問い合わせられず、終了も確かめられないので"
+                               f"回収をやめました。終わっていれば agentrun history {run_id} で保存できます（最後の誤り: {error}）")
+                    info.update(status="failed", error=message)
+                    atomic_text(control, json_text(info) + "\n")
+                    if run is not None:
+                        write_status(run, {"status": "failed", "archive_host": socket.gethostname(), "error": message})
+                    raise RuntimeError(message) from error
             time.sleep(poll_interval)
+        remove_left_home(run)
         try:
             status = archive(run)
         except Exception as error:
             info.update(status="failed", error=str(error))
             atomic_text(control, json_text(info) + "\n")
-            atomic_text(run / "live/history_export.json", json_text({
-                "status": "failed", "archive_host": socket.gethostname(), "error": str(error)}) + "\n")
+            write_status(run, {"status": "failed", "archive_host": socket.gethostname(), "error": str(error)})
             raise
         info.pop("error", None)
         info.update(status="archived", archive=status)
         atomic_text(control, json_text(info) + "\n")
+
+
+def remove_left_home(run):
+    """A job that ended without its own clean-up (cancelled while it waited, a node failure, a killed
+    runner) leaves the credentials copied into RUN/home on the shared disk: remove them, keeping the
+    CLI settings first as the clean-up does. A run that finished normally has no home left."""
+    if run is None or (run / "live/session_finished.txt").is_file():
+        return
+    home = run / "home"
+    if home.is_symlink():
+        home.unlink()
+        return
+    if not home.is_dir():
+        return
+    subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "run_settings.py"), "capture", str(run)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+    shutil.rmtree(home, ignore_errors=True)
+    if not home.exists():
+        print("ジョブが後始末をせずに終わったので、認証ファイルの入った一時 home を消しました。", file=sys.stderr, flush=True)
 
 
 def submit(run, hold=None):
@@ -134,9 +181,8 @@ def main():
     os.umask(0o077)
     path = args.path.resolve()
     if args.action == "failure":
-        atomic_text(path / "live/history_export.json", json_text({
-            "status": "failed", "archive_host": socket.gethostname(),
-            "error": args.run_id or "Conversation export failed"}) + "\n")
+        write_status(path, {"status": "failed", "archive_host": socket.gethostname(),
+                            "error": args.run_id or "Conversation export failed"})
     elif args.action == "watch":
         if not args.run_id:
             raise ValueError("watch requires the original run ID")
@@ -150,9 +196,9 @@ def main():
             atomic_text(control, json_text({"run_id": data["run_id"], "job_ref": "local", "backend": "local",
                                             "origin_host": socket.gethostname(), "status": "watching"}) + "\n")
         if not control.is_file():
-            hold_file = path / "live/hold_job.txt"
-            hold = hold_file.read_text().strip() if hold_file.is_file() else ""
-            job_ref = (path / "live/slurm_job_id.txt").read_text().strip() or hold
+            # live/ is the agent's to write: read without following links (the IDs are checked below).
+            hold = (run_file(path, "live/hold_job.txt", 4096) or "").strip()
+            job_ref = (run_file(path, "live/slurm_job_id.txt", 4096) or "").strip() or hold
             if not re.fullmatch(r"[0-9]+", job_ref):
                 raise ValueError("No submitted Slurm job ID is available for this run")
             record = {"run_id": data["run_id"], "job_ref": job_ref,
@@ -165,8 +211,7 @@ def main():
         try:
             print(json_text(archive(path)))
         except Exception as error:
-            atomic_text(path / "live/history_export.json", json_text({
-                "status": "failed", "archive_host": socket.gethostname(), "error": str(error)}) + "\n")
+            write_status(path, {"status": "failed", "archive_host": socket.gethostname(), "error": str(error)})
             raise
 
 

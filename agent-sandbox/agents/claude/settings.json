@@ -71,10 +71,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/.claude/hooks/git_worktree_auto_create.py"
-          },
-          {
-            "type": "command",
             "command": "~/.claude/hooks/update_run_status.py"
           },
           {
@@ -121,7 +117,7 @@
         ]
       },
       {
-        "matcher": "Read",
+        "matcher": "Read|Grep|Glob",
         "hooks": [
           {
             "type": "command",

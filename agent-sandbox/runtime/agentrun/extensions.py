@@ -52,6 +52,8 @@ EVENTS = {"PreToolUse", "PostToolUse", "Stop"}
 TOOL_EVENTS = {"PreToolUse", "PostToolUse"}
 RESERVED_ENV = {"PATH", "HOME", "AGENTRUN_DIR", "AGENTRUN_ROLE", "AGENTRUN_AGENT"}
 COMMAND_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+# A folder put on PATH: it is written into the shell line that starts the agent and joined with ":".
+PATH_ITEM = re.compile(r"[A-Za-z0-9._/-]+")
 # agentrun's own commands (main() in the agentrun script; a test keeps the two in step).
 BUILTIN_COMMANDS = {
     "agents", "sync-claude", "sync-codex", "sync-antigravity", "validate", "doctor", "dry-run", "assist",
@@ -126,6 +128,9 @@ def load_manifest(folder) -> dict:
     paths = data.get("path") or []
     if not isinstance(paths, list):
         raise ValueError(f"{file} の path は配列にしてください")
+    for item in paths:
+        if isinstance(item, str) and not PATH_ITEM.fullmatch(item):
+            raise ValueError(f"{file} の path に使えるのは英数字と . _ / - だけです: {item!r}")
     if "prompt" in data:
         raise ValueError(f"{file} の prompt は rules に変わりました（共通ルールに足す文のファイル）")
     rules = data.get("rules")
@@ -181,15 +186,44 @@ def write_registry(folders: list[str]) -> None:
 
 
 def registered(warn=True) -> list[dict]:
-    """Every registered extension that can be used now; the others are named on stderr."""
+    """Every registered extension that can be used now; the others are named on stderr.
+
+    Names are checked when an extension is added, but a manifest can be renamed afterwards: of two
+    extensions with one name (one mount point), only the first registered is used."""
     found = []
     for folder in read_registry():
         try:
-            found.append(load_manifest(folder))
+            extension = load_manifest(folder)
         except ValueError as error:
             if warn:
                 print(f"拡張を使えないので、今回は外して起動します: {error}", file=sys.stderr)
+            continue
+        first = next((e for e in found if e["name"] == extension["name"]), None)
+        if first is not None:
+            if warn:
+                print(f"拡張 {extension['name']} が 2 つ登録されているので、後のもの（{extension['source']}）を"
+                      f"外して起動します（使うのは {first['source']}）", file=sys.stderr)
+            continue
+        found.append(extension)
     return found
+
+
+def checked_snapshot_entry(entry) -> dict:
+    """One extension of RUN/extensions.json, with what the launch script is built from checked again:
+    the run folder is not where these values were checked, and an old run's file was writable from its session."""
+    if not isinstance(entry, dict):
+        raise ValueError("拡張の記録がオブジェクトではありません")
+    name, source, paths = entry.get("name"), entry.get("source"), entry.get("path") or []
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        raise ValueError(f"拡張の名前が正しくありません: {name!r}")
+    if not isinstance(source, str) or not source.startswith("/") or any(c in source for c in ",:\n"):
+        raise ValueError(f"拡張 {name} のフォルダが正しくありません: {source!r}")
+    if not isinstance(paths, list) or not all(isinstance(p, str) and PATH_ITEM.fullmatch(p)
+                                               and ".." not in p.split("/") and not p.startswith("/") for p in paths):
+        raise ValueError(f"拡張 {name} の path が正しくありません: {paths!r}")
+    return dict(entry, path=list(paths), env=strings(entry.get("env"), "env"),
+                env_batch=strings(entry.get("env_batch"), "env_batch"),
+                env_interactive=strings(entry.get("env_interactive"), "env_interactive"))
 
 
 def snapshot(run_dir) -> list[dict]:
@@ -197,7 +231,23 @@ def snapshot(run_dir) -> list[dict]:
         data = json.loads((Path(run_dir) / SNAPSHOT).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
-    return data.get("extensions", []) if isinstance(data, dict) else []
+    except ValueError as error:
+        print(f"{Path(run_dir) / SNAPSHOT} を読めないので、拡張なしで起動します: {error}", file=sys.stderr)
+        return []
+    entries = data.get("extensions", []) if isinstance(data, dict) else []
+    found = []
+    for entry in entries if isinstance(entries, list) else []:
+        try:
+            extension = checked_snapshot_entry(entry)
+        except ValueError as error:
+            print(f"{Path(run_dir) / SNAPSHOT} の拡張を使えないので、外して起動します: {error}", file=sys.stderr)
+            continue
+        if any(e["name"] == extension["name"] for e in found):
+            print(f"{Path(run_dir) / SNAPSHOT} に拡張 {extension['name']} が 2 つあるので、後のものを外します",
+                  file=sys.stderr)
+            continue
+        found.append(extension)
+    return found
 
 
 def mount(extension: dict) -> str:

@@ -188,7 +188,19 @@ class HoldLaunchTests(HoldBase):
         running = self.make_run("20261126_120000_assist_claude", "claude")
         (running / "live/slurm_job_id.txt").write_text(HOLD + "\n")
         (running / "live/slurm_step_id.txt").write_text("5\n")
+        # live/ is the agent's to write: a step Slurm does not list under this run's name is not stopped.
+        self.assertIn("のものではないので、止めません", self.launcher("hold", "cancel", str(running), expected=2).stderr)
+        self.assertFalse(self.scancel_log.exists() and self.scancel_log.read_text())
+        jobs = json.loads(self.jobs.read_text())
+        jobs[HOLD]["steps"] = {"5": f"agentrun-{running.name}", "6": "agentrun-other"}
+        self.set_jobs(jobs)
         self.assertIn("確保ジョブとほかのセッションはそのまま", self.launcher("hold", "cancel", str(running)).stdout)
+        self.assertEqual(self.scancel_log.read_text(), f"{HOLD}.5\n")
+        # A job ID the agent wrote that is not one of the hold jobs is refused before scancel.
+        other = self.make_run("20261126_130000_assist_claude", "claude")
+        (other / "live/slurm_job_id.txt").write_text("999999\n")
+        (other / "live/slurm_step_id.txt").write_text("0\n")
+        self.assertIn("動いている確保ジョブではありません", self.launcher("hold", "cancel", str(other), expected=2).stderr)
         self.assertEqual(self.scancel_log.read_text(), f"{HOLD}.5\n")
 
 
@@ -271,6 +283,11 @@ class HoldResumeTests(HoldBase):
             (folder / sub).mkdir(parents=True)
         (folder / "hold.json").write_text(json.dumps({"job": "6001", "partition": "gpu", "time": "1-00:00:00",
                                                        "submitted_at": time.time() - 3600}))
+        # hold start notes every folder it makes in ~/.agentrun (hold resume trusts only those).
+        known = Path(self.env["HOME"]) / ".agentrun/hold-folders.txt"
+        known.parent.mkdir(parents=True, exist_ok=True)
+        with known.open("a") as stream:
+            stream.write(f"{folder.resolve()}\n")
         return folder
 
     def session(self, folder, name, agent="codex", exit_code="", ended=None, batch=False, repo=None, step="3"):
@@ -318,9 +335,15 @@ class HoldResumeTests(HoldBase):
         self.assertEqual([r.name for r in batched], [batch.name])
         self.assertEqual(hold.window_names([cut, late, cut]),
                          ["second_repo-codex", "other_repo-claude", "second_repo-codex-2"])
-        # Once resumed by `hold resume`, never again.
-        (folder / "resumed.json").write_text(json.dumps({"runs": [str(cut.resolve())]}))
-        self.assertEqual([r.name for r in hold.stranded(folder)[0]], [late.name])
+        # While the window an earlier `hold resume` opened for it is starting, never again;
+        # once its `agentrun resume` returned without a newer run (it failed to start), again.
+        with mock.patch.dict(os.environ, HOME=self.env["HOME"]):
+            state = hold.resume_state(folder)
+            (state / "windows.json").write_text(json.dumps(
+                {str(cut.resolve()): {"opened": time.time(), "mark": "window.exit"}}))
+            self.assertEqual([r.name for r in hold.stranded(folder)[0]], [late.name])
+            (state / "window.exit").write_text("1\n")
+            self.assertEqual(sorted(r.name for r in hold.stranded(folder)[0]), [cut.name, late.name])
         # A hold job from before sessions.json: every session that joined it and did not end with 0.
         (folder / "sessions.json").unlink()
         self.assertIn(early, hold.stranded(folder)[0])
@@ -354,8 +377,9 @@ class HoldResumeTests(HoldBase):
         launcher = fake / "runtime/agentrun/agentrun"
         launcher.parent.mkdir(parents=True)
         record = self.root / "windows.log"
+        # It records what it ran, then stays like a resumed session does.
         launcher.write_text("#!/bin/bash\nprintf '%s|%s|%s|%s|%s\\n' \"$PWD\" \"$*\" \"${_AGENTRUN_RESUME_CONFIRMED:-}\" "
-                            "\"${AGENTRUN_MARK:-}\" \"${SLURM_JOB_ID:-none}\" >> " + shlex.quote(str(record)) + "\n")
+                            "\"${AGENTRUN_MARK:-}\" \"${SLURM_JOB_ID:-none}\" >> " + shlex.quote(str(record)) + "\nsleep 60\n")
         launcher.chmod(0o755)
         sockets = self.root / "tmux"
         sockets.mkdir()

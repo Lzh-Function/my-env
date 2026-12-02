@@ -8,9 +8,20 @@ if [ "${1:-}" = "--apply" ]; then
     APPLY=1
 fi
 
+FAILED=0
+
+# A file of the person's own at the name (a copy, a wrapper) is never replaced; a link is.
 link_file() {
     local source="$1"
     local target="$2"
+    if [ -e "$target" ] && [ ! -L "$target" ]; then
+        printf 'skip %s: リンクではないファイルがあるので置き換えません（移すか消してから、もう一度実行してください）\n' "$target" >&2
+        FAILED=1
+        return 0
+    fi
+    if [ -L "$target" ] && [ "$(readlink -f "$target")" != "$(readlink -f "$source")" ]; then
+        printf 'note: %s は今 %s を指しています。このリポジトリに張り替えます\n' "$target" "$(readlink "$target")"
+    fi
     printf 'ln -sfn %s %s\n' "$source" "$target"
     if [ "$APPLY" -eq 1 ]; then
         mkdir -p "$(dirname "$target")"
@@ -32,6 +43,10 @@ for secrets_file in .env gh.env; do
     fi
 done
 
+if [ "$FAILED" -ne 0 ]; then
+    printf 'install stopped: 置き換えなかったファイルがあります（上の skip を見てください）\n' >&2
+    exit 1
+fi
 if [ "$APPLY" -eq 1 ]; then
     printf 'install complete\n'
     printf 'enable Bash completion in the current shell: source %q\n' "$ROOT_DIR/runtime/agentrun/agentrun.bash"

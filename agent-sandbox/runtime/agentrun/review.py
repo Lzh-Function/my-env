@@ -27,6 +27,7 @@ from review_snapshot import (
     compare_snapshots,
     current,
     digest,
+    file_digest,
     git,
     plan_supplement,
     write_supplement,
@@ -49,6 +50,12 @@ RECOVERY = {
     "provider_failed": "一時的な失敗の可能性があります。review_retryで同じラウンドを再試行してください。",
     "input_reader_unavailable": "入力の読み取り準備に失敗しました。review_retryで同じラウンドを再試行してください。",
 }
+# Files a worker includes in its replies to one round, all replies together (the snapshot itself is
+# bounded separately when it is captured).
+SUPPLEMENT_LIMIT = 32 * 1024 * 1024
+# Characters JSON leaves unescaped that line-splitting readers (str.splitlines, JavaScript) treat
+# as line ends; events.jsonl keeps one event per line for them too.
+LINE_BREAKS = {"\u2028": "\\u2028", "\u2029": "\\u2029", "\x85": "\\u0085"}
 MODEL_SOURCES = ("user", "agent")
 MODEL_CACHE_SECONDS = 600
 MODEL_NOTES = {
@@ -267,6 +274,21 @@ def load(path):
     return json.loads(Path(path).read_text())
 
 
+def json_line(value):
+    """One JSON document on one line, whatever its strings contain."""
+    line = json.dumps(value, ensure_ascii=False)
+    for character, escaped in LINE_BREAKS.items():
+        line = line.replace(character, escaped)
+    return line
+
+
+def read_events(path):
+    """events.jsonl records; only "\\n" ends a record (older files may hold U+2028 unescaped)."""
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
+
+
 class Reviews:
     def __init__(self, config):
         self.config = config
@@ -286,9 +308,14 @@ class Reviews:
         )
         self.root = self.run / "reviews"
         self.root.mkdir(parents=True, exist_ok=True)
-        cleanup_recorded_processes(self.root)
+        try:
+            cleanup_recorded_processes(self.root)
+        except Exception as error:  # noqa: BLE001 -- a bad record must not stop the session
+            self.note(f"記録された監査プロセスの後始末を途中でやめました: {error}")
         self.lock = threading.RLock()
         self.local = threading.local()  # per-request memo of input checks (inputs_current)
+        # Hashes of unchanged files are reused across requests (see review_snapshot.file_digest).
+        self.digests = {}
         self.changed = threading.Condition(self.lock)
         self.rounds, self.threads, self.requests, self.jobs, self.peers = (
             {},
@@ -302,13 +329,26 @@ class Reviews:
         self.model_cache = {}
         self.model_locks = {provider: threading.Lock() for provider in PROVIDERS}
         # Threads keep their rounds in reviews/<thread>/<round>; older runs used flat directories.
+        # /runs/reviews is writable by the agent and may hold records of older formats: a record
+        # that cannot be read is left in place, named in live/review_service.log and skipped, so
+        # one bad file never keeps the session (or the review service) from starting.
         for path in [*(self.root / "threads").glob("*/state.json"), *self.root.glob("thread-*/thread.json")]:
-            state = load(path)
+            state = self.record(path, "review_thread_id")
+            if state is None:
+                continue
             for key in ("max_rounds", "deadline", "consumed_rounds"):
                 state.pop(key, None)
             self.threads[state["review_thread_id"]] = state
         for path in [*self.root.glob("review-*/state.json"), *self.root.glob("thread-*/review-*/state.json")]:
-            state = load(path)
+            state = self.record(path, "review_id", "review_thread_id", "status")
+            if state is None:
+                continue
+            if state["review_thread_id"] not in self.threads:
+                self.note(f"監査の記録を読み飛ばしました（スレッド {state['review_thread_id']} の記録がありません）: {path}")
+                continue
+            if any(key in state and not isinstance(state[key], str) for key in ("directory", "input_dir")):
+                self.note(f"監査の記録を読み飛ばしました（形が正しくありません）: {path}")
+                continue
             state.pop("reply_deadline", None)
             state.pop("budget_consumed", None)
             self.rounds[state["review_id"]] = state
@@ -319,17 +359,50 @@ class Reviews:
                     verdict=None,
                     error_kind="runtime_stopped",
                 )
-                with self.lock:
-                    self.event(state, "failed", payload={"error": state["error"]})
+                try:
+                    with self.lock:
+                        self.event(state, "failed", payload={"error": state["error"]})
+                except OSError as error:
+                    self.note(f"中断された監査の記録を更新できませんでした: {path}: {error}")
         request_path = self.root / "requests.json"
         if request_path.exists():
-            self.requests = load(request_path)
+            requests = self.record(request_path)
+            if requests is not None and all(isinstance(value, dict) for value in requests.values()):
+                self.requests = requests
+            elif requests is not None:
+                self.note(f"監査の記録を読み飛ばしました（形が正しくありません）: {request_path}")
             for request in self.requests.values():
                 result = request.get("result")
                 if isinstance(result, dict):
                     for key in ("remaining_rounds", "remaining_exchanges"):
                         if key in result:
                             result[key] = None
+
+    def note(self, message):
+        """One line for live/review_service.log (also the service's own log); never fails."""
+        try:
+            log = self.run / "live/review_service.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(time.strftime("%Y-%m-%dT%H:%M:%S%z ") + "review: " + message + "\n")
+        except OSError:
+            pass
+
+    def record(self, path, *keys):
+        """A JSON object from reviews/, or None (with a note) when it is unreadable or malformed.
+
+        keys must be present as non-empty strings.
+        """
+        try:
+            value = load(path)
+        except (OSError, ValueError) as error:
+            self.note(f"監査の記録を読めないため読み飛ばしました: {path}: {error}")
+            return None
+        if not isinstance(value, dict) or any(not isinstance(value.get(key), str) or not value[key]
+                                              for key in keys):
+            self.note(f"監査の記録を読み飛ばしました（形が正しくありません）: {path}")
+            return None
+        return value
 
     def round_dir(self, state):
         return self.root / state.get("directory", state["review_id"])
@@ -360,7 +433,7 @@ class Reviews:
         )
         self.changed.notify_all()
 
-    def public(self, state):
+    def public(self, state, check=True):
         result = {
             key: state.get(key)
             for key in (
@@ -393,8 +466,17 @@ class Reviews:
             remaining_rounds=None,
             remaining_exchanges=None,
         )
-        result["applicability"] = self.applicability(state)
+        if check:
+            result["applicability"] = self.applicability(state)
         return result
+
+    @staticmethod
+    def frozen(state):
+        """A copy of what applicability() reads, safe to check while other threads go on."""
+        copy = dict(state)
+        copy["supplements"] = list(state.get("supplements", []))
+        copy["context_files"] = dict(state.get("context_files", {}))
+        return copy
 
     def applicability(self, state):
         if "manifest" not in state or state["status"] in (
@@ -424,7 +506,8 @@ class Reviews:
 
     def check_inputs(self, state):
         roots = (self.repo, self.run / "artifacts", self.run / "reviews")
-        if not current(state["manifest"], roots) or not current({"files": state.get("supplements", [])}, roots):
+        if (not current(state["manifest"], roots, self.digests)
+                or not current({"files": state.get("supplements", [])}, roots, self.digests)):
             return False
         directory = self.input_dir(state)
         expected = [(entry["path"], entry["sha256"])
@@ -433,7 +516,7 @@ class Reviews:
         expected.append(("diff.patch", state["manifest"]["patch_sha256"]))
         for name, sha256 in expected:
             try:
-                if digest((directory / name).read_bytes()) != sha256:
+                if file_digest(directory / name, cache=self.digests) != sha256:
                     return False
             except OSError:
                 return False
@@ -470,7 +553,7 @@ class Reviews:
         directory = self.round_dir(state)
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "events.jsonl").open("a") as stream:
-            stream.write(json.dumps(value, ensure_ascii=False) + "\n")
+            stream.write(json_line(value) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
         with (directory / "conversation.md").open("a") as stream:
@@ -510,35 +593,11 @@ class Reviews:
         if action == "models":
             # Listing may install the reviewer CLI, so it runs outside the state lock.
             return self.models(params)
+        if action in ("status", "events"):
+            return self.observe(action, params)
         with self.lock:
             if self.closed:
                 raise ValueError("Review runtime is closing")
-            if action in ("status", "events"):
-                state = self.get(params["review_id"])
-                if action == "status":
-                    return self.public(state)
-                cursor = int(params.get("after", 0))
-                deadline = time.monotonic() + min(
-                    20, max(0, float(params.get("wait_seconds", 0)))
-                )
-                while state.get("sequence", 0) <= cursor and state[
-                    "status"
-                ] not in TERMINAL | {"waiting_reply"}:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self.changed.wait(remaining)
-                self.local.inputs = {}  # files may have changed during the wait
-                path = self.round_dir(state) / "events.jsonl"
-                records = (
-                    [json.loads(line) for line in path.read_text().splitlines()]
-                    if path.exists()
-                    else []
-                )
-                return dict(
-                    self.public(state),
-                    events=[r for r in records if r["sequence"] > cursor],
-                )
             if action not in ("run", "reply", "recheck", "retry", "cancel", "extend"):
                 raise ValueError("Unknown review operation")
             if action == "reply":
@@ -640,11 +699,26 @@ class Reviews:
                         raise ValueError(self.not_finished(old))
                     response = response_defaults(params.get("response", {}))
                     validate(response, RESPONSE_SCHEMA, "response")
-                    findings = old.get("result", {}).get("findings", [])
+                    # A failed or cancelled round has no result: its findings are those of the last
+                    # round that has one, and they stay open until a reviewer dispositions them.
+                    source = self.result_round(old["review_id"])
+                    findings = source["result"].get("findings", []) if source else []
+                    expected = {f["finding_id"] for f in findings}
+                    earlier = old.get("prior_response")
+                    if (not response["responses"] and findings and source is not old
+                            and isinstance(earlier, dict) and isinstance(earlier.get("responses"), list)
+                            and len(earlier["responses"]) == len(findings)
+                            and {r.get("finding_id") for r in earlier["responses"]
+                                 if isinstance(r, dict)} == expected):
+                        # The responses given when the failed round was started still apply.
+                        response = earlier
                     if len(response["responses"]) != len(findings) or {
                         r["finding_id"] for r in response["responses"]
-                    } != {f["finding_id"] for f in findings}:
-                        raise ValueError("Respond once to each finding of this round (the findings in its result): expected "
+                    } != expected:
+                        where = ("this round (the findings in its result)" if source is old else
+                                 "the latest round with a result, " + source["review_id"]
+                                 + " (this round ended without one)" if source else "this round")
+                        raise ValueError("Respond once to each finding of " + where + ": expected "
                                          + json.dumps([f["finding_id"] for f in findings]) + ", got "
                                          + json.dumps([r["finding_id"] for r in response["responses"]]))
                     result = self.start(
@@ -724,11 +798,13 @@ class Reviews:
                         raise ValueError("Answer evidence must name files in this review's snapshot (or in this "
                                          "reply's include): unknown " + json.dumps(unknown) + "; for example "
                                          + json.dumps(sorted(allowed)[:5]))
-                    total = sum(e.get("size", 0) for e in state["manifest"]["files"] + combined)
-                    if total > 32 * 1024 * 1024:
+                    # Only the files added by replies count: the snapshot was bounded when captured.
+                    total = sum(e.get("size", 0) for e in combined)
+                    if total > SUPPLEMENT_LIMIT:
                         biggest = sorted(additions, key=lambda e: -e["size"])[:3]
-                        raise ValueError(f"Total evidence would be {total // 1024} KiB, over the 32768 KiB limit "
-                                         "(the snapshot counts too); largest included: "
+                        raise ValueError(f"Files included by this round's replies would total {total // 1024} KiB, "
+                                         f"over the {SUPPLEMENT_LIMIT // 1024} KiB limit (earlier replies count "
+                                         "too); largest included now: "
                                          + ", ".join(f"{e['original']} ({e['size'] // 1024} KiB)" for e in biggest))
                     write_supplement(planned, self.input_dir(state))
                     state["supplements"] = combined
@@ -771,6 +847,55 @@ class Reviews:
             self.requests[ident] = {"fingerprint": fingerprint, "result": result}
             atomic_json(self.root / "requests.json", self.requests)
             return result
+
+    def observe(self, action, params):
+        """status and events. The inputs are checked (Git, hashes) after the state lock is released,
+        so a large snapshot never holds up the reviewer's thread or the other requests."""
+        with self.lock:
+            if self.closed:
+                raise ValueError("Review runtime is closing")
+            state = self.get(params["review_id"])
+            records = None
+            if action == "events":
+                cursor = int(params.get("after", 0))
+                deadline = time.monotonic() + min(
+                    20, max(0, float(params.get("wait_seconds", 0)))
+                )
+                while state.get("sequence", 0) <= cursor and state[
+                    "status"
+                ] not in TERMINAL | {"waiting_reply"}:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.changed.wait(remaining)
+                self.local.inputs = {}  # files may have changed during the wait
+                records = read_events(self.round_dir(state) / "events.jsonl")
+            result = self.public(state, check=False)
+            frozen = self.frozen(state)
+        result["applicability"] = self.applicability(frozen)
+        if records is not None:
+            result["events"] = [r for r in records if r["sequence"] > cursor]
+        return result
+
+    def result_round(self, ident):
+        """The round ident, or the nearest one before it in its thread, that has a review result.
+
+        A round that failed or was cancelled has none; its findings are still those of the last
+        round that produced a result, and they must still be answered and dispositioned."""
+        seen = set()
+        while ident and ident not in seen:
+            seen.add(ident)
+            state = self.rounds.get(ident)
+            if state is None:
+                return None
+            if isinstance(state.get("result"), dict):
+                return state
+            ident = state.get("previous")
+        return None
+
+    def prior_findings(self, state):
+        source = self.result_round(state["previous"]) if state.get("previous") else None
+        return source["result"].get("findings", []) if source else []
 
     def get(self, ident):
         if ident not in self.rounds:
@@ -1069,9 +1194,13 @@ class Reviews:
                     )
                 except (ProviderError, ValueError, OSError) as error:
                     # A conversation that can no longer be resumed (removed, too long, or from an
-                    # older layout) is replaced by a new one instead of failing the round.
-                    if not resumed or getattr(error, "kind", None) in ("authentication", "rate_limit",
-                                                                       "invalid_model"):
+                    # older layout) is replaced by a new one instead of failing the round. A time
+                    # limit, a cancellation or oversized output is not about the conversation:
+                    # running it again would only double the time it takes to fail.
+                    if (not resumed or isinstance(error, (TimeoutError, InterruptedError))
+                            or str(error) == "Reviewer output exceeds size limit"
+                            or getattr(error, "kind", None) in ("authentication", "rate_limit",
+                                                                "invalid_model")):
                         raise
                     resumed = False
                     with self.lock:
@@ -1259,8 +1388,12 @@ class Reviews:
         context = {"manifest.json": digest((directory / "manifest.json").read_bytes())}
         if state["previous"]:
             old = self.rounds[state["previous"]]
+            source = self.result_round(old["review_id"])
             prior = {
-                "result": old.get("result"),
+                # After a failed or cancelled round, the result (and the findings still to be
+                # dispositioned) are those of the last round that has one.
+                "result": source.get("result") if source else None,
+                "result_review_id": source["review_id"] if source else None,
                 "response": state.get("prior_response"),
                 "error": old.get("error"),
                 "target_id": old.get("target_id"),
@@ -1277,6 +1410,7 @@ class Reviews:
                     manifest,
                     self.input_dir(old),
                     directory,
+                    cancelled,
                 )
             for path in (directory / "prior").iterdir():
                 context["prior/" + path.name] = digest(path.read_bytes())
@@ -1341,6 +1475,11 @@ class Reviews:
                 "Use relative paths such as manifest.json, diff.patch and source/code.py. "
                 "When shell_sandbox_available=false do not try shell commands; continue using these MCP tools. "
             )
+        if context["previous_diff"]:
+            policy += (
+                "prior/changes.json lists every file changed since the previous round; an entry with "
+                "diff_omitted has no line diff in prior/changes.patch, so read its after_path in full. "
+            )
         if state.get("session_id"):
             policy += (
                 "This conversation continues your earlier review work. The input directory now holds a new "
@@ -1352,9 +1491,7 @@ class Reviews:
         return policy + "\n" + json.dumps(context, ensure_ascii=False)
 
     def prior_ids(self, state):
-        if not state["previous"]:
-            return []
-        return [f["finding_id"] for f in self.rounds[state["previous"]].get("result", {}).get("findings", [])]
+        return [f["finding_id"] for f in self.prior_findings(state)]
 
     def record_context(self, state, name):
         path = self.input_dir(state) / name
@@ -1447,11 +1584,7 @@ class Reviews:
         else:
             if result["questions"] or result["verdict"] == "none":
                 raise ValueError("Invalid review verdict")
-            previous = (
-                self.rounds[state["previous"]].get("result", {}).get("findings", [])
-                if state["previous"]
-                else []
-            )
+            previous = self.prior_findings(state)
             dispositions = result["prior_dispositions"]
             if {f["finding_id"] for f in previous} != {
                 d["finding_id"] for d in dispositions
@@ -1588,8 +1721,10 @@ class Handler(socketserver.StreamRequestHandler):
 def serve(config, endpoint, ready=None):
     endpoint = Path(endpoint)
     endpoint.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The socket appears only once the state has loaded: its existence is the launcher's
+    # readiness check, so a configuration Reviews rejects must not leave one behind.
+    reviews = Reviews(config)
     with Server(str(endpoint), Handler) as server:
-        reviews = Reviews(config)
         os.chmod(endpoint, 0o600)
         server.reviews = reviews
         server.timeout = 0.2

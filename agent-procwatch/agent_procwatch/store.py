@@ -8,6 +8,8 @@ from its log.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -56,6 +58,32 @@ def write(record: dict) -> None:
     temporary = path.with_name(f".{path.name}.{os.getpid()}")
     temporary.write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     temporary.replace(path)
+
+
+@contextlib.contextmanager
+def names_locked():
+    """Held while a name is checked and taken (`start`, `run`): two launches at once never share a record."""
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / ".names.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def create(record: dict) -> bool:
+    """Write a new record; False when the name already has one."""
+    path = record_path(record["name"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=False, indent=1) + "\n")
+    return True
 
 
 def update(name: str, **fields) -> dict:

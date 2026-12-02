@@ -65,6 +65,17 @@ def squeue_running(fields):
     return backend.module("slurm", "slurm_util").squeue_running(fields)
 
 
+def running_steps():
+    """job.step IDs of the user's running Slurm steps, from the Slurm backend (slurm_util.running_steps).
+
+    LookupError while that backend does not provide the query: callers then fall back to the job."""
+    import backend
+    helper = getattr(backend.module("slurm", "slurm_util"), "running_steps", None)
+    if helper is None:
+        raise LookupError("Slurm backend has no running_steps")
+    return helper()
+
+
 def registry(store):
     """The launch registry: one link per run that received credentials (auth_sync register)."""
     return Path(store).parent / "active-runs"

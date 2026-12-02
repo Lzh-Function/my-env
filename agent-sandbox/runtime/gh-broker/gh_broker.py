@@ -26,6 +26,8 @@ Guards:
   controlled git config is ever read), with prompts/browser/editor disabled.
 - The token is redacted from gh responses and logs; --comment values
   are not logged.
+- Arguments with NUL or other control characters (tab and newline aside) are
+  refused; any failure while running gh still gets an answer and a log line.
 """
 
 from __future__ import annotations
@@ -59,6 +61,9 @@ BRANCH_RE = re.compile(r"^(?!-)[A-Za-z0-9._/+@-]+$")
 BOOLEAN_FLAGS = {"--draft", "--delete-branch"}
 # Logged as <n chars> instead of the value.
 UNLOGGED_FLAGS = {"--comment", "--title"}
+# NUL cannot be passed to a program at all; the others only garble logs and terminals.
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+LOG_ESCAPES = {code: f"\\x{code:02x}" for code in [*range(0x20), 0x7f]}
 
 
 def log(message: str) -> None:
@@ -76,7 +81,7 @@ def pinned_repos() -> list[str]:
 
 
 def check_repo(value: str) -> str | None:
-    if not REPO_RE.match(value):
+    if not REPO_RE.fullmatch(value):  # fullmatch: "$" alone would let "owner/name\n" through
         return f"repository must be OWNER/NAME: {value}"
     pinned = pinned_repos()
     if pinned and value.lower() not in (r.lower() for r in pinned):
@@ -90,13 +95,13 @@ def check_flag_value(flag: str, value: str) -> str | None:
     if flag == "--repo":
         return check_repo(value)
     if flag in ("--head", "--base"):
-        return None if BRANCH_RE.match(value) else f"{flag} must be a branch name: {value}"
+        return None if BRANCH_RE.fullmatch(value) else f"{flag} must be a branch name: {value!r}"
     if flag == "--state":
         return None if value in ("open", "closed", "merged", "all") else f"--state must be open, closed, merged or all: {value}"
     if flag == "--limit":
-        return None if value.isdigit() else f"--limit must be a number: {value}"
+        return None if re.fullmatch(r"[0-9]+", value) else f"--limit must be a number: {value!r}"
     if flag == "--json":
-        return None if re.match(r"^[A-Za-z]+(,[A-Za-z]+)*$", value) else f"--json must be comma-separated field names: {value}"
+        return None if re.fullmatch(r"[A-Za-z]+(,[A-Za-z]+)*", value) else f"--json must be comma-separated field names: {value!r}"
     return None
 
 
@@ -131,9 +136,9 @@ def load_allowlist() -> list[Rule]:
 
 def check_positional(rule: Rule, value: str) -> str | None:
     kinds = (rule.positional or "").split("|")
-    if "number" in kinds and NUMBER_RE.match(value):
+    if "number" in kinds and NUMBER_RE.fullmatch(value):
         return None
-    if "branch" in kinds and BRANCH_RE.match(value) and not value.isdigit():
+    if "branch" in kinds and BRANCH_RE.fullmatch(value) and not value.isdigit():
         return None
     if "repo" in kinds:
         return check_repo(value)
@@ -144,6 +149,10 @@ def check_argv(argv: list[str], rules: list[Rule]) -> str | None:
     """Return a rejection reason, or None when the command may run."""
     if not argv:
         return "no gh subcommand given"
+    for number, arg in enumerate(argv, 1):
+        if CONTROL_RE.search(arg):
+            # Only its position: the value may be a --title or --comment, which is never logged.
+            return f"arguments may not contain control characters (argument {number})"
     rule = max((r for r in rules if argv[: len(r.words)] == r.words),
                key=lambda r: len(r.words), default=None)
     if rule is None:
@@ -204,7 +213,8 @@ def loggable(argv: list[str]) -> str:
                 hide_next = True
             continue
         out.append(arg)
-    return shlex.join(out)
+    # A control character or a newline left in an argument would break the log line.
+    return shlex.join(out).translate(LOG_ESCAPES)
 
 
 def run_gh(argv: list[str], stdin: bytes, repo: str | None) -> tuple[bytes, bytes, int]:
@@ -241,6 +251,8 @@ def run_gh(argv: list[str], stdin: bytes, repo: str | None) -> tuple[bytes, byte
             return b"", b"gh broker: command timed out\n", 124
         except FileNotFoundError:
             return b"", b"gh broker: gh is not installed in the image (rebuild base-system.sif)\n", 127
+        except (ValueError, OSError) as exc:  # e.g. an argument or GH_REPO the OS cannot pass on
+            return b"", f"gh broker: could not run gh: {type(exc).__name__}\n".encode(), 1
         # GNU timeout can itself be killed by --kill-after. Python represents
         # that as -SIGKILL; socket clients need the shell-compatible exit code.
         code = 128 - proc.returncode if proc.returncode < 0 else proc.returncode
@@ -278,11 +290,18 @@ class Handler(socketserver.StreamRequestHandler):
                 reason = check_repo(repo)
         if not reason and not repo and len(pinned) == 1:
             repo = pinned[0]
+        if not reason and repo and CONTROL_RE.search(repo):
+            reason = f"repository must be OWNER/NAME: {repo[:40]!r}"
         if reason:
             log(f"denied gh {loggable(argv)}: {reason}")
             self.reply(b"", f"gh broker: {reason}\n".encode(), 1)
             return
-        out, err, code = run_gh(argv, stdin, repo)
+        try:
+            out, err, code = run_gh(argv, stdin, repo)
+        except Exception as exc:  # noqa: BLE001 - the client always gets an answer, the log a line
+            log(f"failed gh {loggable(argv)} (repo={repo}): {type(exc).__name__}: {exc}")
+            self.reply(b"", f"gh broker: could not run gh: {type(exc).__name__}\n".encode(), 1)
+            return
         log(f"ran gh {loggable(argv)} (repo={repo}) -> {code}")
         self.reply(out, err, code)
 

@@ -9,6 +9,7 @@ Subcommands: doctor, ingest, find, show, layouts, build, check, render.
 import argparse
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import zipfile
 
 from lxml import etree
 import ooxml
@@ -70,6 +72,34 @@ def read_json(path, default=None):
         return json.loads(Path(path).read_text())
     except FileNotFoundError:
         return default
+
+
+# PowerPoint templates (.potx) differ from decks only in the main part's content type, which
+# python-pptx refuses to open.
+TEMPLATE_MAIN = b"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
+PRESENTATION_MAIN = b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+
+
+def as_presentation(path):
+    """Return the package bytes with a .potx main part retyped as a deck, or None if it already is one."""
+    with zipfile.ZipFile(path) as source:
+        types = source.read("[Content_Types].xml")
+        if TEMPLATE_MAIN not in types:
+            return None
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                data = source.read(item.filename)
+                if item.filename == "[Content_Types].xml":
+                    data = data.replace(TEMPLATE_MAIN, PRESENTATION_MAIN)
+                target.writestr(item, data)
+    return buffer.getvalue()
+
+
+def open_template(path):
+    """Open a template with python-pptx, including one saved as .potx (libraries ingested it unchanged)."""
+    converted = as_presentation(path)
+    return Presentation(io.BytesIO(converted) if converted is not None else str(path))
 
 
 # ---------------------------------------------------------------- library
@@ -526,7 +556,7 @@ class Builder:
 
     def __init__(self, library):
         self.library = library
-        self.prs = Presentation(library.template)
+        self.prs = open_template(library.template)
         self.sources = {}
         self.copied = {}
         self.reserved = set()
@@ -939,10 +969,36 @@ def build(library, plan, out):
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     builder.embed_fonts()
-    builder.prs.save(out)
+    # Work on a temporary file next to OUT so a failed plan leaves neither the unfilled clones nor a
+    # half-built deck at OUT (and keeps the previous good build there).
+    handle, name = tempfile.mkstemp(dir=out.parent, prefix=f".{out.stem}.", suffix=".pptx.tmp")
+    os.close(handle)
+    working = Path(name)
+    try:
+        fill_deck(library, builder, specs, working)
+        # mkstemp makes the file 0600; give OUT the mode a plain open(OUT, "wb") would have kept
+        # (the previous OUT's mode, else 0666 less the umask) so a shared output folder stays readable.
+        os.chmod(working, output_mode(out))
+        os.replace(working, out)
+    finally:
+        working.unlink(missing_ok=True)
+    return builder.warnings
+
+
+def output_mode(out):
+    try:
+        return out.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mask = os.umask(0)
+        os.umask(mask)
+        return 0o666 & ~mask
+
+
+def fill_deck(library, builder, specs, working):
+    builder.prs.save(working)
     # Reopen so copied charts load as chart parts before they are filled.
-    prs = Presentation(out)
-    built = ooxml.extract(out)
+    prs = Presentation(working)
+    built = ooxml.extract(working)
     errors = []
     for index, (slide, spec) in enumerate(zip(prs.slides, specs, strict=True), 1):
         if "from" in spec:
@@ -966,8 +1022,7 @@ def build(library, plan, out):
             errors.append(f"slide {index}: {error}")
     if errors:
         fail("\n".join(errors))
-    prs.save(out)
-    return builder.warnings
+    prs.save(working)
 
 
 # ---------------------------------------------------------------- checks
@@ -1121,13 +1176,35 @@ def command_ingest(args):
         template = Path(args.template)
         if template.suffix.lower() not in (".pptx", ".potx"):
             fail("the template must be .pptx or .potx (convert .ppt first)")
-        shutil.copyfile(template, library.root / "template.pptx")
+        # A .potx is stored as a deck so python-pptx (layouts, build) can open it; check that it
+        # opens before it replaces the library's template.
+        incoming = library.root / "template.pptx.tmp"
+        try:
+            converted = as_presentation(template)
+            if converted is None:
+                shutil.copyfile(template, incoming)
+            else:
+                incoming.write_bytes(converted)
+            Presentation(str(incoming))
+        except Exception as error:  # noqa: BLE001 -- python-pptx raises several kinds for a bad package
+            incoming.unlink(missing_ok=True)
+            fail(f"the template {template} cannot be opened as a PowerPoint file: {error}")
+        os.replace(incoming, library.root / "template.pptx")
         library.meta["template"] = "template.pptx"
         library.meta["template_source"] = str(template.resolve())
     files = []
     for item in args.decks:
         item = Path(item)
-        files += sorted(item.rglob("*.pptx")) if item.is_dir() else [item]
+        if not item.is_dir():
+            files.append(item)
+            continue
+        # A folder is searched for the user's own decks: the library and this skill's builds are not.
+        for path in sorted(item.rglob("*.pptx")):
+            reason = generated_deck(path, library)
+            if reason:
+                print(f"[skip] {path}: {reason}")
+            else:
+                files.append(path)
     skipped = [f for f in files if f.name.startswith("~$")]
     files = [f for f in files if f not in skipped]
     known = {entry["sha256"]: deck for deck, entry in library.meta["decks"].items()}
@@ -1154,11 +1231,16 @@ def command_ingest(args):
         try:
             model = ooxml.extract(library.deck_path(deck))
         except Exception as error:  # noqa: BLE001 -- one unreadable deck must not stop the library
+            if deck not in added:
+                # A deck already in the library keeps its copy, its entry and its previous model; a
+                # reader bug or a passing I/O error must not delete what the user ingested.
+                print(f"[warn] {deck}: reading it again failed ({error}); kept the library copy and its "
+                      "previous model; run `ingest --reextract` again later")
+                continue
             print(f"[fail] {deck}: {error}")
             library.meta["decks"].pop(deck)
             library.deck_path_unchecked(deck).unlink(missing_ok=True)
-            if deck in added:
-                added.remove(deck)
+            added.remove(deck)
             continue
         write_json(library.model_path(deck), model)
         (library.root / "text").mkdir(exist_ok=True)
@@ -1189,6 +1271,24 @@ def command_ingest(args):
                     print(f"[warn] {deck}: render failed: {error}")
     print(f"library: {library.root} ({len(library.meta['decks'])} decks, {len(skipped)} lock files skipped)")
     print("next: read stats.md, text/*.md and renders/*/grid.png, then write style-profile.md and roles.json")
+
+
+def generated_deck(path, library):
+    """Why a .pptx found in a folder is not one of the user's own decks, or None if it is."""
+    resolved = path.resolve()
+    if resolved == library.root or library.root in resolved.parents:
+        return "inside the library itself"
+    if library.meta.get("template_source") and str(resolved) == library.meta["template_source"]:
+        return "the library's template"
+    report = path.with_name(path.stem + "-report.md")
+    try:
+        with open(report, encoding="utf-8", errors="replace") as stream:
+            first = stream.readline()
+    except OSError:
+        return None
+    if first.startswith("# Build report:"):
+        return f"built by this skill ({report.name} beside it); name the file to ingest it anyway"
+    return None
 
 
 def command_find(args):
@@ -1233,7 +1333,11 @@ def command_show(args):
 
 
 def command_raw(args):
+    if not args.slide and not args.file:
+        fail("give DECK:NUMBER from the library, or --file PPTX")
     if args.slide and ":" in args.slide and not args.slide.endswith(".pptx"):
+        if not args.library:
+            fail("DECK:NUMBER needs --library (or PERSONAL_SLIDES_LIBRARY)")
         library = Library(args.library)
         deck, _, number = args.slide.rpartition(":")
         path, number = library.deck_path(deck), int(number)
@@ -1246,7 +1350,7 @@ def command_raw(args):
 
 def command_layouts(args):
     library = Library(args.library)
-    prs = Presentation(library.template)
+    prs = open_template(library.template)
     for master_number, master in enumerate(prs.slide_masters, 1):
         for layout in master.slide_layouts:
             placeholders = [f"ph:{p.placeholder_format.idx}={p.placeholder_format.type.name.lower()}"
@@ -1373,14 +1477,15 @@ def main():
     find.add_argument("--role")
     find.add_argument("--layout")
     find.add_argument("--text", nargs="+")
-    find.add_argument("--has", nargs="+", choices=["picture", "table", "chart", "group"])
+    find.add_argument("--has", nargs="+", choices=["picture", "table", "chart", "group", "equation", "smartart",
+                                                   "connector", "ole", "ink"])
     find.add_argument("--exemplary", action="store_true")
     find.add_argument("--limit", type=int, default=30)
     show = sub.add_parser("show", help="list a past slide's shapes (fill keys) and image")
     show.add_argument("--library", **LIBRARY)
     show.add_argument("slide", help="DECK:NUMBER")
     raw = sub.add_parser("raw", help="print the untouched XML of a slide and the parts it uses")
-    raw.add_argument("--library", **LIBRARY)
+    raw.add_argument("--library", default=default, help="needed only for DECK:NUMBER")
     raw.add_argument("slide", nargs="?", help="DECK:NUMBER from the library")
     raw.add_argument("--file", help="any .pptx instead of a library slide")
     raw.add_argument("--number", type=int, help="slide number with --file")

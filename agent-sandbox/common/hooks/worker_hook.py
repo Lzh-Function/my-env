@@ -5,6 +5,8 @@ Codex and Claude Code hand hooks their own payload (`tool_name`, `tool_input`) a
 read a blocked call from exit status 2. Antigravity (`--antigravity EVENT`) sends a
 camelCase payload (`toolCall.name`, `toolCall.args`) and reads a JSON decision from
 stdout, so its payload is translated for the shared hooks and their answer back.
+Before a tool call (PreToolUse) a shared hook that crashes answers "deny": a guard that did
+not run has not checked the call.
 """
 
 import json
@@ -137,7 +139,11 @@ def antigravity(event, target):
     for answer in answers:
         if answer.get("decision") in ("block", "deny"):
             reason = str(answer.get("reason") or "")
-    if result.returncode == 2 or reason:
+    if result.returncode not in (0, 2) and not reason:
+        # A guard that crashed has checked nothing: refuse the call rather than let it through.
+        detail = result.stderr.strip().splitlines()[-1:] or [f"exit {result.returncode}"]
+        reason = f"安全確認のフック {target.name} が異常終了したので止めました: {detail[0][:300]}"
+    if result.returncode != 0 or reason:
         reason = reason or result.stderr.strip() or "agentrun hook blocked this call"
         print(json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False))
     else:

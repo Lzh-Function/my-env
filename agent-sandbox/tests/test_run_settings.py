@@ -215,9 +215,14 @@ write_plan experiment "$6" "$1" "$4" "$GPUS" "$TIME_LIMIT" task "$5" "$PARTITION
                 self.assertEqual(settings.config_source(run).read_bytes(), expected)
                 new = self.root / "restored" / agent
                 settings.restore(run, new)
-                self.assertEqual(
-                    (new / "home" / settings.CONFIG[agent]).read_bytes(), expected
-                )
+                restored = (new / "home" / settings.CONFIG[agent]).read_bytes()
+                if agent in ("claude", "antigravity"):
+                    # Only the preferences come back; the rest is the current definition (G2 fix).
+                    key = "effortLevel" if agent == "claude" else "model"
+                    template = json.loads((ROOT / "agents" / agent / "settings.json").read_text())
+                    self.assertEqual(json.loads(restored), {**template, key: "medium"})
+                else:
+                    self.assertEqual(restored, expected)
                 self.assertEqual(
                     settings.config_source(run).stat().st_mode & 0o777, 0o600
                 )

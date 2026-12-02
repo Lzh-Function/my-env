@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 
 from review import Reviews
-from review_snapshot import atomic_json, git
+from review_snapshot import atomic_json, git, text
 from agent_cli import CREDENTIALS, PROVIDERS
 from run_settings import REVIEW_ENV
 
@@ -29,6 +29,41 @@ def progress(text, end="\n"):
         sys.stderr.flush()
     except OSError:
         pass
+
+
+def worker_start(repo):
+    """The commit and working-tree state the worker starts from, for the review base.
+
+    The commit is read on its own: a slow or failing `git status` (a large untracked tree on a
+    network file system) must not make the run look as if it had no commit, which would move the
+    review base to the first commit. Nothing here may stop the session from starting.
+    """
+    baseline = {"head": None, "status": None, "recorded_at": time.time()}
+    try:
+        baseline["head"] = git(repo, "rev-parse", "HEAD")
+    except (subprocess.SubprocessError, OSError, ValueError):
+        baseline["error"] = "No committed Git repository; reviews capture only the brief and the included files"
+        return baseline
+    try:
+        baseline["status"] = text(git(repo, "status", "--porcelain=v1", "-z", binary=True))
+    except (subprocess.SubprocessError, OSError, ValueError) as error:
+        baseline["status_error"] = "git status failed at worker start: " + str(error)[:500]
+    return baseline
+
+
+def active_timeout(value):
+    """AGENT_REVIEW_ACTIVE_TIMEOUT in seconds, or None (with a note) when it is not a whole number."""
+    if value is None or not value.strip():
+        return None
+    if re.fullmatch(r"[0-9]+", value.strip()):
+        return int(value.strip())
+    try:
+        sys.stderr.write(
+            f"agentrun: AGENT_REVIEW_ACTIVE_TIMEOUT={value!r} は秒数（0 以上の整数）ではないため使いません。"
+            "相互監査の CLI 呼び出しには時間の上限を付けずに続けます。\n")
+    except OSError:
+        pass
+    return None
 
 
 def update_antigravity_mcp_environment(path, server):
@@ -154,19 +189,7 @@ def main():
         env.update({key: value for key, value in values.items()
                     if key in REVIEW_ENV and isinstance(value, str)})
     env.setdefault("MCP_TIMEOUT", "120000")
-    try:
-        baseline = {
-            "head": git(repo, "rev-parse", "HEAD"),
-            "status": git(repo, "status", "--porcelain=v1", "-z", binary=True).decode(),
-            "recorded_at": time.time(),
-        }
-    except subprocess.SubprocessError:
-        baseline = {
-            "head": None,
-            "status": None,
-            "recorded_at": time.time(),
-            "error": "No committed Git repository; reviews capture only the brief and the included files",
-        }
+    baseline = worker_start(repo)
     atomic_json(run / "reviews/worker-start.json", baseline)
     atomic_json(
         run / "reviews/auth-readiness.json",
@@ -202,8 +225,9 @@ def main():
                    for key in ("model", "effort")
                    if env.get("AGENT_REVIEW_" + provider.upper() + "_" + key.upper())}
         for provider in PROVIDERS if provider != args.agent}
-    if env.get("AGENT_REVIEW_ACTIVE_TIMEOUT"):
-        config["active_timeout"] = int(env["AGENT_REVIEW_ACTIVE_TIMEOUT"])
+    timeout = active_timeout(env.get("AGENT_REVIEW_ACTIVE_TIMEOUT"))
+    if timeout is not None:
+        config["active_timeout"] = timeout
     # Slurm owns the allocation lifetime, including extensions after startup.
     mcp_environment = {
         "AGENT_REVIEW_SOCKET": str(endpoint),
@@ -263,12 +287,20 @@ def main():
     try:
         deadline = time.monotonic() + 10
         while not endpoint.exists():
-            if (
-                service.poll() is not None
-                or time.monotonic() > deadline
-                or interrupted[0]
-            ):
-                raise RuntimeError(f"Review service failed to start; see {service_log}")
+            if interrupted[0] is not None:
+                return 128 + interrupted[0]
+            if service.poll() is not None or time.monotonic() > deadline:
+                # The session is what the person asked for; the review service is a helper. Start
+                # the worker without it (agent-review then reports that the service is not running)
+                # rather than lose the allocation, and say so once.
+                try:
+                    sys.stderr.write(
+                        "agentrun: 相互監査サービスの起動を確認できませんでした（相互監査は使えない可能性があります）。"
+                        f"エージェントはこのまま起動します。詳細: {service_log}\n")
+                    sys.stderr.flush()
+                except OSError:
+                    pass
+                break
             time.sleep(0.05)
         worker = subprocess.Popen(command, env=env)
         while worker.poll() is None:
@@ -296,8 +328,16 @@ def main():
             os.killpg(service.pid, signal.SIGKILL)
             service.wait(timeout=2)
         # Recover recorded children and incomplete states even if the service
-        # was SIGKILLed and could not run its own finally block.
-        Reviews(config).close()
+        # was SIGKILLed and could not run its own finally block. A failure here is logged; the
+        # temporary folder is still removed and the worker's exit code is kept.
+        try:
+            Reviews(config).close()
+        except Exception as error:  # noqa: BLE001 -- clean-up must not replace the worker's result
+            try:
+                with service_log.open("a") as log:
+                    log.write(f"review_launch: final review clean-up failed: {error}\n")
+            except OSError:
+                pass
         shutil.rmtree(runtime, ignore_errors=True)
         if worker is not None:
             progress(f" 完了（{time.monotonic() - started:.1f} 秒）")

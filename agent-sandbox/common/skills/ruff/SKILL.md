@@ -56,7 +56,9 @@ Run `check` before `format`. Fix lint errors first, then format.
 ## Configuration
 
 ruff reads `pyproject.toml` or `ruff.toml` if present in the project. If no
-config exists, ruff uses its defaults (similar to black + flake8 E/W rules).
+config exists, `ruff check` uses its default rules: `E4`, `E7`, `E9` and `F`
+(pyflakes). The `W` rules and `E501` (line length) are not checked unless
+selected; `ruff format` uses black-like style with line length 88.
 
 ```toml
 # pyproject.toml example
@@ -71,6 +73,7 @@ select = ["E", "W", "F", "I"]
 
 ```bash
 # F401 unused import — remove the import or add `# noqa: F401`
-# E501 line too long — ruff format handles this automatically
+# E501 line too long (only when selected) — ruff format wraps code, but long strings
+#   and comments stay too long; split those by hand
 # I001 import order — ruff check --fix fixes this
 ```

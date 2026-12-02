@@ -18,8 +18,10 @@ QUERY_TIMEOUT = 5
 EXIT_GRACE = 2
 WAIT_NOTICE = 15
 STOP_GRACE = 2
+# The job's end states (slurm_history.py counts the same ones, plus SPECIAL_EXIT here: the job
+# ended and waits held for a requeue, its steps are gone).
 TERMINAL = {'COMPLETED', 'CANCELLED', 'FAILED', 'TIMEOUT', 'NODE_FAIL',
-            'OUT_OF_MEMORY', 'BOOT_FAIL', 'DEADLINE'}
+            'OUT_OF_MEMORY', 'BOOT_FAIL', 'DEADLINE', 'PREEMPTED', 'REVOKED', 'SPECIAL_EXIT'}
 
 
 class SlurmMonitor:

@@ -19,8 +19,8 @@ agentrun は、コンテナの外側を 2 つの層に分けています。
 | `backend_job_lines RUN` | `apptainer_exec.sh` に書く、ジョブの記録の行 |
 | `backend_container_env GPUS` | `apptainer_exec.sh` に書く、コンテナへの環境変数の行 |
 | `backend_batch_header RUN …`・`backend_smoke_header RUN …` | バッチの起動スクリプト（`submit.sbatch`）の先頭 |
-| `backend_run_interactive RUN REPO MODE` | 対話セッションを起動する（core の `run_interactive_session` に起動の命令を渡す） |
-| `backend_submit RUN` | バッチを起動する（終わったら会話を保存する） |
+| `backend_run_interactive RUN REPO MODE` | 対話セッションを起動する（core の `run_interactive_session` に起動の命令を渡す）。`apptainer_exec.sh` は `bash runtime/agentrun/lib/run_checked.sh "$EXEC_SHA256" RUN/apptainer_exec.sh` で実行する（準備したときの中身と一致するときだけ動く。最後の引数は以前と同じくスクリプト） |
+| `backend_submit RUN` | バッチを起動する（終わったら会話を保存する）。失敗しても投入された可能性があるときは `SUBMIT_MAY_HAVE_STARTED=1` にする（launcher は認証ファイルを残す） |
 | `backend_smoke_submit RUN`・`backend_smoke_note` | `agentrun smoke-test --submit` |
 | `backend_prepared_note` | 準備だけのときの案内 |
 | `backend_dry_run_launch MODE` | `agentrun dry-run` の起動方法の行 |
@@ -36,8 +36,10 @@ agentrun は、コンテナの外側を 2 つの層に分けています。
 | ファイル | 役目 |
 | --- | --- |
 | `<name>/ps.py` | `agentrun ps` の一覧（`main(scan)`） |
-| `slurm/hold.py`・`overlap.py`・`interactive-runner.py`・`slurm_util.py`・`slurm_history.py` | 確保ジョブ、ジョブへの相乗り、`srun` の見張り、キューへの問い合わせ、`sbatch` での投入と回収 |
+| `slurm/hold.py`・`overlap.py`・`interactive-runner.py`・`slurm_util.py`・`slurm_history.py` | 確保ジョブ（投入の署名、`~/.agentrun/hold-keys/`）、ジョブへの相乗り、`srun` の見張り（`PREEMPTED`・`REVOKED`・`SPECIAL_EXIT` もジョブの終わりとみなす）、キューへの問い合わせ、`sbatch` での投入と回収 |
 | `local/local_session.py` | 端末の中継（`srun --pty` の代わり）、切り離したバッチ、`live/local_job.json`、停止 |
+
+run フォルダはコンテナの中から書ける場所です。backend の部品も、そこを読み書きするときは core の `runtime/agentrun/safe_files.py`（リンクをたどらない）を使い、スクリプトは `lib/run_checked.sh` を通して実行します（[TRUST_BOUNDARY_DESIGN.md](../../docs/TRUST_BOUNDARY_DESIGN.md)）。
 
 core は `backend.module(name, module)` で backend の Python を読み込みます。run が動いているかは、その run を起動した backend に尋ねます（`live/local_job.json` があればローカル、なければ Slurm）。
 

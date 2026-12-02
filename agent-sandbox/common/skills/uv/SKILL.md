@@ -72,25 +72,33 @@ uvx <tool>@<version> <args>  # Run a specific version of a tool
 
 ### Pip interface
 
-**Use when:** Legacy workflows with `requirements.txt` or manual environment
-management, no `uv.lock` present.
+In agentrun the pip interface is blocked by a hook: `uv pip install`,
+`uv pip sync`, `uv pip compile` and `uv pip uninstall` are refused, and so is
+`pip` itself. Only the read-only `uv pip list`, `uv pip show`, `uv pip freeze`
+and `uv pip check` are allowed.
+
+**Use when:** inspecting what an environment contains.
 
 **Key commands:**
 
 ```bash
-uv venv
-uv pip install -r requirements.txt
-uv pip compile requirements.in -o requirements.txt
-uv pip sync requirements.txt
+uv pip list
+uv pip show <package>
+uv pip freeze
+uv pip check
+```
 
-# Platform independent resolution
-uv pip compile --universal requirements.in -o requirements.txt
+**Projects that only have `requirements.txt`** (no `uv.lock`):
+
+```bash
+uv run --with-requirements requirements.txt <command>  # run without changing the project
+uv init --bare && uv add -r requirements.txt           # adopt it as a uv project (only when asked)
 ```
 
 **Important:**
 
-- Don't use the pip interface unless clearly needed.
-- Don't introduce new `requirements.txt` files.
+- Don't introduce new `requirements.txt` files; if one is needed, generate it
+  with `uv export --format requirements-txt -o requirements.txt`.
 - Prefer `uv init` for new projects.
 
 ## Migrating from other tools
@@ -113,15 +121,18 @@ pipx upgrade ruff        → uv tool upgrade ruff
 pipx list                → uv tool list
 ```
 
-### pip and pip-tools → uv pip
+### pip and pip-tools → uv
+
+`uv pip install/sync/compile` are blocked in agentrun, so map pip workflows to
+the project interface:
 
 ```bash
-pip install package      → uv pip install package
-pip install -r req.txt   → uv pip install -r req.txt
+pip install package      → uv add package
+pip install -r req.txt   → uv add -r req.txt  (or uv run --with-requirements req.txt ...)
 pip freeze               → uv pip freeze
-pip-compile req.in       → uv pip compile req.in
-pip-sync req.txt         → uv pip sync req.txt
-virtualenv .venv         → uv venv
+pip-compile req.in       → uv lock  (uv export --format requirements-txt if a file is needed)
+pip-sync req.txt         → uv sync
+virtualenv .venv         → uv venv  (uv sync creates it for a project)
 ```
 
 ## Common patterns

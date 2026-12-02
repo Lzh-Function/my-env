@@ -51,7 +51,8 @@ hooks keep the `live/` ones; only the files marked **you** are yours to write.
 | ---- | ---------- | ----- |
 | `live/status.json` | agentrun | `running` while hooks see commands; `success`/`failed` from the exit code |
 | `live/heartbeat.txt` | hooks | refreshed on every command |
-| `live/stdout.log`, `live/stderr.log` | agentrun | |
+| `live/stderr.log` | agentrun | the agent CLI's standard error in batch runs |
+| `live/stdout.log` | agentrun | created empty; batch runs may leave it empty (the CLI's output goes to the job log) |
 | `live/command_log.jsonl`, `live/events.jsonl` | hooks | |
 | `live/current_task.md` | **you** (optional) | one line of what you are doing now |
 | `artifacts/report.md` | **you** | **must be non-empty** |
@@ -132,4 +133,5 @@ the finished run directory. `verify-run` rejects a missing or empty title.
 - Leaving `artifacts/report.md` empty — verify-run explicitly checks non-empty
 - Leaving `artifacts/run_title.txt` empty — verify-run explicitly checks non-empty
 - Writing invalid JSON — verify-run runs `jq` on metrics.json
-- Writing `live/status.json` or `live/heartbeat.txt` yourself — agentrun and its hooks own them
+- Writing files under `live/` other than `live/current_task.md` — agentrun and its hooks own them;
+  put your own logs (test output and the like) under `artifacts/`

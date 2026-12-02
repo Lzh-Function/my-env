@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import stat
 import sys
 from pathlib import Path
 
@@ -26,8 +27,9 @@ def running_jobs():
 
 
 def first_line(path):
+    # live/ and artifacts/ are writable from the container: no links followed, no FIFO waited on.
     try:
-        lines = path.read_text(encoding="utf-8").strip().splitlines()
+        lines = sessions.read_bytes(path, 65536)[:65536].decode("utf-8").strip().splitlines()
     except (OSError, UnicodeError):
         return ""
     return lines[0].strip() if lines else ""
@@ -155,9 +157,12 @@ def main():
         menu(path)
     elif options.action == "logs":
         for name in LOG_FILES:
-            file = path / "live" / name
-            if file.is_file() and file.stat().st_size:
-                print(f"{name}\t{file.stat().st_size:,} bytes")
+            try:
+                info = (path / "live" / name).lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_size:
+                print(f"{name}\t{info.st_size:,} bytes")
     else:
         check = {"has-reviews": has_reviews, "resumable": resumable, "batch": batch}[options.action]
         return 0 if check(path) else 1

@@ -7,9 +7,11 @@ _auth_import_file() {
         printf '[SKIP] %s - ホストにありません\n' "$host_path"
         return 0
     fi
-    mkdir -p "$(dirname "$store_path")"
-    cp "$host_path" "$store_path"
-    chmod 600 "$store_path"
+    # Called through "|| failed+=(...)", where set -e does not apply: each step checks itself.
+    if ! mkdir -p "$(dirname "$store_path")" || ! cp "$host_path" "$store_path" || ! chmod 600 "$store_path"; then
+        printf '[FAIL] %s を %s に取り込めませんでした\n' "$host_path" "$store_path" >&2
+        return 1
+    fi
     printf '[IMPORTED] %s -> %s\n' "$host_path" "$store_path"
 }
 
@@ -41,34 +43,38 @@ _auth_login_agent() {
         printf '[FAIL] ホストに CLI がありません: %s\n' "$cli" >&2
         return 1
     fi
-    eval "$cmd"
+    if ! eval "$cmd"; then
+        printf '[FAIL] %s のログインが完了しませんでした（%s が失敗しました）。取り込みはしていません\n' "$agent" "$cmd" >&2
+        return 1
+    fi
     printf '\n[auth import] 保管場所に取り込みます\n'
     _auth_import_agent "$agent"
 }
 
 _auth_import_agent() {
     local agent="$1"
-    local store_root
+    local store_root rc=0
     store_root="$(auth_store_root)/$agent"
     case "$agent" in
         claude)
-            _auth_import_file "$HOME/.claude/.credentials.json" "$store_root/.claude/.credentials.json"
-            _auth_import_file "$HOME/.claude.json" "$store_root/.claude.json"
+            _auth_import_file "$HOME/.claude/.credentials.json" "$store_root/.claude/.credentials.json" || rc=1
+            _auth_import_file "$HOME/.claude.json" "$store_root/.claude.json" || rc=1
             ;;
         codex)
-            _auth_import_file "$HOME/.codex/auth.json" "$store_root/.codex/auth.json"
+            _auth_import_file "$HOME/.codex/auth.json" "$store_root/.codex/auth.json" || rc=1
             ;;
         antigravity)
             _auth_import_file "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
-                "$store_root/.gemini/antigravity-cli/antigravity-oauth-token"
+                "$store_root/.gemini/antigravity-cli/antigravity-oauth-token" || rc=1
             _auth_import_file "$HOME/.gemini/antigravity-cli/installation_id" \
-                "$store_root/.gemini/antigravity-cli/installation_id"
+                "$store_root/.gemini/antigravity-cli/installation_id" || rc=1
             ;;
         *)
             printf '[FAIL] 知らないエージェントです: %s\n' "$agent" >&2
             return 1
             ;;
     esac
+    return "$rc"
 }
 
 _auth_status_agent() {
@@ -109,7 +115,7 @@ command_auth() {
             AUTH_SYNC_RUNS=()
             while [ "$#" -gt 0 ]; do
                 case "$1" in
-                    --agent) require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
+                    --agent) need_value "$1" "$#"; require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
                     --all) do_all=1; shift ;;
                     --run) [ -n "${2:-}" ] || { printf -- '--run requires a run directory\n' >&2; exit 2; }
                         AUTH_SYNC_RUNS+=("$2"); shift 2 ;;
@@ -117,8 +123,15 @@ command_auth() {
                 esac
             done
             if [ "$do_all" -eq 1 ]; then
-                for a in "${SUPPORTED_AGENTS[@]}"; do "_auth_${subcmd}_agent" "$a"; done
-                auth_sync_running "${SUPPORTED_AGENTS[@]}"
+                # One agent failing (its CLI missing, a login given up) leaves the others to do.
+                local failed=() sync_rc=0
+                for a in "${SUPPORTED_AGENTS[@]}"; do "_auth_${subcmd}_agent" "$a" || failed+=("$a"); done
+                auth_sync_running "${SUPPORTED_AGENTS[@]}" || sync_rc=$?
+                if [ "${#failed[@]}" -gt 0 ]; then
+                    printf '\n[FAIL] 次のエージェントは %s できませんでした: %s\n' "$subcmd" "${failed[*]}" >&2
+                    return 1
+                fi
+                return "$sync_rc"
             elif [ -n "$agent_arg" ]; then
                 "_auth_${subcmd}_agent" "$agent_arg" && auth_sync_running "$agent_arg"
             else
@@ -129,7 +142,7 @@ command_auth() {
             local agent_arg=""
             while [ "$#" -gt 0 ]; do
                 case "$1" in
-                    --agent) require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
+                    --agent) need_value "$1" "$#"; require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
                     *) printf '知らないオプションです: %s\n' "$1" >&2; exit 2 ;;
                 esac
             done
@@ -143,7 +156,7 @@ command_auth() {
             local agent_arg=""
             while [ "$#" -gt 0 ]; do
                 case "$1" in
-                    --agent) require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
+                    --agent) need_value "$1" "$#"; require_supported_agent "$2" || return $?; agent_arg="$2"; shift 2 ;;
                     *) printf '知らないオプションです: %s\n' "$1" >&2; exit 2 ;;
                 esac
             done

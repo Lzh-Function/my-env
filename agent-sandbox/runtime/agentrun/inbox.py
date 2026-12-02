@@ -6,21 +6,31 @@ delivers a message first (a hook or the terminal relay) moves it to delivered/ w
 it reaches the agent once. Standard library only and Python 3.9+, because the launcher on the
 login node, the overseer's reader service on the compute node and the hooks in the container all
 use it. See docs/SESSION_MESSAGES_DESIGN.md.
+
+The agent can write in its own inbox (it is under /runs), so a file there is not taken on trust:
+reading checks the kind, cleans the text again and keeps its limit, and files that fail are set
+aside in rejected/ instead of being delivered. Links and anything but regular files are not read.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import secrets
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import safe_files
 
 TEXT_LIMIT = 4000
 TEXT_LIMITS = {"group": 16000}  # a group chat turn carries what the other models said
 PENDING_LIMIT = 20
+MESSAGE_BYTES = 256 * 1024  # a message file larger than this is not read
 KINDS = ("overseer", "user", "process", "group")
 HEADINGS = {
     "overseer": "監督セッション経由のユーザーの依頼",
@@ -86,22 +96,73 @@ def put(live: Path, kind: str, text: str, **extra) -> dict:
     ident = datetime.fromtimestamp(now).strftime("%Y%m%dT%H%M%S%f") + "-" + secrets.token_hex(3)
     message = {"id": ident, "kind": kind, "text": text, "created_at": now}
     message.update({key: value for key, value in extra.items() if value is not None})
-    write_json(box / (ident + ".json"), message)
+    # Written from outside the container too: no step of the path may be a link the agent left.
+    try:
+        safe_files.write(box / (ident + ".json"), json.dumps(message, ensure_ascii=False), live, mode=0o644)
+    except safe_files.UnsafePath as error:
+        raise InboxError(f"{box} is not a folder agentrun made; not writing there ({error})") from None
     return message
 
 
 def write_json(path: Path, value) -> None:
-    temporary = path.with_name(f".tmp-{os.getpid()}-{path.name}")
-    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, path)
+    """OSError when it cannot be written, a link in the way included."""
+    path = Path(path)
+    try:
+        safe_files.write(path, json.dumps(value, ensure_ascii=False), path.parent, mode=0o644)
+    except safe_files.UnsafePath as error:
+        raise OSError(str(error)) from None
+
+
+def stamp_ok(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) \
+        and 0 <= value < 1e11
+
+
+def checked(value) -> dict | None:
+    """The message as it may be delivered or shown: a known kind, its text cleaned again and within the
+    kind's limit, times that are times. None when it is not a message put() could have written."""
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str) or value["kind"] not in KINDS \
+            or not isinstance(value.get("text"), str):
+        return None
+    text = clean(value["text"])
+    if not text or len(text) > TEXT_LIMITS.get(value["kind"], TEXT_LIMIT):
+        return None
+    value = dict(value, text=text)
+    for name in ("created_at", "delivered_at"):
+        if name in value and not stamp_ok(value[name]):
+            del value[name]
+    for name in ("id", "via", "from"):
+        if name in value and not isinstance(value[name], str):
+            del value[name]
+    return value
 
 
 def read(path: Path) -> dict | None:
+    path = Path(path)
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        raw = safe_files.read(path, path.parent, MESSAGE_BYTES)
+        if len(raw) > MESSAGE_BYTES:
+            return None
+        value = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeError):
         return None
-    return value if isinstance(value, dict) and isinstance(value.get("text"), str) else None
+    return checked(value)
+
+
+def set_aside(path: Path, box: Path) -> None:
+    """A file in the inbox that is not a message: kept in rejected/ (for a look), never delivered."""
+    rejected = box / "rejected"
+    try:
+        if safe_dir(rejected):
+            rejected.mkdir(exist_ok=True)
+            os.rename(path, rejected / path.name)
+            return
+    except OSError:
+        pass
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def take(live: Path, via: str) -> list[dict]:
@@ -120,6 +181,7 @@ def take(live: Path, via: str) -> list[dict]:
             continue
         message = read(target)
         if message is None:
+            set_aside(target, box)
             continue
         message.update(delivered_at=time.time(), via=via)
         try:
@@ -143,14 +205,32 @@ def stamp(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, zone()).strftime("%Y-%m-%d %H:%M")
 
 
+def quote_headings(text: str) -> str:
+    """A body line that starts like a heading would read as another message (a user's request inside a
+    process or group message, say): its bracket is made the ASCII one, so it no longer matches.
+
+    Invisible format characters (Unicode Cf: U+200B, U+2060, U+FEFF, ...) are skipped when looking at
+    the start of the line, as spaces are, so putting one before or inside the heading does not hide it.
+    They are not removed from the text itself: emoji sequences need U+200D."""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        visible = "".join(ch for ch in line if unicodedata.category(ch) != "Cf").lstrip()
+        if visible.startswith(PREFIXES):
+            at = line.index("［")
+            lines[index] = line[:at] + "[" + line[at + 1:]
+    return "\n".join(lines)
+
+
 def render(messages: list[dict]) -> str:
-    """What the agent reads: each message under its heading, oldest first."""
+    """What the agent reads: each message under its heading, oldest first (anything else is left out)."""
     parts = []
     for message in messages:
-        heading = HEADINGS.get(message.get("kind"), HEADINGS["user"])
-        when = message.get("created_at")
-        when = stamp(when) if isinstance(when, (int, float)) else ""
-        parts.append(f"［{heading} {when}］\n{message['text']}".replace(" ］", "］"))
+        message = checked(message)
+        if message is None:
+            continue
+        heading = HEADINGS[message["kind"]]
+        when = stamp(message["created_at"]) if "created_at" in message else ""
+        parts.append(f"［{heading} {when}］".replace(" ］", "］") + "\n" + quote_headings(message["text"]))
     return "\n\n".join(parts)
 
 
@@ -159,14 +239,21 @@ def delivered(live: Path) -> list[dict]:
     if not safe_dir(done):
         return []
     try:
-        paths = sorted(p for p in done.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+        paths = sorted(p for p in done.iterdir() if p.suffix == ".json" and not p.name.startswith(".")
+                       and not p.is_symlink() and p.is_file())
     except OSError:
         return []
     return [m for m in map(read, paths) if m is not None]
 
 
+# What put() names a message: a timestamp and a short random suffix (no path separators, no dots).
+IDENT = re.compile(r"^[0-9]{8}T[0-9]{12}-[0-9a-f]{6}$")
+
+
 def state(live: Path, ident: str) -> dict | None:
     """The message with this id, with delivered_at/via once delivered; None when it is not there."""
+    if not isinstance(ident, str) or not IDENT.fullmatch(ident):
+        return None
     for path in (folder(live) / (ident + ".json"), folder(live) / "delivered" / (ident + ".json")):
         if path.is_file() and not path.is_symlink():
             return read(path)
@@ -230,14 +317,18 @@ def choose(found: list[tuple[str, Path]], names: list[str], everything: bool, pr
 
 
 def describe(message: dict) -> str:
-    when = stamp(message["created_at"]) if isinstance(message.get("created_at"), (int, float)) else "?"
-    if isinstance(message.get("delivered_at"), (int, float)):
+    """One line for the person's terminal (the file came from a folder the agent can write: checked again)."""
+    message = checked(message)
+    if message is None:
+        return "  ?  （読めない伝言）"
+    when = stamp(message["created_at"]) if "created_at" in message else "?"
+    if "delivered_at" in message:
         how = {"terminal": "入力欄", "hook-stop": "返答の終わり", "hook-midturn": "作業中"}.get(message.get("via"), "?")
         state = f"届いた {stamp(message['delivered_at'])}（{how}）"
     else:
         state = "待機中"
-    first = message.get("text", "").splitlines()[0] if message.get("text") else ""
-    return f"  {when}  {HEADINGS.get(message.get('kind'), '?')}  {state}  {first[:60]}"
+    first = message["text"].splitlines()[0].replace("\t", " ") if message["text"] else ""
+    return f"  {when}  {HEADINGS[message['kind']]}  {state}  {first[:60]}"
 
 
 def send_command(argv: list[str]) -> int:
@@ -269,7 +360,7 @@ def send_command(argv: list[str]) -> int:
             chosen = choose(found, options.targets, not options.targets, None) if found or options.targets else []
             for label, run in chosen:
                 messages = sorted(delivered(run / "live") + [m for m in map(read, pending(run / "live")) if m],
-                                  key=lambda m: m.get("created_at", 0))
+                                  key=lambda m: m.get("created_at", 0))  # read() kept only numbers there
                 print(label)
                 for message in messages[-10:] or []:
                     print(describe(message))

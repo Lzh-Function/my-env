@@ -235,7 +235,8 @@ wizard_run_message() {
     text="$(wizard_input '伝言の本文（作業中なら次の区切りで、入力待ちなら入力が 1 分ないときに届きます）' '')" || rc=$?
     [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
     [ -n "${text//[[:space:]]/}" ] || { wizard_banner '本文が空なので送りませんでした。' || return $?; return 0; }
-    wizard_exec '伝言を送る' wizard_cli send "$run" --text "$text"
+    # --text=… keeps a text that starts with "-" from being read as an option.
+    wizard_exec '伝言を送る' wizard_cli send "$run" --text="$text"
 }
 
 wizard_run_logs() {
@@ -311,7 +312,7 @@ wizard_history() {
                 filter="$(wizard_input '作業リポジトリのパスの一部で絞り込む（空ならすべて）' '')" || rc=$?
                 [ "$rc" -ne 10 ] || continue
                 [ "$rc" -eq 0 ] || return "$rc"
-                wizard_exec '会話履歴の一覧' wizard_python history_index.py list --limit 30 ${filter:+--repo "$filter"} || rc=$? ;;
+                wizard_exec '会話履歴の一覧' wizard_python history_index.py list --limit 30 ${filter:+"--repo=$filter"} || rc=$? ;;
             "$search")
                 words="$(wizard_input '検索する語（空白で区切ると、すべてを含む会話）' '')" || rc=$?
                 [ "$rc" -ne 10 ] || continue
@@ -319,7 +320,7 @@ wizard_history() {
                 local -a terms=()
                 read -r -a terms <<< "$words"
                 if [ "${#terms[@]}" -eq 0 ]; then wizard_banner '検索する語を入力してください。' || rc=$?
-                else wizard_exec "会話履歴の検索: $words" wizard_python history_index.py search "${terms[@]}" --limit 30 || rc=$?; fi ;;
+                else wizard_exec "会話履歴の検索: $words" wizard_python history_index.py --limit 30 -- search "${terms[@]}" || rc=$?; fi ;;
             "$rename") wizard_history_rename || rc=$? ;;
             "$schedule") wizard_history_schedule || rc=$? ;;
             "$host") wizard_history_host || rc=$? ;;
@@ -349,7 +350,7 @@ wizard_history_host() {
     [ "$rc" -ne 10 ] || return 0
     [ "$rc" -eq 0 ] || return "$rc"
     if [ -n "${name//[[:space:]]/}" ]; then
-        wizard_exec 'マシンの名前の登録' wizard_python history_index.py host set "$name"
+        wizard_exec 'マシンの名前の登録' wizard_python history_index.py -- host set "$name"
     elif [ -n "$current" ]; then
         wizard_exec 'マシンの名前の解除' wizard_python history_index.py host unset
     else
@@ -377,7 +378,7 @@ wizard_history_rename() {
     [ "$rc" -ne 10 ] || return 0
     [ "$rc" -eq 0 ] || return "$rc"
     if [ -n "$name" ]; then
-        wizard_exec '会話の名前の変更' wizard_python history_index.py rename "$id" "$name"
+        wizard_exec '会話の名前の変更' wizard_python history_index.py -- rename "$id" "$name"
     elif wizard_confirm '名前が空です。自分で付けた名前を消して、エージェントが付けた名前に戻しますか？' 0; then
         wizard_exec '会話の名前を元に戻す' wizard_python history_index.py rename "$id" --clear
     else

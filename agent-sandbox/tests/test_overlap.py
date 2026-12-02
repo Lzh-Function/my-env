@@ -42,6 +42,11 @@ MOCK_SQUEUE = r'''#!/usr/bin/env python3
 import json, os, sys
 assert f"--user" in sys.argv
 jobs = json.loads(open(os.environ["TEST_SLURM_JOBS"]).read())
+if "--steps" in sys.argv:  # a job's steps (hold.py cancel): "steps": {"5": "agentrun-RUN"}
+    job = sys.argv[sys.argv.index("--jobs") + 1]
+    for step, name in jobs.get(job, {}).get("steps", {}).items():
+        print(f"{job}.{step} {name}")
+    sys.exit(0)
 if "--name" in sys.argv:  # hold jobs (hold.py)
     states = next(a for a in sys.argv if a.startswith("--states=")).split("=", 1)[1].split(",")
     for job, j in jobs.items():
@@ -278,8 +283,9 @@ class OverlapResumeTests(OverlapBase):
         self.assertEqual(json.loads((run / "srun-args.json").read_text())[:2], [f"--jobid={JOB}", "--overlap"])
 
     def test_wizard_resume_offers_running_job(self):
-        # mode=resume, run=1, preview=no, where=the running job (after own job and new hold job), binds=no, launch=yes
-        rc, output = self.execute(["wizard"], ["1", "4", "1", "n", "3", "n", "y"])
+        # mode=resume, run=1, preview=no, where=the running job (after own job and new hold job), binds=no, launch=yes,
+        # and yes again: the run is an earlier version's whose repository is not where its run folder lies
+        rc, output = self.execute(["wizard"], ["1", "4", "1", "n", "3", "n", "y", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn("実行中のジョブに overlap する: " + JOB, output)
         self.assertIn(f"--overlap {JOB}", output)

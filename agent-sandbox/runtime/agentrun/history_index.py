@@ -19,14 +19,17 @@ from pathlib import Path
 
 from common_util import short_path
 from inbox import PREFIXES as MESSAGE_PREFIXES
-from history_export import SECTION_HEAD, archive_key, chronological, history_root
+from history_export import archive_key, chronological, history_root, outside_details, run_file, section_starts
 from obsidian_note import FORMAT, GUIDE, obsidian_body, zone
 from sessions import safe_text
 
 RUN_TIME = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})")
-USER_TURN = re.compile(r"^### User · [^\n]*\n\n(.*?)(?=\n### |\n## |\n<details>|\Z)", re.MULTILINE | re.DOTALL)
+# A message ends where the next part history_export writes begins: another message, a folded
+# detail, the compaction note or a section. A "## " or "### " heading in the message is its text.
+TURN_END = (r"(?=\n### (?:User|Assistant) · |\n<details>\n<summary>|\n_Context compacted;"
+            r"|\n## (?:Session: |Review: |Archive notes\n)|\Z)")
+USER_TURN = re.compile(r"^### User · [^\n]*\n\n(.*?)" + TURN_END, re.MULTILINE | re.DOTALL)
 WORKER_SESSION = re.compile(r"^## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)$", re.MULTILINE)
-SECTION_END = re.compile(r"^## (?:Session: |Review: |Archive notes$)", re.MULTILINE)
 # The prompt agentrun itself sends to start an interactive assist session; batch prompts carry a goal.
 CAPSULE_PROMPT = "You are running inside an HPC agent capsule."
 INTERACTIVE_PROMPT = "Wait for the user's first instruction."
@@ -56,12 +59,12 @@ def spoken(text):
 
 
 def worker_turns(markdown):
-    for match in WORKER_SESSION.finditer(markdown):
-        if match.group(1) != "worker":
+    for section in sections_of(markdown)[1]:
+        match = WORKER_SESSION.match(section)
+        if not match or match.group(1) != "worker":
             continue
-        end = SECTION_END.search(markdown, match.end())
-        section = markdown[match.end():end.start() if end else len(markdown)]
-        yield from (turn.group(1) for turn in USER_TURN.finditer(section))
+        # A tool result may quote messages (of an archive, say): only the messages themselves count.
+        yield from (turn.group(1) for turn in outside_details(USER_TURN.finditer(section, match.end()), section))
 
 
 def load_titles():
@@ -89,10 +92,10 @@ def title(run_parent, run_id, metadata):
     if metadata.get("title"):
         return metadata["title"]
     for run in sorted(Path(run_parent).glob(glob_escape(run_id) + "*")):
-        try:
-            return (run / "artifacts/run_title.txt").read_text(encoding="utf-8").strip().splitlines()[0]
-        except (OSError, IndexError, UnicodeError):
-            continue
+        # artifacts/ is the agent's to write: never through a symbolic link.
+        lines = (run_file(run, "artifacts/run_title.txt", 64 * 1024) or "").strip().splitlines()
+        if lines:
+            return lines[0]
     return ""
 
 
@@ -192,7 +195,9 @@ CLEARED = re.compile(r"<command-name>/(?:clear|new)</command-name>")
 
 
 def sections_of(markdown):
-    heads = [m.start() for m in SECTION_HEAD.finditer(markdown)]
+    """(header, [section texts]) of an archive (history_export.section_starts): a section heading in
+    a tool output or thinking block, or a bare heading in a message, is no section."""
+    heads = section_starts(markdown)
     if not heads:
         return markdown, []
     return markdown[:heads[0]], [markdown[start:(heads[i + 1] if i + 1 < len(heads) else len(markdown))]
@@ -210,7 +215,7 @@ def main_sessions(markdown):
         if subagent_parent(line.group(3), metadata) is not None:
             continue
         ident = str(metadata.get("sessionId") or metadata.get("id") or metadata.get("conversation_id") or line.group(1))
-        turns = [turn.group(1) for turn in USER_TURN.finditer(text)][:3]
+        turns = [turn.group(1) for turn in outside_details(USER_TURN.finditer(text), text)][:3]
         found.append((first_time(text), ident, line.group(3), any(CLEARED.search(turn) for turn in turns)))
     never = datetime.max.replace(tzinfo=timezone.utc)
     return sorted(found, key=lambda item: item[0] or never)
@@ -290,6 +295,12 @@ def split_conversations(markdown, groups):
     return {owner: header + "".join(texts) for owner, texts in parts.items()}
 
 
+def conversation_content(markdown):
+    """The sections of an archive part that hold the conversation (not its header or notes)."""
+    # Trailing blank lines differ with what follows a section in each archive.
+    return [text.rstrip() for text in sections_of(markdown)[1] if not text.startswith("## Archive notes")]
+
+
 class Conversation:
     """All archived runs of one conversation: the original run and every resume of it.
 
@@ -337,9 +348,12 @@ class Conversation:
             for row, part in zip(self.runs, parts):
                 text = part.get(group[0])
                 # A run belongs to this conversation when it added to it (resume, or the run of /clear).
-                if text is not None and text != previous:
+                # Compared without the archive's header (its run ID and save time differ in every run)
+                # and its notes: only the conversation's own sections count.
+                content = None if text is None else conversation_content(text)
+                if text is not None and content != previous:
                     rows.append({**row, "markdown": text})
-                    previous = text
+                    previous = content
             if rows:
                 found.append(Conversation(rows, (number, group[0], len(groups))))
         # Session log lines go by their time: from a conversation's start (to the minute, as the
@@ -633,6 +647,30 @@ def ours(file, name):
     return Path(file).name == name or bool(re.fullmatch(re.escape(name[:-3]) + r" \(\d+\)\.md", Path(file).name))
 
 
+def load_export_state(path):
+    """What earlier exports wrote, by conversation key. A missing, broken or odd record (a sync
+    conflict, an edit by hand) is left out with a notice: the notes are found again by the
+    archive_id in their properties."""
+    if not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print(safe_text(f"注意: 書き出しの記録 {path} を読めないので、ノートの中身から探し直します（{error}）"),
+              file=sys.stderr)
+        return {}
+    if not isinstance(value, dict):
+        print(safe_text(f"注意: 書き出しの記録 {path} の形が違うので、ノートの中身から探し直します"), file=sys.stderr)
+        return {}
+    state = {key: entry for key, entry in value.items()
+             if isinstance(entry, dict) and isinstance(entry.get("file"), str) and entry["file"]
+             and not Path(entry["file"]).is_absolute() and ".." not in Path(entry["file"]).parts}
+    if len(state) != len(value):
+        print(safe_text(f"注意: 書き出しの記録 {path} の {len(value) - len(state)} 件は形が違うので、"
+                        "ノートの中身から探し直します"), file=sys.stderr)
+    return state
+
+
 def export_markdown(found, directory, hidden=()):
     """Write one Obsidian-friendly note per conversation; touch only notes this command wrote.
 
@@ -641,7 +679,7 @@ def export_markdown(found, directory, hidden=()):
     """
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     state_path = directory / EXPORT_STATE
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    state = load_export_state(state_path)
     scanned = None
     host = saved_host()
 

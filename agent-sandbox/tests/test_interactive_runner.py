@@ -39,8 +39,9 @@ class SlurmMonitorTests(unittest.TestCase):
 
     def test_active_suspended_completing_and_requeued_jobs_are_not_terminal(self):
         self.job()
+        # PREEMPTED is an end state: the step the local srun belongs to is gone even if the job is requeued.
         for state in ('RUNNING', 'PENDING', 'SUSPENDED', 'COMPLETING', 'REQUEUED',
-                      'CONFIGURING', 'TIMEOUT+COMPLETING', 'PREEMPTED'):
+                      'CONFIGURING', 'TIMEOUT+COMPLETING'):
             with self.subTest(state=state), patch.object(self.monitor, 'query',
                     return_value=f'JobId=9001 JobState={state}'):
                 self.assertIsNone(self.monitor.state())

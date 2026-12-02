@@ -45,11 +45,6 @@ matcher = "Bash"
 
 [[hooks.PostToolUse.hooks]]
 type = "command"
-command = "/home/sandbox/ai-agent-config/common/hooks/worker_hook.py /home/sandbox/ai-agent-config/common/hooks/git_worktree_auto_create.py"
-timeout = 30
-
-[[hooks.PostToolUse.hooks]]
-type = "command"
 command = "/home/sandbox/ai-agent-config/common/hooks/worker_hook.py /home/sandbox/ai-agent-config/common/hooks/update_run_status.py"
 timeout = 30
 

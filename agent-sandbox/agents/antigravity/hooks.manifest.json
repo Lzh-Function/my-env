@@ -44,9 +44,6 @@
       "matcher": "run_command",
       "entries": [
         {
-          "script": "git_worktree_auto_create.py"
-        },
-        {
           "script": "update_run_status.py"
         },
         {
@@ -86,6 +83,8 @@
     }
   ],
   "ignored": [
-    "worker_hook.py"
+    "worker_hook.py",
+    "shell_words.py",
+    "git_worktree_auto_create.py"
   ]
 }

@@ -8,9 +8,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import sys
 import time
 import unicodedata
+
+sys.path.insert(0, str(Path(__file__).resolve().parent)) if str(Path(__file__).resolve().parent) not in sys.path else None
+import safe_files  # noqa: E402
 
 
 MOUNTS = {
@@ -29,9 +33,23 @@ AGY_REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
 NATIVE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
+MAX_JSON = 4 * 1024 * 1024
+
+
+def read_bytes(path, limit):
+    """A regular file's bytes, at most limit + 1. Run folders and session stores are writable from
+    the container: a link at the name is not followed and a FIFO there never blocks the reader."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError(f"通常のファイルではありません: {path}")
+        return stream.read(limit + 1)
+
+
 def read_json(path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        raw = read_bytes(path, MAX_JSON)
+        return json.loads(raw) if len(raw) <= MAX_JSON else {}
     except (OSError, ValueError, UnicodeError):
         return {}
 
@@ -51,10 +69,8 @@ def state_dir(run, data):
 
 
 def save(run, data):
-    tmp = run / "session.json.tmp"
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.chmod(0o600)
-    tmp.replace(run / "session.json")
+    # The run folder is /runs in the container: written without following links left there.
+    safe_files.write(run / "session.json", json.dumps(data, ensure_ascii=False, indent=2) + "\n", run)
 
 
 def init(run, agent, repo, mode, source=None):
@@ -65,11 +81,16 @@ def init(run, agent, repo, mode, source=None):
             "launcher_cwd": str(Path.cwd().resolve())}
     if source:
         old = manifest(source)
-        session = discover(source, old)
+        # 強制終了で finalize が走らなかった元 run の ID もここで確定する。再開した run で
+        # /clear や /new をして別の会話に移っていれば、記録済みの ID ではなく最後の会話を選ぶ。
+        ended = finished(source, old)
+        session = discover(source, old, latest=not ended)
         if not session:
             raise ValueError("再開可能な会話履歴がありません")
-        # 強制終了で finalize が走らなかった元 run の ID もここで確定する。
         old.update(native_id=session["id"], native_cli=session["cli"])
+        if not ended:
+            # Fixed now: what the store gets from here on belongs to the new run.
+            old["resolved_at"] = time.time()
         save(source, old)
         data.update(session_key=old["session_key"], parent_run_id=old["run_id"],
                     native_id=session["id"], native_cli=session["cli"])
@@ -85,10 +106,10 @@ def init(run, agent, repo, mode, source=None):
         # agy keeps its first-run state in the persisted cache; without it every new run
         # opens on the theme picker, as Claude Code would without hasCompletedOnboarding.
         onboarding = store / ".gemini/antigravity-cli/cache/onboarding.json"
-        if not onboarding.exists():
-            onboarding.write_text(json.dumps({"consumerOnboardingComplete": True,
+        if not onboarding.exists() and not onboarding.is_symlink():
+            safe_files.write(onboarding, json.dumps({"consumerOnboardingComplete": True,
                                               "enterpriseOnboardingComplete": False,
-                                              "onboardingComplete": True}, indent=2) + "\n")
+                                              "onboardingComplete": True}, indent=2) + "\n", store, mode=0o644)
     # Reviewer transcripts are disjoint from worker discovery/resume paths.
     (store / "reviewers").mkdir(parents=True, exist_ok=True, mode=0o700)
     save(run, data)
@@ -97,7 +118,10 @@ def init(run, agent, repo, mode, source=None):
 def jsonl(path, head=False):
     # 大きい履歴でも末尾だけ読む。kill による最後の不完全な行は無視する。
     try:
-        with path.open("rb") as stream:
+        # O_NONBLOCK: a FIFO the agent left in its store must not hang the host's listing.
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return
             if head:
                 raw = stream.read(65536)
             else:
@@ -164,32 +188,87 @@ def messages(path, cli):
     return result[-6:]
 
 
-def history_candidates(store, agent):
-    candidates = []
+def subagent(cli, entry):
+    """Whether the first record of a history file shows a conversation the CLI started for itself
+    (a Codex subagent, a Claude sidechain), not the one the person talks to (history_index.subagent_parent)."""
+    if cli == "codex":
+        meta = entry.get("payload")
+        if not isinstance(meta, dict):
+            return False
+        source = meta.get("source")
+        return bool(meta.get("parent_thread_id")) or (isinstance(source, dict) and "subagent" in source)
+    return entry.get("isSidechain") is True
+
+
+def in_store(path, store):
+    """The session store is the CLIs' home in the container: a link there (to a folder or a file)
+    could point the host's reader anywhere, so such candidates are left out."""
+    return safe_files.no_links(path, store)
+
+
+def mtime(path):
+    return os.lstat(path).st_mtime
+
+
+def history_files(store, agent):
+    """(path, cli, first record) of each Codex/Claude history file in the store (no links, no FIFOs)."""
     if agent == "codex":
-        paths = store.glob(".codex/*sessions/**/*.jsonl")
-        cli = "codex"
+        paths, cli = store.glob(".codex/*sessions/**/*.jsonl"), "codex"
     elif agent == "claude":
-        paths = store.glob(".claude/projects/*/*.jsonl")
-        cli = "claude"
-    elif agent == "antigravity":
-        return agy_candidates(store)
+        paths, cli = store.glob(".claude/projects/*/*.jsonl"), "claude"
     else:
         raise ValueError("Unsupported agent: " + str(agent))
     for path in paths:
-        ident = ""
+        if not in_store(path, store):
+            continue
         for entry in jsonl(path, head=True):
             if cli == "codex" and entry.get("type") == "session_meta":
-                meta = entry.get("payload", {})
-                ident = meta.get("id", meta.get("session_id", "")) if isinstance(meta, dict) else ""
+                yield path, cli, entry
                 break
             if cli == "claude" and entry.get("sessionId"):
-                ident = entry["sessionId"]
+                yield path, cli, entry
                 break
-        if isinstance(ident, str) and NATIVE_ID.fullmatch(ident):
-            candidates.append({"id": ident, "cli": cli, "path": path,
-                               "mtime": path.stat().st_mtime})
+
+
+def ident_of(cli, entry):
+    if cli == "codex":
+        meta = entry.get("payload", {})
+        ident = meta.get("id", meta.get("session_id", "")) if isinstance(meta, dict) else ""
+    else:
+        ident = entry.get("sessionId", "")
+    return ident if isinstance(ident, str) and NATIVE_ID.fullmatch(ident) else ""
+
+
+def history_candidates(store, agent):
+    if agent == "antigravity":
+        return agy_candidates(store)
+    candidates = []
+    for path, cli, entry in history_files(store, agent):
+        ident = ident_of(cli, entry)
+        if ident and not subagent(cli, entry):
+            try:
+                candidates.append({"id": ident, "cli": cli, "path": path, "mtime": mtime(path)})
+            except OSError:
+                continue
     return candidates
+
+
+def subagent_parent(store, agent, ident):
+    """For an ID that is only a subagent's (Codex) or a sidechain's (Claude) conversation in the
+    store, the ID of the conversation that started it ("" when not recorded); None otherwise.
+    Runs from before subagents were left out may have recorded such an ID as their own."""
+    if agent == "antigravity":
+        return None
+    found = None
+    for _, cli, entry in history_files(store, agent):
+        if ident_of(cli, entry) != ident:
+            continue
+        if not subagent(cli, entry):
+            return None  # the person's own conversation is there too
+        meta = entry.get("payload") if cli == "codex" else None
+        parent = meta.get("parent_thread_id") if isinstance(meta, dict) else ""
+        found = parent if isinstance(parent, str) and NATIVE_ID.fullmatch(parent) else ""
+    return found
 
 
 def agy_started_by_person(log):
@@ -204,9 +283,11 @@ def agy_candidates(store):
     root = store / ".gemini/antigravity-cli"
     found = {}
     for path in root.glob("conversations/*.db"):
-        found[path.stem] = [path]
+        if in_store(path, store):
+            found[path.stem] = [path]
     for path in root.glob("brain/*/" + AGY_LOG):
-        found.setdefault(path.parents[2].name, []).append(path)
+        if in_store(path, store):
+            found.setdefault(path.parents[2].name, []).append(path)
     candidates = []
     for ident, paths in found.items():
         if not NATIVE_ID.fullmatch(ident):
@@ -214,8 +295,11 @@ def agy_candidates(store):
         log = next((path for path in paths if path.name == "transcript.jsonl"), None)
         if log is not None and not agy_started_by_person(log):
             continue  # a subagent's conversation: it cannot be resumed as the run's own
-        candidates.append({"id": ident, "cli": "antigravity", "path": log,
-                           "mtime": max(path.stat().st_mtime for path in paths)})
+        try:
+            candidates.append({"id": ident, "cli": "antigravity", "path": log,
+                               "mtime": max(mtime(path) for path in paths)})
+        except OSError:
+            continue
     return candidates
 
 
@@ -232,8 +316,16 @@ def discover(run, data, latest=False, cache=None, preview=True):
         candidates = [c for c in candidates if c["mtime"] >= data.get("created_at", 0)
                       or (c["id"] == data["native_id"] and c["cli"] == data["native_cli"])]
     elif data.get("native_id"):
-        candidates = [c for c in candidates if c["id"] == data["native_id"]
-                      and c["cli"] == data["native_cli"]]
+        recorded = [c for c in candidates if c["id"] == data["native_id"]
+                    and c["cli"] == data["native_cli"]]
+        if not recorded and data.get("native_cli") == data["agent"]:
+            parent = subagent_parent(store, data["agent"], data["native_id"])
+            if parent is not None:
+                # The run recorded a subagent's conversation (before they were left out): resume
+                # the conversation that started it, or else the run's latest one.
+                recorded = [c for c in candidates if c["id"] == parent] or [
+                    c for c in candidates if c["mtime"] >= data.get("created_at", 0)]
+        candidates = recorded
     if not candidates:
         return None
     selected = dict(max(candidates, key=lambda c: c["mtime"]))
@@ -249,6 +341,147 @@ def discover(run, data, latest=False, cache=None, preview=True):
     return selected
 
 
+def finished(run, data):
+    """Whether the conversation the session ended on is recorded: by finalize (or the clean-up
+    after it), or by the first resume of a run that ended without one. Until then it is the newest
+    conversation in its store, not necessarily the ID the run started with (/clear, /new)."""
+    if data.get("finalized_at") or data.get("resolved_at"):
+        return True
+    if os.path.lexists(run / "live/session_finished.txt"):
+        return True
+    # The launcher creates live/exit_code.txt empty for every run (allocate_run_dir): only an exit
+    # code written after the session (the batch script, finalize --exit-code) marks its end.
+    try:
+        return safe_files.read_text(run / "live/exit_code.txt", run, limit=64).strip() != ""
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+
+def job_of(run):
+    try:
+        job = safe_files.read_text(run / "live/slurm_job_id.txt", run, limit=64).strip()
+    except (OSError, ValueError, UnicodeError):
+        return ""
+    return job if re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) else ""
+
+
+def running_jobs():
+    """Running Slurm job IDs, or None when Slurm cannot be asked."""
+    try:
+        from common_util import squeue_running
+        output = squeue_running("%A")
+    except (RuntimeError, OSError, ImportError, ValueError) as error:
+        print("resume: 実行中のジョブを確認できませんでした（" + safe_text(str(error)) + "）", file=sys.stderr)
+        return None
+    return {line.strip() for line in output.splitlines() if line.strip()}
+
+
+NO_STEP_QUERY = object()
+
+
+def running_steps():
+    """job.step IDs of running Slurm steps; None when Slurm cannot be asked, NO_STEP_QUERY while
+    the Slurm backend has no step query (the job is then checked, as for a dedicated job)."""
+    try:
+        from common_util import running_steps as query_steps
+        output = query_steps()
+    except (LookupError, ImportError, AttributeError):
+        return NO_STEP_QUERY
+    except (RuntimeError, OSError, ValueError) as error:
+        print("resume: 実行中のステップを確認できませんでした（" + safe_text(str(error)) + "）", file=sys.stderr)
+        return None
+    return {line.strip() for line in output.splitlines() if line.strip()}
+
+
+def step_of(run):
+    """The Slurm step a session of a shared (hold or --overlap) job ran as, or ""."""
+    try:
+        step = safe_files.read_text(run / "live/slurm_step_id.txt", run, limit=64).strip()
+    except (OSError, ValueError, UnicodeError):
+        return ""
+    return step if re.fullmatch(r"[0-9]+", step) else ""
+
+
+def shared(run):
+    """Whether the run joined a job that outlives its session (a hold job, --overlap)."""
+    if os.path.lexists(run / "live/hold_job.txt"):
+        return True
+    try:
+        import run_settings
+        try:
+            data = json.loads(run_settings.read(run / "launch.json", run))
+        except (OSError, ValueError):
+            data = {}
+        return bool(run_settings.shared_job(run, data if isinstance(data, dict) else {}))
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def running_with(run, data):
+    """Runs in this runs folder that continue the same conversation (session_key) and are running
+    now: two CLIs writing the same history at once would mix or break it. A run whose state cannot
+    be checked (Slurm unreachable, another machine) is not counted, with a warning.
+
+    A session on a shared job (hold, --overlap) is running while its step is: the job itself
+    goes on after the session (and after a launcher that died and left the run's home behind)."""
+    from common_util import backend, live, local_state
+
+    found, cached = [], {}
+
+    def ask(kind):
+        if kind not in cached:
+            cached[kind] = running_steps() if kind == "steps" else running_jobs()
+        return cached[kind]
+
+    for other in unique([run, *runs(run.parent)]):
+        if not live(other):
+            continue
+        try:
+            if manifest(other)["session_key"] != data["session_key"]:
+                continue
+        except (ValueError, OSError):
+            continue
+        state = local_state(other)
+        if state == "running":
+            found.append(f"{other.name}（このマシンで実行中）")
+            continue
+        if state == "unknown":
+            print(f"resume: {safe_text(other.name)} は別のマシンで起動されたため、実行中か確かめられません",
+                  file=sys.stderr)
+        if state != "none" or backend() == "local":
+            continue
+        job = job_of(other)
+        if not job:
+            continue
+        # A queued hold run has no step yet: the job then stands for it, as for a dedicated job.
+        step = step_of(other) if shared(other) else ""
+        steps = ask("steps") if step else NO_STEP_QUERY
+        if steps is NO_STEP_QUERY:
+            jobs = ask("jobs")
+            if jobs is not None and job in jobs:
+                found.append(f"{other.name}（job {job}）")
+        elif steps is not None and f"{job}.{step}" in steps:
+            found.append(f"{other.name}（job {job} の step {step}）")
+    return found
+
+
+def unique(paths):
+    seen, result = set(), []
+    for path in paths:
+        key = os.path.realpath(path)
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def refuse_if_running(run, data):
+    busy = running_with(run, data)
+    if busy:
+        raise ValueError("この会話はまだ実行中の run で使われています: " + "、".join(safe_text(b) for b in busy)
+                         + "。同じ会話を 2 つのセッションで同時に書くと履歴が壊れるので、その run が終わってから再開してください")
+
+
 def safe_text(text):
     # 会話中の ANSI/制御コードを端末コマンドとして実行させない。
     return "".join(c for c in text if c == "\n" or not unicodedata.category(c).startswith("C"))
@@ -257,7 +490,7 @@ def safe_text(text):
 def describe(run, cache=None):
     try:
         data = manifest(run)
-        session = discover(run, data, cache=cache)
+        session = discover(run, data, cache=cache, latest=not finished(run, data))
         reason = "再開可能" if session else "会話履歴なし"
         recent = session["messages"] if session else []
         snippet = (recent[-1]["role"] + ": " + recent[-1]["text"]) if recent else "末尾の発言なし"
@@ -358,24 +591,34 @@ def main():
         data = manifest(run)
         if args.exit_code is not None:
             code = args.exit_code
-            (run / 'live/exit_code.txt').write_text(f'{code}\n')
-            status = read_json(run / 'live/status.json')
+            safe_files.write(run / 'live/exit_code.txt', f'{code}\n', run, mode=0o644)
+            try:
+                status = json.loads(safe_files.read_text(run / 'live/status.json', run, limit=65536))
+            except (OSError, ValueError):
+                status = {}
             if not isinstance(status, dict):
                 status = {}
             status.update(status='success' if code == 0 else 'timeout' if code == 124 else 'failed',
                           exit_code=code, agent=data['agent'], mode=data['mode'])
             job = run / 'live/slurm_job_id.txt'
-            if job.is_file():
-                status['job_id'] = job.read_text().strip()
-            (run / 'live/status.json').write_text(json.dumps(status) + '\n')
+            try:
+                status['job_id'] = safe_files.read_text(job, run, limit=256).strip()
+            except (OSError, ValueError):
+                pass
+            safe_files.write(run / 'live/status.json', json.dumps(status) + '\n', run, mode=0o644)
         session = discover(run, data, latest=True, preview=False)
         if session:
             data.update(native_id=session["id"], native_cli=session["cli"])
-            save(run, data)
+        # From now on the recorded ID is the conversation the session ended on (finished()).
+        data["finalized_at"] = time.time()
+        save(run, data)
     elif args.action == "fields":
         data = manifest(run)
-        if not discover(run, data):
+        if not discover(run, data, latest=not finished(run, data)):
             raise ValueError("再開可能な会話履歴がありません")
+        # resume reads the fields before its confirmation (CLI and wizard): refuse here, before
+        # a second session is started on the same conversation files.
+        refuse_if_running(run, data)
         for key in ("agent", "repo", "mode"):
             value = data[key]
             if "\n" in value or "\r" in value:

@@ -237,6 +237,7 @@ run_id() {
 allocate_run_dir() {
     local path="$PWD/.agent-runs/$(run_id "$1" "$2")"
     mkdir -p "$PWD/.agent-runs" || return $?
+    record_runs_folder "$PWD/.agent-runs"
     # mkdir is atomic: concurrent or same-second launches must never reuse home/logs.
     if mkdir "$path" 2>/dev/null; then
         printf '%s\n' "$path"
@@ -247,6 +248,7 @@ allocate_run_dir() {
 
 make_layout() {
     local run_dir="$1"
+    # Called inside write_plan, where set -e does not apply.
     mkdir -p \
         "$run_dir/live" \
         "$run_dir/artifacts" \
@@ -259,8 +261,8 @@ make_layout() {
         "$run_dir/home/.codex/skills" \
         "$run_dir/home/.gemini/antigravity-cli" \
         "$run_dir/home/.gemini/config" \
-        "$run_dir/home/.agents"
-    : > "$run_dir/live/stdout.log"
+        "$run_dir/home/.agents" || return $?
+    : > "$run_dir/live/stdout.log" || return $?
     : > "$run_dir/live/stderr.log"
     : > "$run_dir/live/command_log.jsonl"
     : > "$run_dir/live/events.jsonl"
@@ -300,19 +302,29 @@ stage_auth_file() {
     fi
 }
 
+# The credentials a run's home receives: AGENT:RELATIVE_PATH.
+AUTH_FILES=(claude:.claude/.credentials.json claude:.claude.json codex:.codex/auth.json
+    antigravity:.gemini/antigravity-cli/antigravity-oauth-token antigravity:.gemini/antigravity-cli/installation_id)
+
 copy_auth_credentials() {
     local run_dir="$1"
-    local store_root
+    local store_root item
     store_root="$(auth_store_root)"
     # Both providers may be used, but missing peer auth must not prevent work.
-    stage_auth_file "$store_root" "claude" ".claude/.credentials.json" "$run_dir"
-    stage_auth_file "$store_root" "claude" ".claude.json" "$run_dir"
-    stage_auth_file "$store_root" "codex" ".codex/auth.json" "$run_dir"
-    stage_auth_file "$store_root" "antigravity" ".gemini/antigravity-cli/antigravity-oauth-token" "$run_dir"
-    stage_auth_file "$store_root" "antigravity" ".gemini/antigravity-cli/installation_id" "$run_dir"
+    for item in "${AUTH_FILES[@]}"; do
+        stage_auth_file "$store_root" "${item%%:*}" "${item#*:}" "$run_dir"
+    done
     # Later logins and imports update running sessions found through this registry.
     python3 "$ROOT_DIR/runtime/agentrun/auth_sync.py" register --store "$store_root" "$run_dir" 2>/dev/null || \
         printf '認証の更新先として run を登録できませんでした: %s\n' "$run_dir" >&2
+}
+
+# A run that never started (the submission failed) keeps no copy of the credentials.
+remove_auth_credentials() {
+    local run_dir="$1" item
+    for item in "${AUTH_FILES[@]}"; do
+        rm -f -- "$run_dir/home/${item#*:}"
+    done
 }
 
 auth_sync_running() {
@@ -323,4 +335,81 @@ auth_sync_running() {
     for run in "${AUTH_SYNC_RUNS[@]+"${AUTH_SYNC_RUNS[@]}"}"; do args+=(--run "$run"); done
     printf '\n[auth sync] 実行中のセッションの認証を更新します\n'
     python3 "$ROOT_DIR/runtime/agentrun/auth_sync.py" "${args[@]}"
+}
+
+# The SHA-256 of a file, as hex.
+file_sha256() {
+    local sum
+    sum="$(sha256sum < "$1")" || return $?
+    printf '%s\n' "${sum%% *}"
+}
+
+# A launch.json written by this launcher (write_plan) is recorded by digest under ~/.agentrun, which
+# no container sees; a resume can then tell it from one changed afterwards in the run folder.
+launch_digest_store() {
+    printf '%s/.agentrun/launch-digests' "$HOME"
+}
+
+record_launch_digest() {
+    local run_dir="$1" sum store
+    [ -f "$run_dir/launch.json" ] || return 0
+    store="$(launch_digest_store)"
+    if ! sum="$(file_sha256 "$run_dir/launch.json")" || ! mkdir -p "$(dirname "$store")" \
+        || ! (umask 077 && printf '%s\n' "$sum" >> "$store"); then
+        printf '警告: 起動設定の記録（%s）に書けませんでした。この run を再開するときは確認を求めます\n' "$store" >&2
+    fi
+    return 0
+}
+
+launch_digest_known() {
+    local run_dir="$1" sum store
+    store="$(launch_digest_store)"
+    [ -f "$store" ] && [ -f "$run_dir/launch.json" ] && [ ! -L "$run_dir/launch.json" ] || return 1
+    sum="$(file_sha256 "$run_dir/launch.json")" || return 1
+    grep -qxF -- "$sum" "$store"
+}
+
+# An option's value: "$2" exists (set -u would stop the launcher with bash's own message).
+# Usage: need_value OPTION "$#"
+need_value() {
+    [ "$2" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; exit 2; }
+}
+
+# --mem, --time and --partition become #SBATCH lines of submit.sbatch and srun options: a value
+# with a newline would put a shell line in the script, so they take Slurm's forms only.
+# Usage: resource_value_ok OPTION VALUE (an empty value means the default).
+resource_value_ok() {
+    local option="$1" value="$2"
+    [ -n "$value" ] || return 0
+    case "$option" in
+        --mem)
+            [[ "$value" =~ ^[0-9]+([KMGTkmgt][Bb]?)?$ ]] && return 0
+            printf -- '--mem は数と単位（K・M・G・T）で指定してください（例: 32000M、64G）: %q\n' "$value" >&2 ;;
+        --time)
+            [[ "$value" =~ ^([0-9]+-)?[0-9]+(:[0-9]+){0,2}$ || "$value" =~ ^(UNLIMITED|INFINITE|unlimited|infinite)$ ]] && return 0
+            printf -- '--time は Slurm の時間の形で指定してください（例: 01:00:00、90、1-12:00:00）: %q\n' "$value" >&2 ;;
+        --partition)
+            [[ "$value" =~ ^[A-Za-z0-9_.,-]+$ ]] && return 0
+            printf -- '--partition に使えない文字があります（英数字と「_ . , -」だけです）: %q\n' "$value" >&2 ;;
+    esac
+    return 2
+}
+
+# Every runs folder (.agent-runs) the launcher has used, by physical path, under ~/.agentrun where
+# no container sees: a launch hides those inside its repository from /workspace (hidden_runs_lines),
+# wherever in the repository they were started from.
+runs_folders_store() {
+    printf '%s/.agentrun/runs-folders' "$HOME"
+}
+
+record_runs_folder() {
+    local folder store
+    folder="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+    case "$folder" in *$'\n'*|*,*|*:*) return 0 ;; esac
+    store="$(runs_folders_store)"
+    [ -f "$store" ] && grep -qxF -- "$folder" "$store" && return 0
+    if ! mkdir -p "$(dirname "$store")" || ! (umask 077 && printf '%s\n' "$folder" >> "$store"); then
+        printf '警告: run の置き場所の一覧（%s）に書けませんでした\n' "$store" >&2
+    fi
+    return 0
 }

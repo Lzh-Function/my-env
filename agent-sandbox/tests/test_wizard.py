@@ -125,8 +125,9 @@ class WizardTests(unittest.TestCase):
     def test_plain_resume_picker_preview_resources_and_launch(self):
         extra = self.root / "extra mount"
         extra.mkdir()
-        # mode=resume, run=1, preview=yes, defaults, add a bind, launch=yes
-        answers = f"4\n1\ny\n\n\n\n\ny\n{extra}\n/extra:ro\n1\ny\n"
+        # mode=resume, run=1, preview=yes, defaults, add a bind, launch=yes, and yes again: the run is
+        # an earlier version's (no recorded launch.json) and its settings reach out (a bind)
+        answers = f"4\n1\ny\n\n\n\n\ny\n{extra}\n/extra:ro\n1\ny\ny\n"
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         self.assertIn("wizard-run  codex", output)
@@ -144,7 +145,7 @@ class WizardTests(unittest.TestCase):
     def test_bind_source_tab_completion_keeps_spaces_in_path(self):
         extra = self.root / "extra mount"
         extra.mkdir()
-        answers = "4\n1\nn\n\n\n\n\ny\nextr\t\n/extra:ro\n1\ny\n"
+        answers = "4\n1\nn\n\n\n\n\ny\nextr\t\n/extra:ro\n1\ny\ny\n"  # the last y: unrecorded settings with a bind
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         self.assertIn("Tab=パス補完", output)
@@ -330,7 +331,7 @@ class WizardTests(unittest.TestCase):
     def test_previous_defaults_and_bind_paths_are_restored(self):
         extra = self.root / "extra mount"
         extra.mkdir()
-        answers = f"4\n1\nn\n\n\n\n\ny\n{extra}\n/extra:ro\n1\ny\n"
+        answers = f"4\n1\nn\n\n\n\n\ny\n{extra}\n/extra:ro\n1\ny\ny\n"  # the last y: unrecorded settings with a bind
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         state_file = Path(self.env["HOME"]) / ".agentrun/wizard-last"

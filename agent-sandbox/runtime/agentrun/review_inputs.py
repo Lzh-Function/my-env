@@ -10,7 +10,7 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
-from review_snapshot import MAX_FILES, safe_file
+from review_snapshot import MAX_FILES, private, safe_file
 from review_snapshot import read_file as read_snapshot_file
 
 MAX_OUTPUT = 128 * 1024
@@ -20,6 +20,16 @@ MAX_IMAGE = 20 * 1024 * 1024
 PDF_TIMEOUT = 60
 PDF_DPI = 110
 IMAGE_FORMATS = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpeg", b"GIF87a": "gif", b"GIF89a": "gif"}
+
+
+def text_lines(content):
+    """UTF-8 text split into lines exactly as the runtime counts them when it checks a finding's
+    line (bytes.splitlines: LF, CRLF and CR only). str.splitlines would also break at form
+    feeds and Unicode separators, so the numbers shown here would drift from the checked ones."""
+    content.decode("utf-8")  # non-UTF-8 input fails here, as before
+    return [line.decode("utf-8") for line in content.splitlines()]
+
+
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, openWorldHint=False
 )
@@ -37,7 +47,9 @@ def server(directory):
         base = safe_file(root / prefix, (root,))
         result = []
         for path in sorted(base.rglob("*") if base.is_dir() else [base]):
-            if path.is_symlink():
+            # Links are not listed, nor names that count as private now (an input captured by an
+            # older version may hold one); read_file refuses both anyway.
+            if path.is_symlink() or private(path.relative_to(root)):
                 continue
             safe_file(path, (root,))
             if path.is_file():
@@ -74,7 +86,7 @@ def server(directory):
             raise ValueError(
                 "start_line must be positive; max_lines must be between 1 and 2000"
             )
-        lines = read_snapshot_file(root / path, (root,)).decode("utf-8").splitlines()
+        lines = text_lines(read_snapshot_file(root / path, (root,)))
         selected, size = [], 0
         for number, line in enumerate(
             lines[start_line - 1 : start_line - 1 + max_lines], start_line
@@ -173,10 +185,10 @@ def server(directory):
         matches, size = [], 0
         for path in paths(prefix):
             try:
-                content = read_snapshot_file(path, (root,)).decode("utf-8")
+                content = text_lines(read_snapshot_file(path, (root,)))
             except UnicodeError:
                 continue
-            for number, line in enumerate(content.splitlines(), 1):
+            for number, line in enumerate(content, 1):
                 if text in line:
                     match = {
                         "path": path.relative_to(root).as_posix(),

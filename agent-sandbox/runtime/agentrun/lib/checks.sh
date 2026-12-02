@@ -272,21 +272,42 @@ command_sync_agent() {
         printf 'sync-%s には jq が必要です\n' "$agent" >&2
         return 1
     fi
-    validate_hook_manifest "$agent" >/dev/null
+    # Its [FAIL] lines say what is wrong; without them sync would stop with no reason given.
+    if ! validate_hook_manifest "$agent" >&2; then
+        printf 'agents/%s/hooks.manifest.json が不正なので、sync-%s を中止しました（上の [FAIL] を直してください。agentrun validate でも確かめられます）\n' "$agent" "$agent" >&2
+        return 1
+    fi
     local dir="$ROOT_DIR/agents/$agent" generated rules tmp settings_tmp
     generated="$(hooks_generated "$agent")" rules="$(rules_link "$agent")"
-    tmp="$(mktemp)"
-    render_hooks "$agent" "$tmp"
+    # Callers use "command_sync_agent X || failed=1", where set -e does not apply inside the
+    # function: each step checks itself, so a failed render or jq never replaces the tracked file.
+    tmp="$(mktemp)" || { printf 'sync-%s: 一時ファイルを作れませんでした\n' "$agent" >&2; return 1; }
+    if ! render_hooks "$agent" "$tmp" || [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        printf 'sync-%s: hooks.manifest.json からフックを作れませんでした。agents/%s/%s は変えていません\n' \
+            "$agent" "$agent" "$generated" >&2
+        return 1
+    fi
     if [ "$agent" = claude ]; then
-        settings_tmp="$(mktemp)"
-        jq --slurpfile h "$tmp" '.hooks = $h[0]' "$dir/settings.json" > "$settings_tmp"
+        settings_tmp="$(mktemp)" || { rm -f "$tmp"; printf 'sync-claude: 一時ファイルを作れませんでした\n' >&2; return 1; }
+        if ! jq --slurpfile h "$tmp" '.hooks = $h[0]' "$dir/settings.json" > "$settings_tmp" \
+            || [ ! -s "$settings_tmp" ]; then
+            rm -f "$tmp" "$settings_tmp"
+            printf 'sync-claude: agents/claude/settings.json にフックを入れられませんでした（jq が失敗しました）。settings.json は変えていません\n' >&2
+            return 1
+        fi
         rm -f "$tmp"
         tmp="$settings_tmp"
     fi
-    mv "$tmp" "$dir/$generated"
-    chmod 0644 "$dir/$generated"
-    ln -sfnT ../../common/AGENTS.md "$dir/$rules"
-    ln -sfnT ../../common/skills "$dir/skills"
+    if ! chmod 0644 "$tmp" || ! mv "$tmp" "$dir/$generated"; then
+        rm -f "$tmp"
+        printf 'sync-%s: agents/%s/%s を置き換えられませんでした\n' "$agent" "$agent" "$generated" >&2
+        return 1
+    fi
+    ln -sfnT ../../common/AGENTS.md "$dir/$rules" \
+        || { printf 'sync-%s: agents/%s/%s のリンクを張れませんでした\n' "$agent" "$agent" "$rules" >&2; return 1; }
+    ln -sfnT ../../common/skills "$dir/skills" \
+        || { printf 'sync-%s: agents/%s/skills のリンクを張れませんでした\n' "$agent" "$agent" >&2; return 1; }
     if [ "$agent" = claude ]; then
         printf '[OK] agents/claude/hooks.manifest.json から agents/claude/settings.json のフックを作り直しました\n'
     else
@@ -430,9 +451,9 @@ command_skill_install() {
     fi
 
     if [ "$installed" -gt 0 ]; then
-        command_sync_agent claude
-        command_sync_agent codex
-        command_sync_agent antigravity
+        command_sync_agent claude || failed=1
+        command_sync_agent codex || failed=1
+        command_sync_agent antigravity || failed=1
     fi
 
     printf 'skill-install: 追加 %d 件、スキップ %d 件\n' "$installed" "$skipped"
@@ -647,9 +668,11 @@ command_doctor() {
     local agent="$DEFAULT_AGENT" all=0 gpus=0 failed=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --agent) require_supported_agent "$2" || return $?; agent="$2"; shift 2 ;;
+            --agent) need_value "$1" "$#"; require_supported_agent "$2" || return $?; agent="$2"; shift 2 ;;
             --all) all=1; shift ;;
-            --gpus) gpus="$2"; shift 2 ;;
+            --gpus) need_value "$1" "$#"
+                [[ "$2" =~ ^[0-9]+$ ]] || { printf -- '--gpus は 0 以上の整数で指定してください: %s\n' "$2" >&2; return 2; }
+                gpus="$((10#$2))"; shift 2 ;;
             *) shift ;;
         esac
     done

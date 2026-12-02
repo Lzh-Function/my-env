@@ -40,21 +40,23 @@ uv run pytest -p no:cacheprovider
 
 ## Logging test results to /runs
 
-Write a summary to the run ledger so the operator can see results without reading
-raw pytest output:
+Keep the pytest output in the run's artifacts so the operator can read it after
+the run, and summarize it in `artifacts/metrics.json`. Append (`tee -a`) so a
+second test run does not erase the first; `live/` belongs to agentrun and its
+hooks.
 
 ```bash
-uv run pytest --tb=short -q 2>&1 | tee /runs/live/stdout.log
+uv run pytest --tb=short -q 2>&1 | tee -a /runs/artifacts/pytest_output.txt
 ```
 
-Or capture exit code and record it:
+Or capture the exit code and record it:
 
 ```bash
 set +e
 uv run pytest -v --tb=short > /tmp/pytest_output.txt 2>&1
 pytest_rc=$?
 set -e
-cat /tmp/pytest_output.txt | tee -a /runs/live/stdout.log
+tee -a /runs/artifacts/pytest_output.txt < /tmp/pytest_output.txt
 
 # Record in metrics
 passed=$(grep -c "PASSED" /tmp/pytest_output.txt || true)

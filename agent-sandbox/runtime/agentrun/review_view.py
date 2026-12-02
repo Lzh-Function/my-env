@@ -10,6 +10,8 @@ import sys
 import time
 import unicodedata
 
+import safe_files
+
 TERMINAL = {"success", "failed", "cancelled", "timeout"}
 # 新しいラウンドは reviews/<thread>/<review> に置かれる。状態ファイルの値はこの形だけを信用する。
 DIRECTORY = re.compile(r"thread-[0-9a-f]+/review-[0-9a-f]+")
@@ -18,6 +20,10 @@ RETRYABLE = {"invalid_model", "authentication", "missing_authentication", "rate_
              "provider_failed", "input_reader_unavailable", "timeout"}
 # 監査担当の出力は信頼できないため、端末を操作できる制御文字を表示前に除く。
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# run フォルダはコンテナ内のエージェントが書き換えられる。読む大きさに上限を付け、値は型を確かめてから使う。
+STATE_LIMIT = 16 * 1024 * 1024
+EVENTS_LIMIT = 64 * 1024 * 1024
+TEXT_FIELDS = ("status", "error_kind", "verdict", "model_used", "directory")
 
 
 def clean(value):
@@ -31,8 +37,48 @@ def pad(value, width):
     return text + " " * max(0, width - used)
 
 
+def number(value):
+    """数値（bool 以外）だけを数として扱う。それ以外は 0。"""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else 0
+
+
 def stamp(value):
-    return datetime.fromtimestamp(value).strftime("%m-%d %H:%M:%S") if isinstance(value, (int, float)) else "-"
+    if not number(value):
+        return "-"
+    try:
+        return datetime.fromtimestamp(value).strftime("%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return "-"
+
+
+def read_json(path, root, limit):
+    """root の下の通常ファイルを、リンクをたどらずに読む。読めない・大きすぎるときは None。"""
+    try:
+        data = safe_files.read(path, root, limit)
+    except (OSError, ValueError):
+        return None
+    if len(data) > limit:
+        return None
+    try:
+        return json.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+
+
+def sanitized(state):
+    """表示に使う欄を、想定した型の値だけにした状態。"""
+    state = dict(state)
+    for key in TEXT_FIELDS:
+        if not isinstance(state.get(key), str):
+            state[key] = None
+    if not isinstance(state.get("provider"), str):
+        state["provider"] = "-"
+    if not isinstance(state.get("model_selection"), dict):
+        state["model_selection"] = {}
+    state["created_at"] = number(state.get("created_at"))
+    if not number(state.get("round")):
+        state["round"] = None
+    return state
 
 
 def load_threads(run):
@@ -40,15 +86,13 @@ def load_threads(run):
     rounds = []
     reviews = run / "reviews"
     for path in [*reviews.glob("review-*/state.json"), *reviews.glob("thread-*/review-*/state.json")]:
-        try:
-            state = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue  # 書き込み途中の状態は次回の読み込みで扱う。
+        # 書き込み途中・壊れた状態・リンクは飛ばす（次回の読み込みで扱う）。
+        state = read_json(path, run, STATE_LIMIT)
         if isinstance(state, dict) and isinstance(state.get("review_id"), str) \
                 and isinstance(state.get("review_thread_id"), str):
-            rounds.append(state)
+            rounds.append(sanitized(state))
     threads = {}
-    for state in sorted(rounds, key=lambda s: (s.get("created_at") or 0, s.get("round") or 0)):
+    for state in sorted(rounds, key=lambda s: (s["created_at"], s["round"] or 0)):
         threads.setdefault(state["review_thread_id"], []).append(state)
     return [{"number": number, "id": ident, "provider": states[0].get("provider", "-"), "rounds": states}
             for number, (ident, states) in enumerate(threads.items(), 1)]
@@ -70,7 +114,8 @@ def is_active(thread):
 
 
 def model_label(state):
-    selection = state.get("model_selection") or {}
+    selection = state.get("model_selection")
+    selection = selection if isinstance(selection, dict) else {}
     model = state.get("model_used") or selection.get("model") or "CLI既定"
     effort = selection.get("effort")
     return f"{model}{'/' + effort if effort else ''} ({selection.get('model_source', 'cli_default')})"
@@ -89,7 +134,7 @@ def show_list(run, threads):
     print(f"{'No':>3}  {pad('reviewer', 12)} {pad('state', 18)} {'rounds':>6}  {pad('latest', 24)} {pad('started', 15)} model")
     for thread in threads:
         latest = thread["rounds"][-1]
-        result = latest.get("verdict") or latest.get("status", "-")
+        result = latest.get("verdict") or latest.get("status") or "-"
         if latest.get("status") == "failed" and latest.get("error_kind"):
             result = "failed:" + latest["error_kind"]
         print(f"{thread['number']:>3}  {pad(thread['provider'], 12)} {pad(activity(thread), 18)} "
@@ -122,44 +167,58 @@ def indent(text, prefix="    "):
     return "\n".join(prefix + line for line in clean(text).splitlines() or [""])
 
 
+def items(payload, key):
+    """payload[key] のうち dict の要素だけ（リストでなければ空）。"""
+    value = payload.get(key)
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def texts(value):
+    """文字列のリストとして表示する値。1 つの文字列も 1 件として扱う。"""
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return [str(value)] if value else []
+
+
 def render(event, prefix=""):
-    kind, payload = event.get("kind"), event.get("payload") or {}
+    kind, payload = event.get("kind"), event.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
     lines = [f"[{stamp(event.get('timestamp'))}] {prefix}{clean(event.get('sender'))} → "
              f"{clean(event.get('recipient'))}: {clean(kind)}"]
     if kind == "question":
-        for question in payload.get("questions", []):
+        for question in items(payload, "questions"):
             lines.append(indent(f"Q {question.get('question_id')}: {question.get('text', '')}"))
             if question.get("evidence"):
-                lines.append(indent("根拠: " + ", ".join(map(str, question["evidence"])), "      "))
+                lines.append(indent("根拠: " + ", ".join(texts(question["evidence"])), "      "))
     elif kind == "answer":
-        for answer in payload.get("answers", []):
+        for answer in items(payload, "answers"):
             lines.append(indent(f"A {answer.get('question_id')}: {answer.get('answer', '')}"))
             if answer.get("evidence"):
-                lines.append(indent("根拠: " + ", ".join(map(str, answer["evidence"])), "      "))
+                lines.append(indent("根拠: " + ", ".join(texts(answer["evidence"])), "      "))
         if payload.get("include"):
-            lines.append(indent("追加した資料: " + ", ".join(map(str, payload["include"]))))
+            lines.append(indent("追加した資料: " + ", ".join(texts(payload["include"]))))
     elif kind == "review_result":
         lines.append(indent(f"判定: {payload.get('verdict')} / 確認範囲: {payload.get('coverage')}"))
         if payload.get("summary"):
             lines.append(indent(payload["summary"]))
-        for finding in payload.get("findings", []):
+        for finding in items(payload, "findings"):
             lines.append(indent(f"- [{finding.get('severity')}] {finding.get('finding_id')} "
                                 f"{finding.get('file')}:{finding.get('line')} {finding.get('message', '')}"))
             if finding.get("suggestion"):
-                lines.append(indent("提案: " + finding["suggestion"], "        "))
-        for item in payload.get("prior_dispositions", []):
+                lines.append(indent(f"提案: {finding['suggestion']}", "        "))
+        for item in items(payload, "prior_dispositions"):
             lines.append(indent(f"- 前回 {item.get('finding_id')}: {item.get('status')} — {item.get('reason', '')}"))
-        for limitation in payload.get("limitations", []):
+        for limitation in texts(payload.get("limitations")):
             lines.append(indent("制約: " + limitation))
     elif kind == "response":
-        for item in payload.get("responses", []):
+        for item in items(payload, "responses"):
             lines.append(indent(f"- {item.get('finding_id')}: {item.get('action')} — {item.get('reason', '')}"))
     elif kind == "repair" and payload.get("error"):
-        lines.append(indent("出力の修正を依頼: " + payload["error"]))
+        lines.append(indent(f"出力の修正を依頼: {payload['error']}"))
     elif kind == "new_session" and payload.get("error"):
-        lines.append(indent("以前の会話を再開できないため新しい会話で実施: " + payload["error"]))
+        lines.append(indent(f"以前の会話を再開できないため新しい会話で実施: {payload['error']}"))
     elif kind in ("failed", "timeout", "cancelled") and payload.get("error"):
-        lines.append(indent("エラー: " + payload["error"]))
+        lines.append(indent(f"エラー: {payload['error']}"))
     elif kind == "model_retry" and payload:
         lines.append(indent(f"モデル: {payload.get('model') or 'CLI既定'} / effort: {payload.get('effort') or 'CLI既定'}"))
     return "\n".join(lines)
@@ -170,9 +229,11 @@ def events(run, state):
     if not (isinstance(directory, str) and DIRECTORY.fullmatch(directory)):
         directory = state["review_id"]
     try:
-        lines = (run / "reviews" / directory / "events.jsonl").read_text().splitlines()
-    except OSError:
-        return []
+        data = safe_files.read(run / "reviews" / directory / "events.jsonl", run, EVENTS_LIMIT)
+    except (OSError, ValueError):
+        return []  # 無い・リンク・通常のファイルでないものは読まない。
+    # 区切りは改行だけ。str.splitlines は JSON の文字列中の U+2028 などでも行を割ってしまう。
+    lines = data[:EVENTS_LIMIT].decode("utf-8", "replace").split("\n")
     records = []
     for line in lines:
         try:
@@ -180,6 +241,7 @@ def events(run, state):
         except ValueError:
             continue  # 書き込み途中の末尾行は次回の読み込みで表示する。
         if isinstance(record, dict):
+            record["timestamp"] = number(record.get("timestamp"))
             records.append(record)
     return records
 
@@ -259,6 +321,10 @@ def main():
     except ValueError as error:
         print(clean(error), file=sys.stderr)
         return 2
+    except Exception as error:  # noqa: BLE001 -- 書き換えられうる記録で表示が落ちても 1 行で知らせる
+        print(f"相互監査の記録を表示できませんでした（記録が壊れている可能性があります）: "
+              f"{clean(type(error).__name__)}: {clean(error)}", file=sys.stderr)
+        return 1
     return 0
 
 

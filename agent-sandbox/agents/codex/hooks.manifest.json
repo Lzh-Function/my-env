@@ -22,7 +22,6 @@
       "event": "PostToolUse",
       "matcher": "Bash",
       "entries": [
-        {"script": "git_worktree_auto_create.py"},
         {"script": "update_run_status.py"},
         {"script": "record_file_changes.py"}
       ]
@@ -43,5 +42,5 @@
       ]
     }
   ],
-  "ignored": ["worker_hook.py"]
+  "ignored": ["worker_hook.py", "shell_words.py", "git_worktree_auto_create.py"]
 }

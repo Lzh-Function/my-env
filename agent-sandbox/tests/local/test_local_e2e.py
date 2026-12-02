@@ -238,7 +238,7 @@ class LocalEndToEnd(unittest.TestCase):
         tmux = ["tmux"]
         started = self.cli(self.root, "group", "start", "--no-attach", env=env)
         self.assertIn("tmux attach -t agentrun-group", started.stdout)
-        group = next((self.home / ".agentrun/shared/overseer/groups").iterdir())
+        group = next((self.home / ".agentrun/shared/groups").iterdir())
 
         def ready():
             runs = [group / "members" / f"{agent}.run" for agent in AGENTS]

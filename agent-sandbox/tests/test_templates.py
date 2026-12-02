@@ -74,8 +74,9 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual((saved["mode"], saved["agent"]), ("assist", "claude"))
         self.assertIn(f"{self.data}:/data:rw", saved["args"])
         self.assertNotIn("77", saved["args"])
+        # The run joined job 77: its CPU count came from that job, so it is not kept (G2 fix).
         agent, _repo, cpus, mem, _name, *binds = self.expand("--template", "from-run")
-        self.assertEqual((agent, cpus, mem, binds), ("claude", "6", "24G", [f"{self.data}:/data:rw"]))
+        self.assertEqual((agent, cpus, mem, binds), ("claude", "", "24G", [f"{self.data}:/data:rw"]))
 
     def test_run_launched_elsewhere_is_found_through_the_launch_registry(self):
         other = self.root / "other project/.agent-runs/20261113_130000_assist_codex"
@@ -91,7 +92,9 @@ class TemplateTests(unittest.TestCase):
         self.agentrun("template", "save", "elsewhere", "--from", other.name)
         saved = json.loads((self.store / "elsewhere.json").read_text())
         self.assertEqual((saved["agent"], saved["source"]), ("codex", f"run {other.name}"))
-        self.assertIn("5", saved["args"])
+        # Joined job 88: the CPU count taken from it is not kept (G2 fix).
+        self.assertNotIn("--cpus", saved["args"])
+        self.assertIn(str(self.root), saved["args"])
         rows = subprocess.run(["python3", str(LAUNCHER.parent / "templates.py"), "runs", str(self.root / ".agent-runs")],
                               cwd=self.root, env=self.env, check=True, capture_output=True, text=True).stdout
         self.assertIn(other.name, rows)

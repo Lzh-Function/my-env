@@ -341,10 +341,24 @@ def command_render(args: argparse.Namespace) -> int:
 COMMENT = re.compile(r"(?<!\\)%.*")
 NUMBER = re.compile(r"(?<![A-Za-z\d.])\d+(?:(?:,|\{,\})\d{3})*(?:\.\d+)?(?!\d)")
 # Arguments that hold keys, paths or layout values rather than claims.
+# A length (5cm, 2pt) is layout only where TeX takes one: a whole [option] or {argument}, after
+# "key=", after a spacing primitive or a length register (\parskip 2pt), with its glue
+# ("6pt plus 2pt minus 1fil"), or as a TikZ coordinate whose parts carry units: (2cm,1cm), (30:1cm).
+# In prose "95 in the test set" or "a 5 mm crystal" are claims.
+UNITS = r"(?:pt|mm|cm|em|ex|in|bp|sp|pc|dd|cc|mu)"
+LENGTH = r"-?\d*\.?\d+\s*" + UNITS
+GLUE = (LENGTH + r"\b(?:\s*plus\s*-?\d*\.?\d+\s*(?:fil{1,3}|" + UNITS + r")\b)?"
+        r"(?:\s*minus\s*-?\d*\.?\d+\s*(?:fil{1,3}|" + UNITS + r")\b)?")
+COORDINATE_PART = r"\s*-?\d*\.?\d+" + UNITS + r"?\s*"
 NON_CLAIM = re.compile(
     r"\\(?:label|ref|cref|Cref|eqref|autoref|pageref|nameref|cite\w*|\w*cite|includegraphics|input|include"
     r"|url|href|begin|end|vspace|hspace|fontsize|setlength|addtolength)\*?(?:\[[^\]]*\])*(?:\{[^{}]*\})*"
-    r"|\d*\.?\d+\s*(?:pt|mm|cm|em|ex|in|bp)\b|\d*\.?\d+\\(?:text|line|column|paper)width|\\\\\[[^\]]*\]"
+    r"|(?<=[\[{])\s*-?\d*\.?\d+" + UNITS + r"\s*(?=[\]},])"
+    r"|=\s*" + GLUE + r"|\\(?:vspace\*?|hspace\*?"
+    r"|[A-Za-z]*(?:skip|kern|sep|indent|width|height|depth|margin|offset|rule))(?![A-Za-z])\s*=?\s*" + GLUE
+    + r"|\((?=[^()]*\d" + UNITS + r"(?![A-Za-z]))" + COORDINATE_PART + r"[,:]" + COORDINATE_PART
+    + r"(?:," + COORDINATE_PART + r")?\)"
+    r"|\d*\.?\d+\\(?:text|line|column|paper)width|\\\\\[[^\]]*\]"
     r"|_(?:\{[^{}]*\}|\d+)")  # math subscripts are indices, not quantities
 SOURCE_MARK = re.compile(r"\\(?:cite\w*|\w*cite|ref|cref|Cref|eqref|autoref|pageref|label)\b")
 CITE_WITH_LOCATION = re.compile(r"\\\w*cite\w*\*?\[[^\]]+\]")
@@ -409,10 +423,17 @@ def find_summary(project: Path, files: list[Path]) -> tuple[Path, int, int] | No
     for opening, closing in ((r"\begin{abstract}", r"\end{abstract}"), (SUMMARY_BEGIN, SUMMARY_END)):
         for path in files:
             lines = tex_lines(path)
-            starts = [i for i, line in enumerate(lines, 1) if line.strip().startswith(opening)]
+            if opening.startswith("%"):  # the markers are comment lines of their own
+                code = [line.strip() if line.strip().startswith(opening) or line.strip().startswith(closing)
+                        else "" for line in lines]
+            else:  # the environment may open and close anywhere on a line, even on the same one
+                code = [COMMENT.sub("", line) for line in lines]
+            starts = [i for i, line in enumerate(code, 1) if opening in line]
             if not starts:
                 continue
-            ends = [i for i, line in enumerate(lines, 1) if line.strip().startswith(closing) and i > starts[0]]
+            after = code[starts[0] - 1].split(opening, 1)[1]
+            ends = [i for i, line in enumerate(code, 1)
+                    if (i == starts[0] and closing in after) or (i > starts[0] and closing in line)]
             if not ends:
                 raise ValueError(f"{relative(project, path)}:{starts[0]}: '{opening}' has no matching '{closing}'")
             return path, starts[0], ends[0]

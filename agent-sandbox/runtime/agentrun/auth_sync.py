@@ -8,14 +8,54 @@ directories and from explicit paths; only runs whose Slurm job is running are up
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 
 from agent_cli import CREDENTIALS
 from common_util import JOB_ID, backend, live, local_state, registry, squeue_running, unique_runs
+import safe_files
 import sessions
+
+WORKER, REVIEWER = "worker HOME", "reviewer HOME"
+MAX_CREDENTIAL = 1024 * 1024
+
+
+def entry(run):
+    return hashlib.sha256(str(Path(run).resolve()).encode()).hexdigest()[:16]
+
+
+def delivered_dir(store):
+    """What was last put into each registered run's HOMEs (sha256 per file), kept outside the run:
+    a CLI that refreshed its token in the session has a file that differs from it."""
+    return Path(store).parent / "auth-delivered"
+
+
+def read_delivered(store, run):
+    try:
+        value = json.loads((delivered_dir(store) / (entry(run) + ".json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def write_delivered(store, run, value):
+    directory = delivered_dir(store)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    safe_files.write(directory / (entry(run) + ".json"), json.dumps(value, indent=2) + "\n", directory)
+
+
+def digest(raw):
+    return None if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+def current(run, home, relative):
+    """The bytes of a credential in a run HOME (None when absent); links are never followed."""
+    try:
+        return safe_files.read(home / relative, run, limit=MAX_CREDENTIAL)
+    except FileNotFoundError:
+        return None
 
 
 def register(store, run):
@@ -23,9 +63,20 @@ def register(store, run):
     directory = registry(store)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     run = Path(run).resolve()
-    link = directory / hashlib.sha256(str(run).encode()).hexdigest()[:16]
+    link = directory / entry(run)
     link.unlink(missing_ok=True)
     link.symlink_to(run, target_is_directory=True)
+    # Registered right after the credentials were staged: what the run starts with.
+    staged = {}
+    for agent, files in CREDENTIALS.items():
+        for relative in files:
+            try:
+                raw = current(run, run / "home", Path(relative))
+            except (OSError, ValueError):
+                raw = None
+            if raw is not None:
+                staged[relative] = digest(raw)
+    write_delivered(store, run, {WORKER: staged})
 
 
 def running_jobs():
@@ -46,10 +97,7 @@ def running_jobs():
 
 
 def job_of(run):
-    try:
-        return (run / "live/slurm_job_id.txt").read_text().strip()
-    except OSError:
-        return ""
+    return sessions.job_of(run)
 
 
 def candidates(store, jobs, scan):
@@ -62,6 +110,7 @@ def candidates(store, jobs, scan):
                 found.append(run)
             else:
                 link.unlink(missing_ok=True)
+                (delivered_dir(store) / (link.name + ".json")).unlink(missing_ok=True)
     roots = [Path(path) for path in scan] + [Path(path) for path in (jobs or {}).values() if path]
     for root in roots:
         found.extend(sessions.runs(root / ".agent-runs"))
@@ -69,43 +118,61 @@ def candidates(store, jobs, scan):
         (jobs is not None and job_of(run) in jobs) or local_state(run) == "running")]
 
 
-def write(home, relative, raw):
+def write(run, home, relative, raw):
     # The run HOME is writable from the capsule; never follow its links out of it.
     target = home / relative
-    root = home.resolve()
-    parent = target.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    if parent.resolve() != root / relative.parent:
-        raise ValueError(f"refusing a redirected credential path: {target}")
-    if target.is_file() and not target.is_symlink() and target.read_bytes() == raw:
-        return False
-    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            os.chmod(temporary, 0o600)
-            stream.write(raw)
-            stream.flush()
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
+    try:
+        if current(run, home, relative) == raw:
+            return False
+    except (OSError, ValueError):
+        pass  # not a regular file there: replaced below (a link at the name is never written through)
+    try:
+        safe_files.write(target, raw, run)
+    except safe_files.UnsafePath as error:
+        # Name the credential's own path (the error names only the step that was refused).
+        raise safe_files.UnsafePath(f"{target} に書き込みません（途中がシンボリックリンクか、"
+                                    f"フォルダではありません）: {error}") from error
     return True
 
 
-def sync(store, agent, run):
+def sync(store, agent, run, notes=None):
+    """Give the run the store's credentials, except where its CLI refreshed them since they were
+    last delivered: that refreshed token is newer than the store's (an import --all would
+    otherwise bring back a refresh token the provider has already replaced)."""
     home = run / "home"
-    homes = [("worker HOME", home)]
+    homes = [(WORKER, home)]
     reviewer = home / ".reviewer" / agent
-    if reviewer.is_dir() and not reviewer.is_symlink():
-        homes.append(("reviewer HOME", reviewer))
+    if safe_files.no_links(reviewer, run) and reviewer.is_dir():
+        homes.append((REVIEWER, reviewer))
+    delivered = read_delivered(store, run)
+    # What each HOME had before this sync: the loop records the new digests in delivered, and the
+    # reviewer HOME (no record of its own) must still be compared with the worker's old one.
+    base = {label: dict(values) for label, values in (delivered or {}).items() if isinstance(values, dict)}
     updated = []
-    for relative in map(Path, CREDENTIALS[agent]):
+    for relative in CREDENTIALS[agent]:
         source = Path(store) / agent / relative
         if not source.is_file():
             continue
         raw = source.read_bytes()
         for label, target in homes:
-            if write(target, relative, raw) and label not in updated:
+            if delivered is not None:
+                # The reviewer HOME starts as a copy of the worker's: the same starting point.
+                given = base.get(label, {}).get(relative, base.get(WORKER, {}).get(relative))
+                try:
+                    now = current(run, target, Path(relative))
+                except (OSError, ValueError):
+                    now = None  # not a regular file: replaced, never written through
+                if now is not None and now != raw and digest(now) != given:
+                    if digest(raw) != given and notes is not None:
+                        notes.append(f"{label} の {relative}（起動後にセッションが認証を更新済みのため、上書きしません。"
+                                     "新しい認証で続けるには、そのセッションを終えてから resume してください）")
+                    continue
+            if write(run, target, Path(relative), raw) and label not in updated:
                 updated.append(label)
+            if delivered is not None:
+                delivered.setdefault(label, {})[relative] = digest(raw)
+    if delivered is not None:
+        write_delivered(store, run, delivered)
     return updated
 
 
@@ -137,14 +204,17 @@ def main():
     rc = 0
     for run in runs:
         for agent in args.agent:
+            notes = []
             try:
-                updated = sync(args.store, agent, run)
+                updated = sync(args.store, agent, run, notes)
             except (OSError, ValueError) as error:
                 print(f"[FAIL] {agent} -> {run}: {error}", file=sys.stderr)
                 rc = 1
                 continue
             if updated:
                 print(f"[SYNCED] {agent} -> {run} ({', '.join(updated)})")
+            for note in notes:
+                print(f"[KEPT] {agent} -> {run}: {note}")
     return rc
 
 

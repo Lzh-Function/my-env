@@ -105,8 +105,8 @@ def midturn(payload: dict) -> str | None:
         return None  # a Claude Code subagent: messages are for the main agent
     note = messages("hook-midturn")
     if note:
-        note = ("Messages for this session arrived while you were working. Handle them as the shared "
-                "rules say (they are the user's requests), then continue.\n\n" + note)
+        note = ("Messages for this session arrived while you were working. Handle each as the shared "
+                "rules say for its heading, then continue.\n\n" + note)
     reason = progress(payload)
     return "\n\n".join(part for part in (note, reason) if part) or None
 
@@ -141,8 +141,8 @@ def stop(payload: dict) -> str | None:
     reason = log_line(payload)
     if not note:
         return reason
-    note = ("Messages for this session arrived while you were working. Handle them now as the shared "
-            "rules say (they are the user's requests).\n\n" + note)
+    note = ("Messages for this session arrived while you were working. Handle each now as the shared "
+            "rules say for its heading.\n\n" + note)
     return note + ("\n\n" + reason if reason else "")
 
 

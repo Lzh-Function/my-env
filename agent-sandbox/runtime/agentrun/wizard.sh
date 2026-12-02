@@ -311,6 +311,18 @@ wizard_template_manage() {
     done
 }
 
+# Reviewer settings (AGENT_REVIEW_*) and the GitHub broker's file as they were when the wizard
+# started. A template only sets reviewer settings that are unset, and a resume source sets them
+# too: choosing again starts from these, so an earlier choice never stays behind.
+wizard_reset_choice_env() {
+    local key
+    for key in "${REVIEW_ENV_KEYS[@]}"; do
+        if [ -n "${RESUME_ENV_INPUT[$key]+x}" ]; then export "$key=${RESUME_ENV_INPUT[$key]}"
+        else unset "$key"; fi
+    done
+    DEFAULT_GH_ENV_FILE="$_RESUME_DEFAULT_GH_ENV_FILE"
+}
+
 # Offer the templates saved for this mode; a chosen template replaces the current values.
 wizard_template() {
     local -a rows options=()
@@ -322,15 +334,17 @@ wizard_template() {
     while :; do
         choice="$(wizard_select 'テンプレートから始めますか？' "${options[@]}")" || return $?
         if [ "$choice" = "$WIZARD_NO_TEMPLATE" ]; then
+            [ -z "$TEMPLATE_NAME" ] || wizard_reset_choice_env
             TEMPLATE_NAME='' WIZARD_TEMPLATE_KEEP=0
             return 0
         fi
         name="${choice%% *}"
         # Check in a subshell first: parse_run_args exits on an unusable value.
-        if ! detail="$( (parse_run_args --template "$name") 2>&1 >/dev/null)"; then
+        if ! detail="$( (wizard_reset_choice_env; parse_run_args --template "$name") 2>&1 >/dev/null)"; then
             wizard_banner "テンプレート「$name」は使えません: $detail" || return $?
             continue
         fi
+        wizard_reset_choice_env
         parse_run_args --template "$name"
         PROMPT="$prompt"
         detail="$(template_tool show "$name")"
@@ -442,6 +456,11 @@ wizard_step() {
                 MEM="$cli_mem"; CPUS="$cli_cpus"; TIME_LIMIT="$cli_time"; loaded_source=''
                 [ "$choice" = "${TEMPLATE_MODE:-}" ] || TEMPLATE_NAME=''
                 WIZARD_TEMPLATE_KEEP=0
+                # What a template or a resumed run set comes from that choice, made again after this.
+                if [ "$mode" = resume ] || [ -z "$TEMPLATE_NAME" ]; then
+                    wizard_reset_choice_env
+                    resolve_gh_broker 2>/dev/null
+                fi
             fi
             mode="$choice"
             ;;
@@ -475,8 +494,25 @@ wizard_step() {
             mapfile -t values <<< "$fields"
             if [ "$source" != "$loaded_source" ]; then
                 local fallback_mem="$MEM" fallback_cpus="$CPUS" fallback_time="$TIME_LIMIT" overlap_job="$OVERLAP_JOB"
-                local -a fallback_binds=("${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}")
-                load_resume_settings "$source" "${wizard_resume_overrides[@]}" || return $?
+                local -a fallback_binds=("${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}") resume_extra=()
+                local detail
+                # Tried in a subshell first: a saved bind or secrets file that is gone ends
+                # parse_run_args with exit, which would end the wizard.
+                if ! detail="$( (load_resume_settings "$source" "${wizard_resume_overrides[@]+"${wizard_resume_overrides[@]}"}") 2>&1 >/dev/null)"; then
+                    if ! (load_resume_settings "$source" "${wizard_resume_overrides[@]+"${wizard_resume_overrides[@]}"}" --no-binds --no-secrets) >/dev/null 2>&1; then
+                        wizard_banner "この run は再開できません:"$'\n'"$detail" || return $?
+                        return 11
+                    fi
+                    rc=0
+                    wizard_confirm "この run の保存された設定をそのままでは使えません:"$'\n'"$detail"$'\n\n'"保存された bind mount と秘密情報ファイルを外して読み込みますか？（bind mount は次の手順で追加し直せます）" 1 || rc=$?
+                    case "$rc" in
+                        0) resume_extra=(--no-binds --no-secrets) ;;
+                        1|10) return 11 ;;
+                        *) return "$rc" ;;
+                    esac
+                fi
+                load_resume_settings "$source" "${wizard_resume_overrides[@]+"${wizard_resume_overrides[@]}"}" \
+                    "${resume_extra[@]+"${resume_extra[@]}"}" || return $?
                 # The overlap choice belongs to this launch, not to the saved run.
                 OVERLAP_JOB="$overlap_job"
                 # Pre-feature synthetic/old sessions may have no launch script at all.
@@ -490,7 +526,9 @@ wizard_step() {
                 fi
                 loaded_source="$source"
             fi
-            AGENT="${values[0]}" REPO="${values[1]}" profile="${values[2]}" selected="$choice"
+            # The conversation's repository, unless the wizard was started with --repo.
+            AGENT="${values[0]}" profile="${values[2]}" selected="$choice"
+            [ -n "${WIZARD_EXPLICIT[repo]:-}" ] || REPO="${values[1]}"
             is_profile "$profile" || return 2 ;;
         preview)
             if wizard_confirm '直近の会話を表示しますか？' 0; then
@@ -548,7 +586,8 @@ wizard_finish() {
         wizard_banner "$REPO では既に agentrun が動いています。確保ジョブや実行中のジョブの中で起動するときは、別のリポジトリか git worktree を選んでください" || return $?
         return 10
     fi
-    if [ "$mode" = resume ]; then args=("$source" --no-binds)
+    # resume gets the repository shown here (the conversation's, or the wizard's --repo).
+    if [ "$mode" = resume ]; then args=("$source" --repo "$REPO" --no-binds)
     else args=(--agent "$AGENT" --repo "$REPO"); fi
     # A session in a hold job or another running job uses that job's resources.
     if [ -n "$OVERLAP_JOB" ]; then args+=(--overlap "$OVERLAP_JOB")

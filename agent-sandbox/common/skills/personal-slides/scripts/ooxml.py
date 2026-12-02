@@ -1442,7 +1442,10 @@ def raw_parts(path, slide_number=None, parts=None):
                         names.append(inner["target"])
     result = {}
     for name in dict.fromkeys(names):
-        root = package.xml(name)
+        try:
+            root = package.xml(name)
+        except etree.XMLSyntaxError:
+            root = None  # an image, font or other binary part
         if root is None:
             result[name] = None if name not in package.names else f"<binary part, {len(package.blob(name))} bytes>"
         else:

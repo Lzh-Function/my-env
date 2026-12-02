@@ -80,25 +80,64 @@ def load(name):
     return data
 
 
+def goal_path(name):
+    """A goal copied from a run (from_run) is kept next to its template."""
+    return path_of(name).with_name(name + ".goal.yaml")
+
+
 def save(name, data, force):
     path = path_of(name)
+    data = dict(data)
+    goal = data.pop("goal_text", None)
     check_args(data["args"])
     if path.exists() and not force:
         raise FileExistsError("同じ名前のテンプレートがあります: " + name)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if goal is not None:
+        copy = goal_path(name)
+        common_util.replace_text(copy, goal, copy.with_name(copy.name + ".tmp"), 0o600)
+        data["args"] = [str(copy) if i and data["args"][i - 1] == "--goal" else value
+                        for i, value in enumerate(data["args"])]
     data = {"version": 1, "name": name, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), **data}
     common_util.replace_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                              path.with_name(path.name + ".tmp"), 0o600)
 
 
+def inside(path, folder):
+    try:
+        Path(os.path.realpath(path)).relative_to(os.path.realpath(folder))
+        return True
+    except ValueError:
+        return False
+
+
 def from_run(run):
-    """実行中・終了済みの run が保存した起動設定をテンプレートにする。"""
+    """実行中・終了済みの run が保存した起動設定をテンプレートにする。
+
+    目標ファイルは run の中の goal.yaml ではなく、起動時に指定された元のファイルを指す（バッチの
+    run は終了時に改名され、run の中を指すテンプレートは切れる）。元のファイルがもうなければ、
+    run の goal.yaml をテンプレートの隣に写して、それを指す。"""
     manifest = sessions.manifest(run)
     if manifest["mode"] not in MODES:
         raise ValueError("この run の mode はテンプレートにできません: " + manifest["mode"])
-    env = run_settings.load(run)["review_env"]
+    saved = run_settings.load(run)
+    args, goal_text = run_settings.args(run), None
+    for index in range(len(args) - 1):
+        if args[index] != "--goal" or not args[index + 1]:
+            continue
+        original = saved["options"].get("goal", "")
+        if original and not inside(original, run) and Path(original).is_file():
+            args[index + 1] = original
+        else:
+            try:
+                goal_text = run_settings.read(run / "goal.yaml", run).decode("utf-8")
+            except (OSError, ValueError, UnicodeError) as error:
+                raise ValueError(f"この run の目標ファイルが見つかりません（{original or 'goal.yaml'}）: {error}") from None
+            print("元の目標ファイルがないので、run に残っていた goal.yaml をテンプレートに写します"
+                  "（エージェントが書き換えられる場所にあったので、中身を確かめてください）", file=sys.stderr)
     return {"mode": manifest["mode"], "agent": manifest["agent"], "submit": 0,
-            "args": run_settings.args(run), "env": env, "source": "run " + manifest["run_id"]}
+            "args": args, "env": saved["review_env"], "source": "run " + manifest["run_id"],
+            **({"goal_text": goal_text} if goal_text is not None else {})}
 
 
 def names(mode=None):
@@ -193,10 +232,7 @@ def candidate_runs(parent):
             run_settings.load(run)
         except (ValueError, OSError, UnicodeError):
             continue
-        try:
-            job = (run / "live/slurm_job_id.txt").read_text().strip()
-        except OSError:
-            job = ""
+        job = sessions.job_of(run)
         here = common_util.local_state(run) == "running"
         active = here or job in running
         state = "[実行中（このマシン）]" if here else f"[実行中 job {job}]" if active else "[終了]"
@@ -247,6 +283,7 @@ def main():
             if not path.is_file():
                 raise ValueError("テンプレートがありません: " + options.target)
             path.unlink()
+            goal_path(options.target).unlink(missing_ok=True)
             print("テンプレートを削除しました: " + options.target)
         elif options.action == "runs":
             for label in candidate_runs(Path(options.target)):

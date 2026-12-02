@@ -66,12 +66,14 @@ backend_smoke_submit() {
 
 backend_run_interactive() {
     local run_dir="$1" repo_abs="$2"
+    # The scripts run only as write_plan wrote them (runtime/agentrun/lib/run_checked.sh).
     run_interactive_session "$run_dir" "$repo_abs" "このマシン（ローカル版）" \
-        python3 "$LOCAL_SESSION" run "$run_dir" -- bash "$run_dir/apptainer_exec.sh"
+        python3 "$LOCAL_SESSION" run "$run_dir" -- \
+        bash "$ROOT_DIR/runtime/agentrun/lib/run_checked.sh" "$EXEC_SHA256" "$run_dir/apptainer_exec.sh"
 }
 
 backend_submit() {
-    python3 "$LOCAL_SESSION" detach "$1" -- bash "$1/submit.sbatch"
+    python3 "$LOCAL_SESSION" detach "$1" -- bash "$ROOT_DIR/runtime/agentrun/lib/run_checked.sh" "$SUBMIT_SHA256" "$1/submit.sbatch"
 }
 
 backend_prepared_note() {

@@ -7,6 +7,7 @@ Read-only: nothing here changes runs, jobs or the launch registry.
 """
 
 import argparse
+import stat
 import sys
 from pathlib import Path
 
@@ -29,9 +30,10 @@ def candidate_runs(jobs, scan):
     return unique_runs(run for run in found if run.is_dir())
 
 
-def read(path):
+def read(path, limit=4096):
+    # live/ is writable from the container: a link there is not followed, a FIFO does not block.
     try:
-        return path.read_text().strip()
+        return sessions.read_bytes(path, limit)[:limit].decode("utf-8", "replace").strip()
     except OSError:
         return ""
 
@@ -57,11 +59,16 @@ def describe(run, now):
         overlap_job = run_settings.load(run).get("overlap_job", "")
     except (ValueError, OSError, UnicodeError):
         overlap_job = ""
-    updates = [path.stat().st_mtime for path in (run / "live").iterdir() if path.is_file()]
-    try:
-        task = (run / "live/current_task.md").read_text(encoding="utf-8").strip().splitlines()[0]
-    except (OSError, IndexError, UnicodeError):
-        task = ""
+    updates = []
+    for path in (run / "live").iterdir():
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            updates.append(info.st_mtime)
+    lines = read(run / "live/current_task.md", 65536).splitlines()
+    task = lines[0].strip() if lines else ""
     return {
         "run": run, "agent": manifest["agent"], "mode": manifest["mode"], "repo": manifest["repo"],
         "overlap": bool(overlap_job), "updated": ago(now - max(updates)) if updates else "",

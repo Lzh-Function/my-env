@@ -1352,13 +1352,15 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertIn("tmux attach -t agentrun-group", started.stdout)
         windows = command(["tmux", "list-windows", "-t", "agentrun-group", "-F", "#{window_name}"]).stdout.split()
         self.assertEqual(windows, ["chat", "claude", "codex", "antigravity"])
-        group = next((shared / "overseer/groups").iterdir())
+        group = next((shared / "groups").iterdir())
 
         def ready():
             runs = [group / "members" / f"{agent}.run" for agent in ("claude", "codex", "antigravity")]
             if not all(path.exists() for path in runs):
                 return False
-            return all((Path(path.read_text().strip()) / "live/.agent_stopped_at").exists() for path in runs)
+            # After a resume a member's .run is empty until the new run reports its folder.
+            folders = [path.read_text().strip() for path in runs]
+            return all(folders) and all((Path(folder) / "live/.agent_stopped_at").exists() for folder in folders)
 
         self.wait(ready, 240)
         # The user speaks in the input pane (the active pane of the chat window).

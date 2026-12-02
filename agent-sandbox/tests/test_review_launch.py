@@ -138,7 +138,8 @@ if {crash!r}:
     state['reviewer_pid']=active[0]['pid']
     os.kill(services[0],signal.SIGKILL)
 else:
-    for _ in range(15):
+    deadline=time.monotonic()+60  # as above: the reviewer starts slowly when the machine is busy
+    while time.monotonic()<deadline:
         state=call('events',state['review_id'],'--after',str(state['cursor']),'--wait-seconds','1')
         if state['status']=='waiting_reply':break
     assert state['status']=='waiting_reply',state

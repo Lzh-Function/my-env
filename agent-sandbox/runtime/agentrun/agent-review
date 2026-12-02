@@ -10,14 +10,21 @@ import time
 from pathlib import Path
 
 
-def call(action, params, timeout=30):
+def call(action, params, timeout=120):
+    # events waits up to 20 s for news and then checks the snapshot against the files (Git and
+    # hashes, which take a while on a large snapshot on a shared file system), so allow well over that.
     endpoint = os.environ.get("AGENT_REVIEW_SOCKET")
     if not endpoint:
         raise ValueError("agent-review is available inside an agentrun capsule")
     with socket.socket(socket.AF_UNIX) as client:
         # The first model listing installs the reviewer CLI, so callers may wait longer.
         client.settimeout(timeout)
-        client.connect(endpoint)
+        try:
+            client.connect(endpoint)
+        except (FileNotFoundError, ConnectionRefusedError) as error:
+            # review_launch starts the session even when the service could not start.
+            raise ValueError("The cross-review service is not running in this session; "
+                             "see live/review_service.log in the run folder") from error
         client.sendall(
             (json.dumps({"action": action, "params": params}) + "\n").encode()
         )
