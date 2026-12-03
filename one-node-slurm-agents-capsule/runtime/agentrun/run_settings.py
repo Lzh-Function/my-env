@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Codex keeps its guards outside config.toml (/etc/codex/requirements.toml, read-only), so its
 # file is carried over whole.
 GUARDS = {
-    "claude": ("hooks", "disableAllHooks", "allowManagedHooksOnly"),
+    "claude": ("hooks", "disableAllHooks", "allowManagedHooksOnly", "isolatePeerMachines"),
     "antigravity": ("enableTerminalSandbox", "disableAllHooks"),
 }
 # Deny rules earlier versions had and this one dropped on purpose: not carried over from a saved file.

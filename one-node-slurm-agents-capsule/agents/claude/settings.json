@@ -153,6 +153,17 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session_log.py"
+          }
+        ]
+      }
     ]
   },
   "language": "japanese",

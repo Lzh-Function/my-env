@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -747,12 +748,21 @@ def reply_after(run: Run, since: float, limit: int | None = REPLY_CHARS) -> str:
 REPLY_GRACE = 15.0  # a CLI may write its last words to its record a little after the Stop hook ran
 
 
+class TurnFailed(Exception):
+    """The agent's turn ended on an error (Claude's StopFailure hook): no reply is coming."""
+
+    def __init__(self, error: str):
+        super().__init__(error)
+        self.error = error
+
+
 def wait_reply(run_path: Path, ident: str, timeout: float, limit: int | None = None, poll: float = 2.0,
                on_wait=None) -> str:
     """Wait until the message `ident` reached the run's agent and the agent ended a turn after it;
     return what it said since (all of it unless `limit`). TimeoutError when `timeout` seconds pass
-    first; ValueError when the message is gone or the session ended before replying. `on_wait` is
-    called between checks (whatever it raises ends the wait)."""
+    first; ValueError when the message is gone or the session ended before replying; TurnFailed
+    when the turn ended on an error. `on_wait` is called between checks (whatever it raises ends
+    the wait)."""
     run_path = Path(run_path)
     folder = run_path / "live"
     deadline = time.monotonic() + timeout
@@ -762,6 +772,13 @@ def wait_reply(run_path: Path, ident: str, timeout: float, limit: int | None = N
         if message is None:
             raise ValueError(f"message {ident} is not in {run_path.name}'s inbox")
         delivered = message.get("delivered_at")
+        if isinstance(delivered, (int, float)):
+            failed, error, stopped_before = inbox.failed_mark(folder)
+            # A failure after the turn had already stopped once (Claude's Stop hook asks for one more
+            # step, the session log line, and that request may hit the limit) leaves the reply in
+            # place: it is read below. Only a turn that failed before any stop has no reply.
+            if failed > delivered and not stopped_before > delivered:
+                raise TurnFailed(error)
         if isinstance(delivered, (int, float)) and inbox.stopped_at(folder) > delivered:
             replied_at = replied_at or time.monotonic()
             text = reply_after(Run(run_path, sessions.manifest(run_path)), delivered, limit)
@@ -774,6 +791,102 @@ def wait_reply(run_path: Path, ident: str, timeout: float, limit: int | None = N
         if on_wait is not None:
             on_wait()
         time.sleep(max(0.05, min(poll, deadline - time.monotonic())))
+
+
+def activity(run_path: Path) -> float:
+    """When the run's agent last wrote to its conversation record (0.0 when none is found): a CLI
+    at work writes its messages and tool calls there as it goes."""
+    run_path = Path(run_path)
+    try:
+        run = Run(run_path, sessions.manifest(run_path))
+        paths = transcript_files(run)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return 0.0
+    latest = 0.0
+    for path, _provider in paths:
+        try:
+            latest = max(latest, path.stat().st_mtime)
+        except OSError:
+            continue
+    return latest
+
+
+RATE_TAIL = 512 * 1024  # bytes read from the end of a Codex record when looking for its rate limits
+
+
+def rate_limits(run_path: Path) -> dict | None:
+    """Codex's last reported use of its plan's limits, from its own record (the token_count events
+    carry them): {"primary": {"used_percent", "window_minutes", "resets_at"}, "secondary": ...,
+    "at": when it was reported}. None when the run is not Codex's or no record has them (the format
+    is Codex's own and may change: a reader that finds none says so and goes on)."""
+    run_path = Path(run_path)
+    try:
+        run = Run(run_path, sessions.manifest(run_path))
+        if run.agent != "codex":
+            return None
+        paths = [path for path, _provider in transcript_files(run)]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    paths.sort(key=lambda path: path.stat().st_mtime if path.exists() else 0.0, reverse=True)
+    for path in paths:
+        try:
+            with open_transcript(path, run.store) as stream:
+                binary = stream.buffer
+                size = binary.seek(0, os.SEEK_END)
+                binary.seek(max(0, size - RATE_TAIL))
+                lines = binary.read(RATE_TAIL).decode("utf-8", errors="replace").splitlines()
+        except (OSError, ValueError):
+            continue
+        for line in reversed(lines):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            found = limits_of(record)
+            if found is not None:
+                return found
+    return None
+
+
+def finite(value, low: float, high: float) -> float | None:
+    """A JSON number from a record the agent can write, when it is finite and within [low, high]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return value if math.isfinite(value) and low <= value <= high else None
+
+
+def limits_of(record) -> dict | None:
+    payload = record.get("payload") if isinstance(record, dict) else None
+    limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+    if not isinstance(limits, dict):
+        return None
+    try:
+        at = datetime.fromisoformat(str(record.get("timestamp", ""))[:40].replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        at = None
+    at = finite(at, 1, 1e10) if at is not None else None
+    found = {"at": at}
+    for window in ("primary", "secondary"):
+        value = limits.get(window)
+        used = finite(value.get("used_percent"), 0, 1000) if isinstance(value, dict) else None
+        if used is None:
+            continue
+        resets = finite(value.get("resets_at"), 1, 1e10)
+        if resets is None and at is not None:
+            seconds = finite(value.get("resets_in_seconds"), 0, 1e8)
+            resets = at + seconds if seconds is not None else None
+        minutes = value.get("window_minutes")
+        found[window] = {"used_percent": used,
+                         "window_minutes": minutes if isinstance(minutes, int) and not isinstance(minutes, bool)
+                         and 0 < minutes < 10 ** 7 else None,
+                         "resets_at": resets}
+    return found if ("primary" in found or "secondary" in found) else None
 
 
 def sent_records(own: Path | None) -> list[dict]:

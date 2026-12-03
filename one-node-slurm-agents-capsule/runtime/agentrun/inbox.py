@@ -42,6 +42,7 @@ HEADINGS = {
 # Delivered messages start with one of these; history counts them as not typed by the user.
 PREFIXES = tuple("［" + heading for heading in HEADINGS.values())
 STOPPED = ".agent_stopped_at"  # in live/: written by the Stop hook each time the agent ends a turn
+FAILED = ".agent_failed_at"  # in live/: written by Claude's StopFailure hook when a turn ends on an API error
 
 
 class InboxError(ValueError):
@@ -52,10 +53,26 @@ def folder(live: Path) -> Path:
     return Path(live) / "inbox"
 
 
-def clean(text: str) -> str:
-    """Printable text only: control characters (ESC above all) would reach the CLI as keys."""
+def invisible(ch: str) -> bool:
+    """Characters that show nothing yet change how text reads: bidi controls (which reorder what is
+    shown), word joiners, the byte-order mark and tag characters (which can carry hidden text). The
+    zero-width space and joiners stay: emoji sequences (👨‍💻) and some scripts need them."""
+    code = ord(ch)
+    return (code in (0x200E, 0x200F) or 0x202A <= code <= 0x202E or 0x2060 <= code <= 0x2069
+            or code == 0xFEFF or 0xE0000 <= code <= 0xE007F)
+
+
+def printable(text: str) -> str:
+    """The text without control characters (ESC above all) and invisible ones; lines kept."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return "".join(ch for ch in text if ch in "\n\t" or (ch >= " " and ch != "\x7f" and not 0x80 <= ord(ch) < 0xA0)).strip()
+    return "".join(ch for ch in text if ch in "\n\t" or (ch >= " " and ch != "\x7f" and not 0x80 <= ord(ch) < 0xA0
+                                                         and not invisible(ch)))
+
+
+def clean(text: str) -> str:
+    """Printable text only: control characters (ESC above all) would reach the CLI as keys, and
+    invisible ones could make a line read as something it is not."""
+    return printable(text).strip()
 
 
 def safe_dir(path: Path) -> bool:
@@ -269,12 +286,87 @@ def mark_stopped(live: Path) -> None:
         pass
 
 
-def stopped_at(live: Path) -> float:
+MARK_BYTES = 4096  # a mark in live/ larger than this is not read
+
+
+def read_mark(live: Path, name: str):
+    """A small JSON mark in live/ (which the container can write): a regular file, no link, no FIFO,
+    at most MARK_BYTES; None when it is not there or not such a file."""
     try:
-        value = json.loads((Path(live) / STOPPED).read_text())
-        return float(value)
-    except (OSError, ValueError, TypeError):
+        raw = safe_files.read(Path(live) / name, Path(live), MARK_BYTES)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > MARK_BYTES:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+
+
+def moment(value) -> float:
+    """A time read from a mark: a finite number of seconds since 1970 in a plausible range, else 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
+    try:
+        value = float(value)
+    except (OverflowError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) and 0 < value < 1e10 else 0.0
+
+
+def mark_failed(live: Path, error: str) -> None:
+    """The turn ended on an error (a usage limit, a failed login...): what waits for a reply stops
+    waiting. Written before the stop mark, so that a reader that sees the stop sees this too. The
+    time of the last stop before it is kept: Claude's Stop hook may have already ended the turn with
+    a reply and then failed on the extra request it makes (the session log line)."""
+    error = "".join(ch for ch in str(error or "unknown") if ch.isalnum() or ch in "_-")[:40] or "unknown"
+    try:
+        write_json(Path(live) / FAILED, {"at": time.time(), "error": error, "stopped_before": stopped_at(live)})
+    except OSError:
+        pass
+
+
+def failed_mark(live: Path) -> tuple[float, str, float]:
+    """(when, error, the stop before it) of the last turn that ended on an error; (0.0, "", 0.0)."""
+    value = read_mark(live, FAILED)
+    if not isinstance(value, dict):
+        return 0.0, "", 0.0
+    at = moment(value.get("at"))
+    if not at:
+        return 0.0, "", 0.0
+    error = value.get("error") if isinstance(value.get("error"), str) else "unknown"
+    error = "".join(ch for ch in error if ch.isalnum() or ch in "_-")[:40] or "unknown"
+    return at, error, moment(value.get("stopped_before"))
+
+
+def failed_at(live: Path) -> tuple[float, str]:
+    """(when, error) of the last turn that ended on an error; (0.0, "") when none did."""
+    at, error, _before = failed_mark(live)
+    return at, error
+
+
+UNCONFIRMED = ".delivery_unconfirmed"  # in live/: the terminal relay typed these but the input box did not clear
+
+
+def mark_unconfirmed(live: Path, idents) -> None:
+    try:
+        write_json(Path(live) / UNCONFIRMED, {"at": time.time(), "ids": [str(i) for i in idents][:PENDING_LIMIT]})
+    except OSError:
+        pass
+
+
+def unconfirmed(live: Path) -> list[str]:
+    """The ids of the messages last typed whose sending could not be confirmed."""
+    value = read_mark(live, UNCONFIRMED)
+    ids = value.get("ids") if isinstance(value, dict) else None
+    return [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else []
+
+
+def stopped_at(live: Path) -> float:
+    """When the agent last ended a turn (0.0 when not known). Read without following a link or
+    waiting on a FIFO the container may have put there."""
+    return moment(read_mark(live, STOPPED))
 
 
 # ---------------------------------------------------------------------------

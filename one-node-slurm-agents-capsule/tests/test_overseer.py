@@ -422,6 +422,105 @@ class OverseerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ended before it replied"):
             overseer.wait_reply(claude, other["id"], 1, poll=0.05)
 
+    def test_a_turn_that_ended_on_an_error_ends_the_wait_and_codex_limits_are_read(self):
+        import inbox
+
+        claude, codex, _ = self.three_projects()
+        # Claude's StopFailure hook (session_log.py) marks the failure, then the stop.
+        message = inbox.put(claude / "live", "group", "質問")
+        inbox.take(claude / "live", "terminal")
+        time.sleep(0.02)
+        inbox.mark_failed(claude / "live", "rate_limit")
+        inbox.mark_stopped(claude / "live")
+        started = time.monotonic()
+        with self.assertRaises(overseer.TurnFailed) as caught:
+            overseer.wait_reply(claude, message["id"], 30, poll=0.05)
+        self.assertEqual(caught.exception.error, "rate_limit")
+        self.assertLess(time.monotonic() - started, 5)
+        # A failure before the next message reached the session is not that message's.
+        later = inbox.put(claude / "live", "group", "次の質問")
+        inbox.take(claude / "live", "terminal")
+        with self.assertRaises(TimeoutError):
+            overseer.wait_reply(claude, later["id"], 0.2, poll=0.05)
+        self.assertEqual(inbox.failed_at(codex / "live"), (0.0, ""))
+        # What a forged mark holds is cut to a short word.
+        inbox.mark_failed(codex / "live", "\x1b[2Jrate limit; rm -rf /" * 5)
+        self.assertRegex(inbox.failed_at(codex / "live")[1], r"^[A-Za-z0-9_-]{1,40}$")
+        # Codex's record carries its plan's limits in its token_count events.
+        rollout = self.store(codex) / ".codex/sessions/2026/11/30/rollout.jsonl"
+        self.assertIsNone(overseer.rate_limits(codex))
+        with rollout.open("a") as stream:
+            stream.write(json.dumps({"timestamp": "2026-12-03T01:00:00.000Z", "type": "event_msg", "payload": {
+                "type": "token_count", "info": None, "rate_limits": {
+                    "primary": {"used_percent": 12.5, "window_minutes": 300, "resets_in_seconds": 600},
+                    "secondary": {"used_percent": 71.0, "window_minutes": 10080, "resets_at": 1765000000}}}}) + "\n")
+            stream.write(json.dumps({"timestamp": "2026-12-03T01:00:01.000Z", "type": "response_item",
+                                     "payload": {"type": "message", "role": "assistant", "content": []}}) + "\n")
+        limits = overseer.rate_limits(codex)
+        self.assertEqual(limits["secondary"]["used_percent"], 71.0)
+        self.assertEqual(limits["secondary"]["resets_at"], 1765000000.0)
+        self.assertEqual(limits["primary"]["resets_at"], limits["at"] + 600)
+        self.assertIsNone(overseer.rate_limits(claude))  # only Codex reports them
+        self.assertGreater(overseer.activity(claude), 0)
+        self.assertEqual(overseer.activity(self.root / "nowhere"), 0.0)
+
+    def test_a_failure_after_the_turn_stopped_keeps_its_reply(self):
+        import inbox
+
+        claude, _, _ = self.three_projects()
+        message = inbox.put(claude / "live", "group", "質問")
+        inbox.take(claude / "live", "terminal")
+        path = next(self.store(claude).glob(".claude/projects/*/*.jsonl"))
+        later = datetime.now(zone()) + timedelta(seconds=1)
+        with path.open("a") as stream:
+            stream.write(json.dumps({"sessionId": ID, "type": "assistant", "uuid": "r1", "timestamp": iso(later),
+                                     "message": {"role": "assistant", "content": [{"type": "text", "text": "答えです"}]}}) + "\n")
+        time.sleep(0.02)
+        inbox.mark_stopped(claude / "live")  # the reply ended the turn
+        time.sleep(0.02)
+        inbox.mark_failed(claude / "live", "rate_limit")  # then the Stop hook's extra step hit the limit
+        inbox.mark_stopped(claude / "live")
+        self.assertEqual(overseer.wait_reply(claude, message["id"], 5, poll=0.05), "答えです")
+
+    def test_marks_the_container_writes_cannot_hang_or_crash_a_reader(self):
+        import inbox
+
+        live = self.root / "live"
+        live.mkdir()
+        (live / inbox.FAILED).write_text('{"at": 1' + "0" * 400 + ', "error": "x"}')
+        self.assertEqual(inbox.failed_at(live), (0.0, ""))
+        (live / inbox.FAILED).write_text('{"at": NaN, "error": "x"}')
+        self.assertEqual(inbox.failed_at(live), (0.0, ""))
+        (live / inbox.FAILED).unlink()
+        os.mkfifo(live / inbox.FAILED)  # open() on a FIFO with no writer would block
+        os.symlink("/dev/zero", live / inbox.UNCONFIRMED)
+        (live / inbox.STOPPED).write_text("1e999")
+        started = time.monotonic()
+        self.assertEqual(inbox.failed_at(live), (0.0, ""))
+        self.assertEqual(inbox.unconfirmed(live), [])
+        self.assertEqual(inbox.stopped_at(live), 0.0)
+        self.assertLess(time.monotonic() - started, 5)
+        (live / inbox.STOPPED).write_text("1765000000.5")
+        self.assertEqual(inbox.stopped_at(live), 1765000000.5)
+
+    def test_odd_codex_figures_are_left_out(self):
+        record = {"timestamp": "2026-12-03T01:00:00Z", "payload": {"rate_limits": {
+            "primary": {"used_percent": 5, "resets_at": 1e300, "window_minutes": True},
+            "secondary": {"used_percent": float("nan")}}}}
+        limits = overseer.limits_of(record)
+        self.assertEqual(limits["primary"], {"used_percent": 5.0, "window_minutes": None, "resets_at": None})
+        self.assertNotIn("secondary", limits)
+        self.assertIsNone(overseer.limits_of({"timestamp": "x", "payload": {"rate_limits": {"primary": {"used_percent": "9"}}}}))
+
+    def test_messages_lose_invisible_characters(self):
+        import inbox
+
+        text = "前\u200eに\u202e逆\u2066さ\u2069ま\ufeff\U000E0041\u2060\x1b[2J後"
+        self.assertEqual(inbox.clean(text), "前に逆さま[2J後")
+        # The zero-width space and joiners stay (emoji sequences need them).
+        self.assertEqual(inbox.clean("\U0001F468\u200d\U0001F4BB と\u200bけい"), "\U0001F468\u200d\U0001F4BB と\u200bけい")
+        self.assertEqual(inbox.clean(" 改行\nと\tタブ "), "改行\nと\tタブ")
+
     def test_a_starting_service_removes_the_folders_of_services_that_died(self):
         import socket
 
@@ -559,6 +658,14 @@ class OverseerTests(unittest.TestCase):
                 self.assertIn("# OVERSEER\n\n## Overseer session", rules)
                 self.assertIn("overseer: true", (run / "capsule.yaml").read_text())
                 self.assertEqual(json.loads((run / "overseer.json").read_text())["shared"], str(self.shared))
+                if agent == "claude":
+                    # Claude's own cross-session messaging is closed to overseers (v1.0.3).
+                    for path in (run / "container_config/settings.json", run / "home/.claude/settings.json"):
+                        settings = json.loads(path.read_text())
+                        self.assertIn("SendMessage", settings["permissions"]["deny"])
+                        self.assertIn("ListAgents", settings["permissions"]["deny"])
+                        self.assertIn("Bash(sudo *)", settings["permissions"]["deny"])  # the usual rules stay
+                        self.assertIs(settings["isolatePeerMachines"], True)
         self.assertEqual(list((self.shared / "projects").glob("*.json")), [])
         # Ordinary runs: no service, no rules copy, and their project joins the list.
         repo = self.project("plain")
@@ -570,6 +677,10 @@ class OverseerTests(unittest.TestCase):
         self.assertFalse((run / "container_config/rules.md").exists())
         self.assertIn("overseer: false", (run / "capsule.yaml").read_text())
         self.assertEqual(len(list((self.shared / "projects").glob("*.json"))), 1)
+        # Ordinary Claude sessions keep it (subagents and agent teams use SendMessage too).
+        settings = json.loads((run / "container_config/settings.json").read_text())
+        self.assertNotIn("SendMessage", settings["permissions"]["deny"])
+        self.assertNotIn("isolatePeerMachines", settings)
 
     def test_the_launch_script_stops_the_service_and_removes_its_socket_folder_when_it_ends(self):
         self.set_shared()

@@ -37,7 +37,19 @@ SESSION_END = "この窓のセッションは終わりました"
 class Base(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="agentrun tmux ")
-        self.addCleanup(temp.cleanup)
+
+        def remove():
+            # The login shells of the test's tmux write their history into HOME as the server is
+            # killed (the cleanup before this one): wait a little for them instead of failing.
+            for _ in range(30):
+                try:
+                    temp.cleanup()
+                    return
+                except OSError:
+                    time.sleep(0.1)
+            temp.cleanup()
+
+        self.addCleanup(remove)
         self.root = Path(temp.name)
         self.home = self.root / "home"
         self.home.mkdir()

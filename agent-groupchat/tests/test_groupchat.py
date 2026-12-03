@@ -64,7 +64,7 @@ class ModeratorTest(unittest.TestCase):
         self.assertEqual(self.record(), [("user", "say", "進み具合は？"), ("claude", "conclusion", "進んでいます")])
         self.assertIn(FIRST, models.sent[0][1])
         self.assertIn("[", models.sent[0][1])
-        self.assertIn("ユーザー] 進み具合は？", models.sent[0][1])
+        self.assertIn("ユーザー]\n│ 進み具合は？", models.sent[0][1])
         self.assertFalse(self.group.state()["active"])
 
     def test_a_round_goes_to_every_model_then_back_to_the_lead(self):
@@ -119,8 +119,8 @@ class ModeratorTest(unittest.TestCase):
             "codex": [lambda: (self.group.say("B も見て"), "意見")[1]],
             "antigravity": ["PASS"],
         }, "質問")
-        self.assertIn("ユーザー] B も見て", models.sent[2][1])
-        self.assertIn("ユーザー] B も見て", models.sent[3][1])
+        self.assertIn("ユーザー]\n│ B も見て", models.sent[2][1])
+        self.assertIn("ユーザー]\n│ B も見て", models.sent[3][1])
         self.assertEqual(models.turns(), ["claude", "codex", "antigravity", "claude"])
 
     def test_stop_ends_the_talk_after_the_current_reply(self):
@@ -134,7 +134,7 @@ class ModeratorTest(unittest.TestCase):
         self.assertTrue(any(text == "話し合いを止めました" for _, _, text in self.record()))
         self.assertFalse(self.group.state()["active"])
 
-    def test_a_missing_session_leaves_the_group_and_a_slow_one_passes(self):
+    def test_a_missing_session_leaves_the_group_and_a_slow_one_gives_no_reply(self):
         models = self.moderate({
             "claude": ["考え", f"{CONCLUSION} 結論"],
             "codex": [Unavailable("ended")],
@@ -143,7 +143,8 @@ class ModeratorTest(unittest.TestCase):
         self.assertEqual(self.group.state()["absent"], ["codex"])
         notes = [text for _, kind, text in self.record() if kind == "note"]
         self.assertTrue(any("codex のセッションがありません" in n for n in notes))
-        self.assertTrue(any("antigravity は時間内に答えませんでした" in n for n in notes))
+        # A timeout is a turn without a reply (v1.0.3), not a pass.
+        self.assertIn(("antigravity", "missing", "時間内に答えませんでした"), self.record())
         self.assertEqual(models.turns(), ["claude", "codex", "antigravity", "claude"])
         # Not asked again until the group is resumed.
         models = self.moderate({"claude": [f"{CONCLUSION} 2"], "antigravity": ["PASS"]}, "次")

@@ -447,6 +447,22 @@ class MessagesTests(unittest.TestCase):
             self.assertEqual(messages.keys.count, 2)
             self.assertGreater(messages.last_inject, 0)
 
+    def test_a_message_left_in_the_input_box_is_marked(self):
+        # v1.0.3: when the box did not clear after the Enter, the ids of what was typed are recorded
+        # (a group chat's moderator tells the person); a box that cleared records nothing.
+        for cleared in (True, False):
+            with self.subTest(cleared=cleared), tempfile.TemporaryDirectory() as temp:
+                live = Path(temp) / "live"
+                live.mkdir()
+                messages = relay.Messages(Path(temp), "claude", lambda data: None)
+                messages.inbox = inbox
+                messages.mirror = type("M", (), {"input_empty": lambda self, agent: cleared})()
+                messages.typed_ids = ["20261203T010203000000-abcdef"]
+                messages.verify_at = time.monotonic() - 1
+                messages.next_check = time.monotonic() + 60
+                messages.step()
+                self.assertEqual(inbox.unconfirmed(live), [] if cleared else ["20261203T010203000000-abcdef"])
+
 
 if __name__ == "__main__":
     unittest.main()

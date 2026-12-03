@@ -16,6 +16,10 @@ working. Short turns end (and write their line) first, so they never see it.
 Messages: the same two points hand the agent what waits in the run's inbox (runtime/agentrun/inbox.py,
 docs/SESSION_MESSAGES_DESIGN.md): mid-turn as added context, at a stop by keeping it working. Each
 stop also records its time for the terminal relay, which types messages only after the agent stopped.
+
+StopFailure (Claude Code, a turn that ended on an API error such as a usage limit or a failed
+login): no line is asked for. The error and the stop are recorded, so that a group chat's moderator
+stops waiting for a reply at once instead of after its turn timeout.
 """
 
 from __future__ import annotations
@@ -146,6 +150,35 @@ def stop(payload: dict) -> str | None:
     return note + ("\n\n" + reason if reason else "")
 
 
+def failure_kind(payload: dict) -> str:
+    """The error type Claude Code gives a StopFailure hook (rate_limit, authentication_failed...)."""
+    for key in ("error_type", "error", "reason", "matcher"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            value = value.get("type") or value.get("error_type")
+        if isinstance(value, str) and value:
+            return value
+    return "unknown"
+
+
+def failed(payload: dict) -> None:
+    # The turn is over, as at a stop: the next tool call starts a new turn's clock, and the start
+    # prompt's turn (when it is the one that failed) no longer waits for its reply.
+    try:
+        write_clock({**read_clock(), "idle": True})
+    except OSError:
+        pass
+    try:
+        WAITING.unlink()
+    except OSError:
+        pass
+    module = inbox()
+    if module is None:
+        return
+    module.mark_failed(RUN / "live", failure_kind(payload))
+    module.mark_stopped(RUN / "live")  # the session waits for input again: messages may be typed
+
+
 def log_line(payload: dict) -> str | None:
     clock = read_clock()
     if clock.get("idle") is not True:
@@ -186,6 +219,9 @@ def main() -> int:
     if not isinstance(payload, dict):
         return 0
     event = payload.get("hook_event_name") or "Stop"
+    if event == "StopFailure":
+        failed(payload)
+        return 0  # its output is ignored, and the turn is over: nothing to ask for
     if event in MID_TURN:
         reason = midturn(payload)
         if reason:

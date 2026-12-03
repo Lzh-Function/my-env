@@ -510,6 +510,7 @@ class Messages:
         self.next_check = 0.0
         self.enter_at = None  # a pasted message waits for its Enter until then
         self.verify_at = None
+        self.typed_ids = []  # the ids of the messages typed last
         self.held = bytearray()
 
     def start(self, rows, columns):
@@ -595,6 +596,8 @@ class Messages:
             self.verify_at = None
             if not self.mirror.input_empty(self.agent):
                 self.log("伝言を入力欄に書いて Enter を送りましたが、入力欄が空になったことを確かめられません")
+                # Whoever waits for a reply (a group chat's moderator) can tell the person to look.
+                self.inbox.mark_unconfirmed(self.live, self.typed_ids)
         if now < self.next_check:
             return
         self.next_check = now + CHECK_INTERVAL
@@ -609,6 +612,7 @@ class Messages:
             self.log("届ける本文がありませんでした: " + ", ".join(str(m.get("id")) for m in messages))
             return
         self.write((PASTE_START + text + PASTE_END).encode("utf-8"))
+        self.typed_ids = [str(m.get("id")) for m in messages]
         self.enter_at = time.monotonic() + SUBMIT_DELAY
         self.log("入力欄で届けました: " + ", ".join(str(m.get("id")) for m in messages))
 

@@ -168,6 +168,28 @@ class HookDeliveryTests(unittest.TestCase):
         self.assertEqual(answer["decision"], "continue")
         self.assertIn("止めてください", answer["reason"])
 
+    def test_a_turn_that_failed_is_recorded_without_asking_for_a_line(self):
+        # Claude's StopFailure (an API error ended the turn): the failure and the stop are recorded,
+        # nothing is printed (its output is ignored), and waiting messages stay for the next turn.
+        inbox.put(self.live, "user", "あとで読んでください")
+        self.assertIsNone(self.hook("session_log", {"hook_event_name": "StopFailure", "error_type": "rate_limit"}))
+        when, error = inbox.failed_at(self.live)
+        self.assertGreater(when, 0)
+        self.assertEqual(error, "rate_limit")
+        self.assertGreaterEqual(inbox.stopped_at(self.live), when)
+        self.assertEqual(len(inbox.pending(self.live)), 1)
+        self.assertFalse((self.live / "session_log.md").exists())
+        self.hook("session_log", {"hook_event_name": "StopFailure", "error": {"type": "authentication_failed"}})
+        self.assertEqual(inbox.failed_at(self.live)[1], "authentication_failed")
+        # The turn is over: the next tool call starts a new turn's clock, and a start prompt's turn
+        # that failed no longer waits for its reply.
+        (self.live / ".session_log_waiting").touch()
+        self.hook("session_log", {"hook_event_name": "StopFailure", "error_type": "rate_limit"})
+        self.assertFalse((self.live / ".session_log_waiting").exists())
+        self.assertIs(json.loads((self.live / ".session_log_clock.json").read_text())["idle"], True)
+        # The stop before a failure is kept (a reply that ended the turn before the failure stays).
+        self.assertGreater(inbox.failed_mark(self.live)[2], 0)
+
     def test_reviewer_role_gets_nothing(self):
         inbox.put(self.live, "user", "x")
         result = subprocess.run(["python3", str(ROOT / "common/hooks/worker_hook.py"),

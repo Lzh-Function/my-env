@@ -20,12 +20,29 @@ from pathlib import Path
 
 AGENTS = ("claude", "codex", "antigravity")
 NAMES = {"user": "ユーザー", "claude": "claude", "codex": "codex", "antigravity": "antigravity", "moderator": "司会"}
-KINDS = ("say", "pass", "conclusion", "note")
+# say / pass / conclusion: a model's reply; note: the moderator's; missing: a turn with no reply (its
+# reason in "text"); late: a reply that came after its turn was given up (v1.0.3).
+KINDS = ("say", "pass", "conclusion", "note", "missing", "late")
 HEARTBEAT = "moderator.alive"
 HEARTBEAT_FRESH = 60  # seconds: a moderator that wrote its heartbeat this recently is running
 GROUPS = "groups"  # in the shared folder
 LEGACY = ("overseer", "groups")  # where v1.0.0 made groups: inside the overseer's workspace
 ROUNDS_MAX = 20
+
+
+def invisible(ch: str) -> bool:
+    """Bidi controls, word joiners, the byte-order mark and tag characters (as agentrun's inbox)."""
+    code = ord(ch)
+    return (code in (0x200E, 0x200F) or 0x202A <= code <= 0x202E or 0x2060 <= code <= 0x2069
+            or code == 0xFEFF or 0xE0000 <= code <= 0xE007F)
+
+
+def printable(text: str) -> str:
+    """What may be shown on a terminal: no control characters (an ESC sequence in a model's reply
+    could redraw the screen or forge a line) and no invisible ones; lines and tabs kept."""
+    text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(ch for ch in text if ch in "\n\t" or (ch >= " " and ch != "\x7f" and not 0x80 <= ord(ch) < 0xA0
+                                                         and not invisible(ch)))
 
 
 def write_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -139,6 +156,27 @@ class Group:
         value["active"] = value.get("active") is True
         if not isinstance(value.get("answered", 0), int):
             value["answered"] = 0
+        # v1.0.3: who speaks only when named, who rests (and why), consecutive failures, a turn given
+        # up whose reply may still come, turns allowed per talk and used, Codex's limit in percent.
+        muted = value.get("muted")
+        value["muted"] = [m for m in members if isinstance(muted, list) and m in muted]
+        resting = value.get("resting")
+        value["resting"] = {k: v for k, v in resting.items() if k in members and isinstance(v, dict)
+                            and isinstance(v.get("reason"), str)} if isinstance(resting, dict) else {}
+        for key in ("failures", "spent", "budget"):
+            numbers = value.get(key)
+            value[key] = {k: v for k, v in numbers.items() if k in members and isinstance(v, int)
+                          and not isinstance(v, bool) and v >= 0} if isinstance(numbers, dict) else {}
+        pending = value.get("pending")
+        value["pending"] = {k: v for k, v in pending.items() if k in members and isinstance(v, dict)
+                            and isinstance(v.get("id"), str) and isinstance(v.get("run"), str)} \
+            if isinstance(pending, dict) else {}
+        value["quota_waived"] = value.get("quota_waived") is True
+        direct = value.get("direct")
+        value["direct"] = [m for m in direct if m in members] if isinstance(direct, list) else []
+        limit = value.get("codex_limit")
+        if not (isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 100):
+            value["codex_limit"] = None
         return value
 
     def save_state(self, value: dict) -> None:
@@ -191,13 +229,13 @@ class Group:
                 found.append(entry)
         return found
 
-    def append(self, who: str, kind: str, text: str) -> dict:
-        """Add one entry (only the moderator writes the record)."""
+    def append(self, who: str, kind: str, text: str, **extra) -> dict:
+        """Add one entry (only the moderator writes the record); extra fields go after the usual ones."""
         if kind not in KINDS:
             raise ValueError(f"unknown entry kind {kind!r}")
         entries = self.entries()
         entry = {"n": (entries[-1]["n"] + 1) if entries else 1, "at": time.time(), "who": who, "kind": kind,
-                 "text": text}
+                 "text": text, **extra}
         with self.record.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return entry

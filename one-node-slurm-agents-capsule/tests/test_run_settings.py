@@ -171,6 +171,19 @@ write_plan experiment "$6" "$1" "$4" "$GPUS" "$TIME_LIMIT" task "$5" "$PARTITION
             ]["deny"],
         )
 
+    def test_an_overseers_messaging_guards_come_back_on_resume(self):
+        # The saved file is writable from the container: a deny rule or isolatePeerMachines dropped
+        # there does not last, since the new run's generated settings (an overseer's) have them.
+        current = {"permissions": {"deny": ["Bash(sudo *)", "SendMessage", "ListAgents"]}, "isolatePeerMachines": True}
+        saved = {"permissions": {"deny": ["Bash(sudo *)"]}, "isolatePeerMachines": False, "effortLevel": "low"}
+        merged = settings.with_guards(saved, current, "claude")
+        self.assertEqual(merged["permissions"]["deny"], ["Bash(sudo *)", "SendMessage", "ListAgents"])
+        self.assertIs(merged["isolatePeerMachines"], True)
+        self.assertEqual(merged["effortLevel"], "low")
+        # An ordinary run's settings have no isolatePeerMachines: one saved from an overseer is not kept.
+        ordinary = settings.with_guards({"isolatePeerMachines": True}, {"permissions": {"deny": []}}, "claude")
+        self.assertNotIn("isolatePeerMachines", ordinary)
+
     def test_launch_settings_survive_home_cleanup_and_run_rename(self):
         run = self.prepare()
         self.cleanup_home(run)

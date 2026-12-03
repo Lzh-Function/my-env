@@ -11,9 +11,15 @@ from .chat import AGENTS, Group, groups_in
 
 HELP = """入力欄の使い方
   ふつうの文       発言する（行末に \\ を付けると次の行に続けて書ける）
+  @codex など      名指ししたモデルだけが答える（@all は全員。「了解」「ありがとう」だけなら誰も答えない）
   /lead MODEL      代表を替える（{members}）
   /rounds N        モデル同士の周回の上限を変える（1〜20）
   /stop            今の話し合いを、話している最中のモデルの返答のあとで止める
+  /skip            答えているモデルを待つのをやめて次に進む（返事があとで届いたら残す）
+  /mute MODEL      そのモデルは名指しか代表の指名のときだけ話す（/unmute MODEL で戻す）
+  /rejoin MODEL    休ませたモデル（利用枠の上限、ログイン切れ、2 回続けて返事なし）を戻す
+  /budget MODEL N  1 回の話し合いでそのモデルが話す回数の上限（off でなくす。代表には効かない）
+  /quota [N|off]   codex の利用枠を表示する。N を付けると、N% に達したら codex を休ませる
   /help            この説明
 窓の切り替えは Ctrl-b n / Ctrl-b w、tmux から抜けるのは Ctrl-b d です。"""
 
@@ -48,7 +54,7 @@ def summary(group: Group) -> str:
     except ValueError as error:
         return f"{group.name}  （読めません: {error}）"
     entries = group.entries()
-    said = [e for e in entries if e["kind"] != "note"]
+    said = [e for e in entries if e["kind"] not in ("note", "missing")]
     first = next((e["text"] for e in entries if e["who"] == "user"), "")
     members = "・".join(m + ("（代表）" if m == state.get("lead") else "") for m in settings["members"])
     running = "動いている" if group.moderated() else "止まっている"

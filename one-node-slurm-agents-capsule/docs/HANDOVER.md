@@ -59,6 +59,12 @@
   - 入力欄で短い質問をして、代表 → ほかの 2 つ → 代表の結論まで進むか（各モデルの窓に、文が貼り付けられて送信される様子が見えるか）。`/stop`・`/lead codex` が効くか。
   - `agentrun group stop` のあと `agentrun group resume` で、前の会話の続きから話せるか。
   - 再開した対話セッションは、起動直後から入力待ちとして扱うようにした（`live/.agent_stopped_at` を起動前に書く）。ふつうの `agentrun resume` のセッションにも、1 分後に伝言が届くかを見てください。
+  - v1.0.3 から（[RELEASE_v1.0.3.md](RELEASE_v1.0.3.md)）：
+    - グループの claude の窓で「ほかのセッションを一覧して」と頼み、`ListAgents` と `SendMessage` が拒否されるか（監督セッションの Claude の `permissions.deny`）。ふつうのセッションではサブエージェントが今までどおり使えるか。
+    - 入力欄で `@codex 一言で` と書くと codex だけが答えるか。「了解」だけでは誰も答えないか。代表が `→ codex` と書いたとき、次の周が codex だけになるか。
+    - Codex のターンのあと、チャット窓に「codex の利用枠：…」が出るか（出なければ、うちの Codex の版は rollout に `rate_limits` を書いていない。`/quota` で「分かりません」と出る）。
+    - 利用枠の上限やログイン切れのとき、そのモデルが「返事なし」になって休むか。Claude なら 30 分待たずに分かるか（`StopFailure` フックが `live/.agent_failed_at` を書く）。Codex と agy の、利用枠の上限のときの返答の文言と、会話の記録に何が残るかを見て、`moderator.py` の `ERRORS` を合わせてください。
+    - モデルの窓で確認のダイアログを出したまま待たせ、5 分で「記録が動いていません」が出るか、`/skip` で次に進めるか、あとでダイアログに答えると、その返事が「遅れて届いた返事」として残るか。
 - `/clear` のあとの会話を別ノートに分ける処理（`history_index.py`）。
 - 3 つのエージェントによる相互監査（cross-review）。`916860b` で受け付ける書き方を広げた（`reply_to` の省略、`answers` の直接指定、元のパスでの `evidence`、`agent-review wait`）。実際のエージェントで監査を 1 往復させ、エラーで呼び直すことが減ったかを見てください。
 - セッションログの返答の途中の行（`common/hooks/session_log.py`）。Claude Code は実際に起動して確かめました。Codex（PostToolUse の `additionalContext`）と Antigravity（PreInvocation の `injectSteps`）は、単体テストと CLI の仕様の確認だけです。`AGENTRUN_SESSION_LOG_INTERVAL=1`（1 分）で起動し、数分かかる作業を頼んで、`/runs/live/session_log.md` に「（途中）」の行が増えるかを確かめてください。開発担当が Codex か Antigravity なら、自分のセッションのログでも確かめられます。
@@ -109,7 +115,7 @@
 
 ```bash
 python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（v1.0.2 の時点で 635 件、v1.0.1 では 622 件。v1.0.1 で、Python 3.9 でも、コンテナの中で動く `review_launch`（`tomllib` を使う）と、それを読み込む `test_v101_g5_review` 以外は通ることを確かめた）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（v1.0.3 の時点で 643 件、v1.0.2 では 635 件、v1.0.1 では 622 件。v1.0.1 で、Python 3.9 でも、コンテナの中で動く `review_launch`（`tomllib` を使う）と、それを読み込む `test_v101_g5_review` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
@@ -142,6 +148,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
+| v1.0.3 | **グループチャットの守りと、返事のないターン・Codex の枠・名指し**（[RELEASE_v1.0.3.md](RELEASE_v1.0.3.md)、[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md)）。エージェント同士の会話を扱う他のシステム（約 80 件）を調べ、取り入れたもの。A：監督セッションの Claude に `SendMessage`・`ListAgents` の deny と `isolatePeerMachines`（`generate_container_config`、`run_settings.GUARDS`）。司会が発言の本文の行を `│ ` で始めて渡す（ユーザーの行のなりすまし防止）、表示の前に制御文字を除く（`chat.printable`）、受信箱の `clean()` が bidi 制御文字などを除く、結論は代表だけ、省くときにユーザーの発言を残す。B：返事のないターンを種類 `missing` で記録（空・エラーの文言・`Failed`・時間切れ・`/skip`）、休ませる（`resting`）と `/rejoin`、Claude の `StopFailure` フック（`session_log.py` → `live/.agent_failed_at` → `overseer.TurnFailed`）、遅れて届いた返事（`late`、`pending`）、記録が 5 分動かない知らせ（`overseer.activity`）、中継の `live/.delivery_unconfirmed`、Codex の rollout の `rate_limits`（`overseer.rate_limits`、`/quota`）。C：`@名前`、相づち、代表の `→ codex`、`/mute`、`/budget`、結論の見出し（`fields`）、指示の改善。あわせて、tmux の窓のテストの後片付けが、負荷の高いときにシェルの履歴の書き込みと競合して失敗することがあったのを直した。 |
 | v1.0.2 | **対話セッションを tmux の窓で起動する**（`runtime/agentrun/tmux_windows.py`。[TMUX_WINDOWS_DESIGN.md](TMUX_WINDOWS_DESIGN.md)、[RELEASE_v1.0.2.md](RELEASE_v1.0.2.md)）。`run_interactive_session` の入口で `tmux_windows.py want` に尋ね、窓で動かすなら、残り（ロック・srun・後片付け）を `agentrun __window-session` として tmux セッション `agentrun` の新しい窓で動かす。メニュー・確認・run フォルダの準備は打った端末で済ませる。窓の属性 `@agentrun_run`（ホストが書く）で `agentrun attach RUN` と `agentrun ps` が窓を探す。`--no-tmux`・`AGENTRUN_TMUX`・`agentrun tmux on|off`。`hold resume` の窓も `agentrun` に並べ、Enter で閉じる。コマンドで始まった窓（`hold resume`・グループチャット・利用者のスクリプト）の中ではその場で動かす（グループチャットは `AGENTRUN_TMUX=off` も付ける）。あわせて、端末が切れた（SIGHUP）ときの後片付けが、端末への書き込みの失敗で途中で止まり `home/`（認証情報）が残っていた不具合を直した（後片付けの表示を `live/post_exit.log` に書く）。テストは既定で窓を使わない（`run_parallel.py` と `test_cluster.py` が `AGENTRUN_TMUX=off` にする）。 |
 | v1.0.1 | **v1.0.0 の不具合の修正**（[RELEASE_v1.0.1.md](RELEASE_v1.0.1.md)）。中心は、コンテナから書ける場所（`/runs`・`/workspace`）のファイルをホストが信用していた問題。起動スクリプトを SHA-256 で照合して一度に読んでから実行する（`run_checked.sh`。合わなければ終了コード 126）、`/runs` の起動用ファイルを読み取り専用で重ねる、リポジトリの中の `.agent-runs` を各 run の `artifacts/` だけの眺めに差し替える（`run_views.py`。置き場所は `~/.agentrun/runs-folders` に記録）、`launch.json` の SHA-256 を `~/.agentrun/launch-digests` に記録して記録のない run の再開では確認を増やす、ホストが run のフォルダを読み書きするときリンクをたどらない（`safe_files.py`）、確保ジョブの投入に HMAC で署名する（鍵は `~/.agentrun/hold-keys/`）、`hold resume` の窓のスクリプトとグループチャットの環境変数をコンテナから見えない場所に置いてすぐ消す、グループのフォルダを共有フォルダの `groups/` に移す。ほかに、ガードのフック（`shell_words.py` でコマンドを分けて調べる）、`record_file_changes.py`、再開（実行中の会話を止める、確保ジョブ・overlap の資源を引き継がない、ガードを今の定義に戻す）、受信箱の検査と中継の制御文字、監督セッションの読み取りと送信記録、会話履歴の壊れた行、相互監査のスナップショット、procwatch のフック、2 つのスキルを直した。計算ノードのホスト側 `python3` は 3.7 以上が必要。de3ffe2 から入れ替える手順は [UPGRADE_FROM_DE3FFE2.md](UPGRADE_FROM_DE3FFE2.md)。レビューの low の指摘は見送った |
 | `8d18877` の次 | **グループチャットと、その部品**。拡張 `agent-groupchat`（`agentrun group`）で、ユーザーと 3 つの監督セッションが話し合う。司会は確保ジョブの step、各モデルは tmux の窓の対話セッションで、発言は受信箱の種類 `group` で届け、返答は会話の記録から読む。本体には汎用の部品を足した：拡張のコマンド（`commands`。`agentrun NAME` と wizard の「拡張の機能」）、`agentrun send --wait`（`overseer.wait_reply`）、`AGENTRUN_RUN_DIR_FILE`、監督セッションの印の `group`（伝言を送れない）、監督セッションはリポジトリのロックを取らない（同時に複数動かせる）、再開した対話セッションは起動直後から入力待ちとして扱う。あわせて利用マニュアルを `docs/manual/` の 11 の章に分け、`USER_MANUAL.md` を入口（やりたいことから探す表）にし、README を概要だけにした。[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md) |
@@ -170,7 +177,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `runtime/agentrun/hold.py` | 確保ジョブ（作成、選択、キュー、ディスパッチャ、状態の表示、停止） |
 | `runtime/agentrun/overlap.py` | 実行中のジョブに重ねて起動する `--overlap` |
 | `runtime/agentrun/extensions.py` | 拡張の登録・解除と、run ごとの組み込み（マウント、PATH、環境変数、各 CLI のフック設定、共通ルールの写し） |
-| `../agent-groupchat/` | 拡張。グループチャット（司会 `moderator.py`、起動と tmux `launch.py`、記録 `chat.py`）。`agentrun group` で動く |
+| `../agent-groupchat/` | 拡張。グループチャット（司会 `moderator.py`、起動と tmux `launch.py`、記録 `chat.py`）。`agentrun group` で動く。テストは `python3 -m unittest discover -s tests`（v1.0.3 の時点で 75 件。Python 3.9 でも通る） |
 | `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ） |
 | `runtime/agentrun/overseer.py`、`overseer-client`、`overseer_guide.md` | 共有フォルダの設定とプロジェクトの一覧、監督セッションの読み出しサービス、コンテナの中の `agentrun-sessions`、監督セッションの指示 |
 | `runtime/agentrun/active.py` | `agentrun ps` |

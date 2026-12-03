@@ -457,11 +457,21 @@ generate_container_config() {
     elif [ "$agent" = "codex" ]; then
         cp "$(codex_config_source "$mode")" "$config_dir/config.toml" || return $?
     fi
-    python3 - "$config_dir" "$agent" <<'PY' || return $?
+    python3 - "$config_dir" "$agent" "${OVERSEER:-0}" <<'PY' || return $?
 import json
 from pathlib import Path
 import sys
-directory, agent = Path(sys.argv[1]), sys.argv[2]
+directory, agent, overseer = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+if agent == "claude" and overseer:
+    # An overseer (a group chat's models are overseers) reads every project's records: it may not
+    # reach other sessions through Claude's own cross-session messaging. Sending and listing are
+    # denied (a resume keeps current deny rules), and a message beyond this machine asks first.
+    settings = json.loads((directory / "settings.json").read_text())
+    permissions = settings.setdefault("permissions", {})
+    deny = permissions.setdefault("deny", [])
+    deny += [name for name in ("SendMessage", "ListAgents") if name not in deny]
+    settings["isolatePeerMachines"] = True
+    (directory / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
 server = {"command": "/opt/agentrun/agent-review", "args": ["mcp"]}
 (directory / "review-mcp.json").write_text(json.dumps({"mcpServers": {"cross-review": server}}) + "\n")
 if agent == "antigravity":
