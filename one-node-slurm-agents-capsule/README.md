@@ -24,6 +24,17 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 | 会話履歴 | 会話を自動で保存し、一覧・検索・Obsidian への書き出しができる | [会話履歴を残す・探す](docs/manual/history.md) |
 | 拡張 | agentrun の外のツールを、セッションやコマンドに足す | [スキル・拡張・道具を足す](docs/manual/extending.md) |
 
+## 画面の様子
+
+対話セッション（`assist`・`resume`・`overseer`）は、tmux のセッション `agentrun` の窓（タブ）で開きます。セッションを起動するたびに窓が 1 つ増えます。窓の名前は「リポジトリのフォルダ名-エージェント」で、監督セッションは `overseer-エージェント` です。
+
+![agentrun の tmux のセッション。いちばん下の緑の行が窓のタブで、shell・overseer-claude・myproj-codex・myproj-claude が並ぶ](docs/images/tmux-windows.svg)
+
+1. **窓 0 の `shell`**：ログインノードのふつうのシェルです。ここで `agentrun assist` などを打つと、新しい窓で開きます。
+2. **セッションの窓**：`*` が今の窓、`-` が直前の窓です。`Ctrl-b n`・`Ctrl-b p` かタブのクリックで切り替え、`Ctrl-b d` で抜けます。抜けても ssh が切れても、セッションは動いたままです。`agentrun attach` で戻れます。
+
+図では、エージェントの画面の代わりに説明の文を出しています。詳しくは [tmux の窓で起動する](docs/manual/sessions.md#tmux) を見てください。グループチャット（3 つのモデルの話し合い）の画面は、[agent-groupchat の README](../agent-groupchat/README.md) にあります。
+
 ## はじめる
 
 ```bash

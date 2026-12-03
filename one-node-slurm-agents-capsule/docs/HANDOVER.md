@@ -199,3 +199,4 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `common/`、`agents/`、`profiles/` | 全エージェント共通のルール、エージェントごとの設定、実行プロファイル |
 | `tests/slurm/docker/` | Docker の疑似クラスタによる結合テスト（`agent-groupchat` も `compose.yaml` の `additional_contexts` で取り込む） |
 | `docs/USER_MANUAL.md`、`docs/manual/` | 利用マニュアルの入口と各章。機能を足したら該当する章と、入口の「やりたいことから探す」表を直す |
+| `docs/images/screens.py` | README の tmux の画面の図（`docs/images/tmux-windows.svg`、`agent-groupchat/docs/images/group-chat.svg`）を作り直す。自前の tmux サーバー（一時フォルダの `TMUX_TMPDIR`・`HOME`）で、本物の `tmux_windows.py`・`launch.open_windows`・司会の表示と入力欄を動かし、もう 1 つの tmux の中から画面を取り込んで SVG にする（エージェントは動かさない）。窓の名前・分割・表示の文を変えたら `python3 docs/images/screens.py` を実行する |

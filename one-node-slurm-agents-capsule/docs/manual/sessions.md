@@ -62,6 +62,8 @@ v1.0.2 から、対話セッション（`assist`・`resume`・`overseer`。wizar
 [agentrun] 0:shell  1:tokenizer-claude  2:sim-a-codex*      ← tmux の下の帯がタブの一覧
 ```
 
+![agentrun の tmux のセッション。いちばん下の緑の行が窓のタブ（図では、エージェントの画面の代わりに説明の文を出しています）](../images/tmux-windows.svg)
+
 - **tmux の外で起動したとき**：`agentrun` の tmux を作ります（もうあれば、それを使います）。窓 0 `shell` は、起動したディレクトリのふつうのシェルです。そこにセッションの窓を足し、端末は tmux に入ります。
 - **`agentrun` の tmux の中（窓 0 など）で起動したとき**：同じ tmux に窓を 1 つ足し、その窓に移ります。続けて起動するたびに窓が増えます。
 - **自分で作った別の tmux の中で起動したとき**：`agentrun` の tmux に窓を足し、そちらに切り替えます。セッションは 1 か所に集まります。

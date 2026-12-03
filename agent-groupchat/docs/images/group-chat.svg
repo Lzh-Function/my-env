@@ -1,0 +1,367 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1028" height="632" viewBox="0 0 1028 632" xml:space="preserve" role="img" aria-label="グループチャットの tmux の窓 chat。上が司会の表示、下があなたの入力欄">
+<title>グループチャットの tmux の窓 chat。上が司会の表示、下があなたの入力欄</title>
+<style>text{font-family:'SFMono-Regular', 'Cascadia Mono', 'DejaVu Sans Mono', Consolas, 'Noto Sans Mono CJK JP', 'Noto Sans CJK JP', 'Hiragino Sans', 'Yu Gothic', 'BIZ UDGothic', monospace;font-size:15px;white-space:pre}</style>
+<rect width="1028" height="632" rx="10" fill="#1b1e26"/>
+<rect width="1028" height="30" rx="10" fill="#2a2e38"/>
+<rect y="20" width="1028" height="10" fill="#2a2e38"/>
+<circle cx="18" cy="15.0" r="6" fill="#ff5f57"/>
+<circle cx="38" cy="15.0" r="6" fill="#febc2e"/>
+<circle cx="58" cy="15.0" r="6" fill="#28c840"/>
+<text x="514.0" y="20.0" fill="#9aa0ac" font-size="13" text-anchor="middle" font-family="'SFMono-Regular', 'Cascadia Mono', 'DejaVu Sans Mono', Consolas, 'Noto Sans Mono CJK JP', 'Noto Sans CJK JP', 'Hiragino Sans', 'Yu Gothic', 'BIZ UDGothic', monospace">tmux attach -t agentrun-group</text>
+<text x="40" y="60" fill="#d4d8e0">グ</text>
+<text x="58" y="60" fill="#d4d8e0">ル</text>
+<text x="76" y="60" fill="#d4d8e0">ー</text>
+<text x="94" y="60" fill="#d4d8e0">プ</text>
+<text x="112" y="60" fill="#d4d8e0">チ</text>
+<text x="130" y="60" fill="#d4d8e0">ャ</text>
+<text x="148" y="60" fill="#d4d8e0">ッ</text>
+<text x="166" y="60" fill="#d4d8e0">ト</text>
+<text x="193" y="60" textLength="135" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">20261204-140155</text>
+<text x="328" y="60" fill="#d4d8e0">：</text>
+<text x="346" y="60" textLength="54" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">claude</text>
+<text x="400" y="60" fill="#d4d8e0">（</text>
+<text x="418" y="60" fill="#d4d8e0">代</text>
+<text x="436" y="60" fill="#d4d8e0">表</text>
+<text x="454" y="60" fill="#d4d8e0">）</text>
+<text x="472" y="60" fill="#d4d8e0">、</text>
+<text x="490" y="60" textLength="45" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">codex</text>
+<text x="535" y="60" fill="#d4d8e0">、</text>
+<text x="553" y="60" textLength="99" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">antigravity</text>
+<text x="652" y="60" fill="#d4d8e0">。</text>
+<text x="670" y="60" fill="#d4d8e0">下</text>
+<text x="688" y="60" fill="#d4d8e0">の</text>
+<text x="706" y="60" fill="#d4d8e0">欄</text>
+<text x="724" y="60" fill="#d4d8e0">で</text>
+<text x="742" y="60" fill="#d4d8e0">発</text>
+<text x="760" y="60" fill="#d4d8e0">言</text>
+<text x="778" y="60" fill="#d4d8e0">し</text>
+<text x="796" y="60" fill="#d4d8e0">ま</text>
+<text x="814" y="60" fill="#d4d8e0">す</text>
+<text x="832" y="60" fill="#d4d8e0">（</text>
+<text x="850" y="60" textLength="45" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">/help</text>
+<text x="904" y="60" fill="#d4d8e0">で</text>
+<text x="922" y="60" fill="#d4d8e0">使</text>
+<text x="940" y="60" fill="#d4d8e0">い</text>
+<text x="958" y="60" fill="#d4d8e0">方</text>
+<text x="976" y="60" fill="#d4d8e0">）</text>
+<text x="994" y="60" fill="#d4d8e0">。</text>
+<text x="40" y="79" textLength="45" lengthAdjust="spacingAndGlyphs" fill="#56b6c2" font-weight="bold">14:02</text>
+<text x="94" y="79" fill="#56b6c2" font-weight="bold">あ</text>
+<text x="112" y="79" fill="#56b6c2" font-weight="bold">な</text>
+<text x="130" y="79" fill="#56b6c2" font-weight="bold">た</text>
+<text x="58" y="98" fill="#d4d8e0">実</text>
+<text x="76" y="98" fill="#d4d8e0">験</text>
+<text x="94" y="98" fill="#d4d8e0">の</text>
+<text x="112" y="98" fill="#d4d8e0">結</text>
+<text x="130" y="98" fill="#d4d8e0">果</text>
+<text x="148" y="98" fill="#d4d8e0">を</text>
+<text x="166" y="98" fill="#d4d8e0">保</text>
+<text x="184" y="98" fill="#d4d8e0">存</text>
+<text x="202" y="98" fill="#d4d8e0">す</text>
+<text x="220" y="98" fill="#d4d8e0">る</text>
+<text x="238" y="98" fill="#d4d8e0">形</text>
+<text x="256" y="98" fill="#d4d8e0">式</text>
+<text x="274" y="98" fill="#d4d8e0">、</text>
+<text x="292" y="98" textLength="27" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">CSV</text>
+<text x="328" y="98" fill="#d4d8e0">と</text>
+<text x="355" y="98" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">Parquet</text>
+<text x="427" y="98" fill="#d4d8e0">の</text>
+<text x="445" y="98" fill="#d4d8e0">ど</text>
+<text x="463" y="98" fill="#d4d8e0">ち</text>
+<text x="481" y="98" fill="#d4d8e0">ら</text>
+<text x="499" y="98" fill="#d4d8e0">が</text>
+<text x="517" y="98" fill="#d4d8e0">い</text>
+<text x="535" y="98" fill="#d4d8e0">い</text>
+<text x="553" y="98" fill="#d4d8e0">？</text>
+<text x="67" y="117" textLength="72" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0" opacity="0.62">… claude</text>
+<text x="148" y="117" fill="#d4d8e0" opacity="0.62">の</text>
+<text x="166" y="117" fill="#d4d8e0" opacity="0.62">番</text>
+<text x="184" y="117" fill="#d4d8e0" opacity="0.62">で</text>
+<text x="202" y="117" fill="#d4d8e0" opacity="0.62">す</text>
+<text x="40" y="136" textLength="108" lengthAdjust="spacingAndGlyphs" fill="#e5c07b" font-weight="bold">14:02 claude</text>
+<text x="148" y="136" fill="#e5c07b" font-weight="bold">（</text>
+<text x="166" y="136" fill="#e5c07b" font-weight="bold">代</text>
+<text x="184" y="136" fill="#e5c07b" font-weight="bold">表</text>
+<text x="202" y="136" fill="#e5c07b" font-weight="bold">）</text>
+<text x="58" y="155" fill="#d4d8e0">列</text>
+<text x="76" y="155" fill="#d4d8e0">が</text>
+<text x="103" y="155" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">50</text>
+<text x="130" y="155" fill="#d4d8e0">を</text>
+<text x="148" y="155" fill="#d4d8e0">超</text>
+<text x="166" y="155" fill="#d4d8e0">え</text>
+<text x="184" y="155" fill="#d4d8e0">て</text>
+<text x="211" y="155" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">1</text>
+<text x="229" y="155" fill="#d4d8e0">日</text>
+<text x="247" y="155" fill="#d4d8e0">数</text>
+<text x="274" y="155" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">GB</text>
+<text x="301" y="155" fill="#d4d8e0">出</text>
+<text x="319" y="155" fill="#d4d8e0">る</text>
+<text x="337" y="155" fill="#d4d8e0">な</text>
+<text x="355" y="155" fill="#d4d8e0">ら</text>
+<text x="382" y="155" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">Parquet</text>
+<text x="454" y="155" fill="#d4d8e0">で</text>
+<text x="472" y="155" fill="#d4d8e0">す</text>
+<text x="490" y="155" fill="#d4d8e0">。</text>
+<text x="508" y="155" fill="#d4d8e0">読</text>
+<text x="526" y="155" fill="#d4d8e0">み</text>
+<text x="544" y="155" fill="#d4d8e0">込</text>
+<text x="562" y="155" fill="#d4d8e0">み</text>
+<text x="580" y="155" fill="#d4d8e0">が</text>
+<text x="598" y="155" fill="#d4d8e0">速</text>
+<text x="616" y="155" fill="#d4d8e0">く</text>
+<text x="634" y="155" fill="#d4d8e0">、</text>
+<text x="652" y="155" fill="#d4d8e0">型</text>
+<text x="670" y="155" fill="#d4d8e0">も</text>
+<text x="688" y="155" fill="#d4d8e0">残</text>
+<text x="706" y="155" fill="#d4d8e0">り</text>
+<text x="724" y="155" fill="#d4d8e0">ま</text>
+<text x="742" y="155" fill="#d4d8e0">す</text>
+<text x="760" y="155" fill="#d4d8e0">。</text>
+<text x="58" y="174" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">→ codex</text>
+<text x="130" y="174" fill="#d4d8e0">速</text>
+<text x="148" y="174" fill="#d4d8e0">さ</text>
+<text x="166" y="174" fill="#d4d8e0">の</text>
+<text x="184" y="174" fill="#d4d8e0">見</text>
+<text x="202" y="174" fill="#d4d8e0">積</text>
+<text x="220" y="174" fill="#d4d8e0">も</text>
+<text x="238" y="174" fill="#d4d8e0">り</text>
+<text x="256" y="174" fill="#d4d8e0">を</text>
+<text x="274" y="174" fill="#d4d8e0">お</text>
+<text x="292" y="174" fill="#d4d8e0">願</text>
+<text x="310" y="174" fill="#d4d8e0">い</text>
+<text x="328" y="174" fill="#d4d8e0">し</text>
+<text x="346" y="174" fill="#d4d8e0">ま</text>
+<text x="364" y="174" fill="#d4d8e0">す</text>
+<text x="382" y="174" fill="#d4d8e0">。</text>
+<text x="67" y="193" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0" opacity="0.62">… codex</text>
+<text x="139" y="193" fill="#d4d8e0" opacity="0.62">の</text>
+<text x="157" y="193" fill="#d4d8e0" opacity="0.62">番</text>
+<text x="175" y="193" fill="#d4d8e0" opacity="0.62">で</text>
+<text x="193" y="193" fill="#d4d8e0" opacity="0.62">す</text>
+<text x="40" y="212" textLength="99" lengthAdjust="spacingAndGlyphs" fill="#98c379" font-weight="bold">14:03 codex</text>
+<text x="58" y="231" fill="#d4d8e0">手</text>
+<text x="76" y="231" fill="#d4d8e0">元</text>
+<text x="94" y="231" fill="#d4d8e0">の</text>
+<text x="121" y="231" textLength="36" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">2 GB</text>
+<text x="166" y="231" fill="#d4d8e0">の</text>
+<text x="193" y="231" textLength="27" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">CSV</text>
+<text x="229" y="231" fill="#d4d8e0">で</text>
+<text x="247" y="231" fill="#d4d8e0">試</text>
+<text x="265" y="231" fill="#d4d8e0">す</text>
+<text x="283" y="231" fill="#d4d8e0">と</text>
+<text x="301" y="231" fill="#d4d8e0">、</text>
+<text x="319" y="231" textLength="54" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">pandas</text>
+<text x="382" y="231" fill="#d4d8e0">の</text>
+<text x="400" y="231" fill="#d4d8e0">読</text>
+<text x="418" y="231" fill="#d4d8e0">み</text>
+<text x="436" y="231" fill="#d4d8e0">込</text>
+<text x="454" y="231" fill="#d4d8e0">み</text>
+<text x="472" y="231" fill="#d4d8e0">が</text>
+<text x="499" y="231" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">41</text>
+<text x="526" y="231" fill="#d4d8e0">秒</text>
+<text x="553" y="231" textLength="81" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">→ Parquet</text>
+<text x="643" y="231" fill="#d4d8e0">で</text>
+<text x="670" y="231" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">3</text>
+<text x="688" y="231" fill="#d4d8e0">秒</text>
+<text x="706" y="231" fill="#d4d8e0">で</text>
+<text x="724" y="231" fill="#d4d8e0">し</text>
+<text x="742" y="231" fill="#d4d8e0">た</text>
+<text x="760" y="231" fill="#d4d8e0">。</text>
+<text x="58" y="250" fill="#d4d8e0">た</text>
+<text x="76" y="250" fill="#d4d8e0">だ</text>
+<text x="94" y="250" fill="#d4d8e0">し</text>
+<text x="112" y="250" fill="#d4d8e0">、</text>
+<text x="130" y="250" textLength="45" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">Excel</text>
+<text x="184" y="250" fill="#d4d8e0">で</text>
+<text x="202" y="250" fill="#d4d8e0">開</text>
+<text x="220" y="250" fill="#d4d8e0">き</text>
+<text x="238" y="250" fill="#d4d8e0">た</text>
+<text x="256" y="250" fill="#d4d8e0">い</text>
+<text x="274" y="250" fill="#d4d8e0">人</text>
+<text x="292" y="250" fill="#d4d8e0">に</text>
+<text x="310" y="250" fill="#d4d8e0">は</text>
+<text x="337" y="250" textLength="27" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">CSV</text>
+<text x="373" y="250" fill="#d4d8e0">も</text>
+<text x="391" y="250" fill="#d4d8e0">残</text>
+<text x="409" y="250" fill="#d4d8e0">し</text>
+<text x="427" y="250" fill="#d4d8e0">た</text>
+<text x="445" y="250" fill="#d4d8e0">ほ</text>
+<text x="463" y="250" fill="#d4d8e0">う</text>
+<text x="481" y="250" fill="#d4d8e0">が</text>
+<text x="499" y="250" fill="#d4d8e0">親</text>
+<text x="517" y="250" fill="#d4d8e0">切</text>
+<text x="535" y="250" fill="#d4d8e0">で</text>
+<text x="553" y="250" fill="#d4d8e0">す</text>
+<text x="571" y="250" fill="#d4d8e0">。</text>
+<text x="67" y="269" textLength="117" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0" opacity="0.62">… antigravity</text>
+<text x="193" y="269" fill="#d4d8e0" opacity="0.62">の</text>
+<text x="211" y="269" fill="#d4d8e0" opacity="0.62">番</text>
+<text x="229" y="269" fill="#d4d8e0" opacity="0.62">で</text>
+<text x="247" y="269" fill="#d4d8e0" opacity="0.62">す</text>
+<text x="40" y="288" textLength="153" lengthAdjust="spacingAndGlyphs" fill="#61afef" font-weight="bold">14:03 antigravity</text>
+<text x="202" y="288" fill="#d4d8e0">（</text>
+<text x="220" y="288" fill="#d4d8e0">パ</text>
+<text x="238" y="288" fill="#d4d8e0">ス</text>
+<text x="256" y="288" fill="#d4d8e0">）</text>
+<text x="40" y="307" textLength="108" lengthAdjust="spacingAndGlyphs" fill="#e5c07b" font-weight="bold">14:04 claude</text>
+<text x="148" y="307" fill="#e5c07b" font-weight="bold">（</text>
+<text x="166" y="307" fill="#e5c07b" font-weight="bold">代</text>
+<text x="184" y="307" fill="#e5c07b" font-weight="bold">表</text>
+<text x="202" y="307" fill="#e5c07b" font-weight="bold">）</text>
+<text x="229" y="307" fill="#d4d8e0">【</text>
+<text x="247" y="307" fill="#d4d8e0">結</text>
+<text x="265" y="307" fill="#d4d8e0">論</text>
+<text x="283" y="307" fill="#d4d8e0">】</text>
+<text x="58" y="326" fill="#d4d8e0">本</text>
+<text x="76" y="326" fill="#d4d8e0">体</text>
+<text x="94" y="326" fill="#d4d8e0">は</text>
+<text x="121" y="326" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">Parquet</text>
+<text x="193" y="326" fill="#d4d8e0">で</text>
+<text x="211" y="326" fill="#d4d8e0">保</text>
+<text x="229" y="326" fill="#d4d8e0">存</text>
+<text x="247" y="326" fill="#d4d8e0">し</text>
+<text x="265" y="326" fill="#d4d8e0">、</text>
+<text x="283" y="326" fill="#d4d8e0">人</text>
+<text x="301" y="326" fill="#d4d8e0">が</text>
+<text x="319" y="326" fill="#d4d8e0">見</text>
+<text x="337" y="326" fill="#d4d8e0">る</text>
+<text x="355" y="326" fill="#d4d8e0">要</text>
+<text x="373" y="326" fill="#d4d8e0">約</text>
+<text x="391" y="326" fill="#d4d8e0">だ</text>
+<text x="409" y="326" fill="#d4d8e0">け</text>
+<text x="436" y="326" textLength="27" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">CSV</text>
+<text x="472" y="326" fill="#d4d8e0">で</text>
+<text x="490" y="326" fill="#d4d8e0">書</text>
+<text x="508" y="326" fill="#d4d8e0">き</text>
+<text x="526" y="326" fill="#d4d8e0">出</text>
+<text x="544" y="326" fill="#d4d8e0">し</text>
+<text x="562" y="326" fill="#d4d8e0">ま</text>
+<text x="580" y="326" fill="#d4d8e0">し</text>
+<text x="598" y="326" fill="#d4d8e0">ょ</text>
+<text x="616" y="326" fill="#d4d8e0">う</text>
+<text x="634" y="326" fill="#d4d8e0">。</text>
+<text x="58" y="345" fill="#d4d8e0">変</text>
+<text x="76" y="345" fill="#d4d8e0">換</text>
+<text x="94" y="345" fill="#d4d8e0">は</text>
+<text x="112" y="345" fill="#d4d8e0">実</text>
+<text x="130" y="345" fill="#d4d8e0">験</text>
+<text x="148" y="345" fill="#d4d8e0">の</text>
+<text x="166" y="345" fill="#d4d8e0">最</text>
+<text x="184" y="345" fill="#d4d8e0">後</text>
+<text x="202" y="345" fill="#d4d8e0">に</text>
+<text x="229" y="345" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">1</text>
+<text x="247" y="345" fill="#d4d8e0">回</text>
+<text x="265" y="345" fill="#d4d8e0">だ</text>
+<text x="283" y="345" fill="#d4d8e0">け</text>
+<text x="301" y="345" fill="#d4d8e0">行</text>
+<text x="319" y="345" fill="#d4d8e0">い</text>
+<text x="337" y="345" fill="#d4d8e0">ま</text>
+<text x="355" y="345" fill="#d4d8e0">す</text>
+<text x="373" y="345" fill="#d4d8e0">。</text>
+<text x="40" y="364" textLength="108" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0" opacity="0.62">14:04 claude</text>
+<text x="148" y="364" fill="#d4d8e0" opacity="0.62">（</text>
+<text x="166" y="364" fill="#d4d8e0" opacity="0.62">代</text>
+<text x="184" y="364" fill="#d4d8e0" opacity="0.62">表</text>
+<text x="202" y="364" fill="#d4d8e0" opacity="0.62">）</text>
+<text x="229" y="364" fill="#d4d8e0" opacity="0.62">の</text>
+<text x="247" y="364" fill="#d4d8e0" opacity="0.62">メ</text>
+<text x="265" y="364" fill="#d4d8e0" opacity="0.62">モ</text>
+<text x="283" y="364" fill="#d4d8e0" opacity="0.62">（</text>
+<text x="301" y="364" fill="#d4d8e0" opacity="0.62">ほ</text>
+<text x="319" y="364" fill="#d4d8e0" opacity="0.62">か</text>
+<text x="337" y="364" fill="#d4d8e0" opacity="0.62">の</text>
+<text x="355" y="364" fill="#d4d8e0" opacity="0.62">モ</text>
+<text x="373" y="364" fill="#d4d8e0" opacity="0.62">デ</text>
+<text x="391" y="364" fill="#d4d8e0" opacity="0.62">ル</text>
+<text x="409" y="364" fill="#d4d8e0" opacity="0.62">に</text>
+<text x="427" y="364" fill="#d4d8e0" opacity="0.62">は</text>
+<text x="445" y="364" fill="#d4d8e0" opacity="0.62">渡</text>
+<text x="463" y="364" fill="#d4d8e0" opacity="0.62">し</text>
+<text x="481" y="364" fill="#d4d8e0" opacity="0.62">て</text>
+<text x="499" y="364" fill="#d4d8e0" opacity="0.62">い</text>
+<text x="517" y="364" fill="#d4d8e0" opacity="0.62">ま</text>
+<text x="535" y="364" fill="#d4d8e0" opacity="0.62">せ</text>
+<text x="553" y="364" fill="#d4d8e0" opacity="0.62">ん</text>
+<text x="571" y="364" fill="#d4d8e0" opacity="0.62">）</text>
+<text x="58" y="383" textLength="27" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0" opacity="0.62">CSV</text>
+<text x="94" y="383" fill="#d4d8e0" opacity="0.62">の</text>
+<text x="112" y="383" fill="#d4d8e0" opacity="0.62">要</text>
+<text x="130" y="383" fill="#d4d8e0" opacity="0.62">約</text>
+<text x="148" y="383" fill="#d4d8e0" opacity="0.62">は</text>
+<text x="175" y="383" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0" opacity="0.62">1</text>
+<text x="193" y="383" fill="#d4d8e0" opacity="0.62">万</text>
+<text x="211" y="383" fill="#d4d8e0" opacity="0.62">行</text>
+<text x="229" y="383" fill="#d4d8e0" opacity="0.62">ま</text>
+<text x="247" y="383" fill="#d4d8e0" opacity="0.62">で</text>
+<text x="265" y="383" fill="#d4d8e0" opacity="0.62">に</text>
+<text x="283" y="383" fill="#d4d8e0" opacity="0.62">し</text>
+<text x="301" y="383" fill="#d4d8e0" opacity="0.62">て</text>
+<text x="319" y="383" fill="#d4d8e0" opacity="0.62">お</text>
+<text x="337" y="383" fill="#d4d8e0" opacity="0.62">く</text>
+<text x="355" y="383" fill="#d4d8e0" opacity="0.62">と</text>
+<text x="373" y="383" fill="#d4d8e0" opacity="0.62">、</text>
+<text x="391" y="383" textLength="45" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0" opacity="0.62">Excel</text>
+<text x="445" y="383" fill="#d4d8e0" opacity="0.62">で</text>
+<text x="463" y="383" fill="#d4d8e0" opacity="0.62">も</text>
+<text x="481" y="383" fill="#d4d8e0" opacity="0.62">開</text>
+<text x="499" y="383" fill="#d4d8e0" opacity="0.62">け</text>
+<text x="517" y="383" fill="#d4d8e0" opacity="0.62">ま</text>
+<text x="535" y="383" fill="#d4d8e0" opacity="0.62">す</text>
+<text x="553" y="383" fill="#d4d8e0" opacity="0.62">。</text>
+<text x="40" y="478" textLength="495" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">───────────────────────────────────────────────────────</text>
+<text x="535" y="478" textLength="477" lengthAdjust="spacingAndGlyphs" fill="#98c379">─────────────────────────────────────────────────────</text>
+<text x="40" y="497" fill="#d4d8e0">こ</text>
+<text x="58" y="497" fill="#d4d8e0">こ</text>
+<text x="76" y="497" fill="#d4d8e0">で</text>
+<text x="94" y="497" fill="#d4d8e0">発</text>
+<text x="112" y="497" fill="#d4d8e0">言</text>
+<text x="130" y="497" fill="#d4d8e0">し</text>
+<text x="148" y="497" fill="#d4d8e0">ま</text>
+<text x="166" y="497" fill="#d4d8e0">す</text>
+<text x="184" y="497" fill="#d4d8e0">（</text>
+<text x="202" y="497" textLength="45" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">/help</text>
+<text x="256" y="497" fill="#d4d8e0">で</text>
+<text x="274" y="497" fill="#d4d8e0">使</text>
+<text x="292" y="497" fill="#d4d8e0">い</text>
+<text x="310" y="497" fill="#d4d8e0">方</text>
+<text x="328" y="497" fill="#d4d8e0">、</text>
+<text x="346" y="497" textLength="54" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">Ctrl-D</text>
+<text x="409" y="497" fill="#d4d8e0">で</text>
+<text x="427" y="497" fill="#d4d8e0">入</text>
+<text x="445" y="497" fill="#d4d8e0">力</text>
+<text x="463" y="497" fill="#d4d8e0">欄</text>
+<text x="481" y="497" fill="#d4d8e0">を</text>
+<text x="499" y="497" fill="#d4d8e0">閉</text>
+<text x="517" y="497" fill="#d4d8e0">じ</text>
+<text x="535" y="497" fill="#d4d8e0">る</text>
+<text x="553" y="497" fill="#d4d8e0">）</text>
+<text x="571" y="497" fill="#d4d8e0">。</text>
+<text x="40" y="516" fill="#d4d8e0">あ</text>
+<text x="58" y="516" fill="#d4d8e0">な</text>
+<text x="76" y="516" fill="#d4d8e0">た</text>
+<text x="94" y="516" textLength="72" lengthAdjust="spacingAndGlyphs" fill="#d4d8e0">&gt; @codex</text>
+<text x="175" y="516" fill="#d4d8e0">変</text>
+<text x="193" y="516" fill="#d4d8e0">換</text>
+<text x="211" y="516" fill="#d4d8e0">の</text>
+<text x="229" y="516" fill="#d4d8e0">ス</text>
+<text x="247" y="516" fill="#d4d8e0">ク</text>
+<text x="265" y="516" fill="#d4d8e0">リ</text>
+<text x="283" y="516" fill="#d4d8e0">プ</text>
+<text x="301" y="516" fill="#d4d8e0">ト</text>
+<text x="319" y="516" fill="#d4d8e0">も</text>
+<text x="337" y="516" fill="#d4d8e0">書</text>
+<text x="355" y="516" fill="#d4d8e0">け</text>
+<text x="373" y="516" fill="#d4d8e0">る</text>
+<text x="391" y="516" fill="#d4d8e0">？</text>
+<rect x="40" y="597" width="972" height="19" fill="#98c379"/>
+<text x="40" y="611" textLength="234" lengthAdjust="spacingAndGlyphs" fill="#1b1e26">[agentrun-0:chat* 1:claude</text>
+<text x="292" y="611" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#1b1e26">2:codex</text>
+<text x="373" y="611" textLength="117" lengthAdjust="spacingAndGlyphs" fill="#1b1e26">3:antigravity</text>
+<text x="787" y="611" textLength="225" lengthAdjust="spacingAndGlyphs" fill="#1b1e26">&quot;login01&quot; 14:05 04-Dec-26</text>
+<circle cx="22" cy="55.5" r="10" fill="#f5a524" stroke="#1b1e26" stroke-width="2"/>
+<text x="22" y="60.0" fill="#1b1e26" font-size="13" font-weight="bold" text-anchor="middle" font-family="sans-serif">1</text>
+<circle cx="22" cy="492.5" r="10" fill="#f5a524" stroke="#1b1e26" stroke-width="2"/>
+<text x="22" y="497.0" fill="#1b1e26" font-size="13" font-weight="bold" text-anchor="middle" font-family="sans-serif">2</text>
+<circle cx="148" cy="587.5" r="10" fill="#f5a524" stroke="#1b1e26" stroke-width="2"/>
+<text x="148" y="592.0" fill="#1b1e26" font-size="13" font-weight="bold" text-anchor="middle" font-family="sans-serif">3</text>
+</svg>
