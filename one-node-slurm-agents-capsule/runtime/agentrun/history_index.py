@@ -9,7 +9,6 @@ RUN` would (the end-of-session save later replaces that snapshot with the full c
 
 import argparse
 import json
-import os
 import re
 import sqlite3
 import sys
@@ -19,14 +18,13 @@ from pathlib import Path
 
 from common_util import short_path
 from inbox import PREFIXES as MESSAGE_PREFIXES
-from history_export import SECTION_HEAD, archive_key, chronological, history_root, run_file
-from obsidian_note import FORMAT, GUIDE, obsidian_body, zone
+from history_export import SECTION_HEAD, TURN_STAMP as TURN_TIME, archive_key, chronological, history_root, run_file
+from obsidian_note import zone
 from sessions import safe_text
 
 RUN_TIME = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})")
 USER_TURN = re.compile(r"^### User · [^\n]*\n\n(.*?)(?=\n### |\n## |\n<details>|\Z)", re.MULTILINE | re.DOTALL)
 WORKER_SESSION = re.compile(r"^## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)$", re.MULTILINE)
-SECTION_END = re.compile(r"^## (?:Session: |Review: |Archive notes$)", re.MULTILINE)
 # The prompt agentrun itself sends to start an interactive assist session; batch prompts carry a goal.
 CAPSULE_PROMPT = "You are running inside an HPC agent capsule."
 INTERACTIVE_PROMPT = "Wait for the user's first instruction."
@@ -38,7 +36,6 @@ HOUSEKEEPING = {"exit", "quit", "clear", "model", "effort", "config", "status", 
                 "login", "logout", "resume", "theme", "permissions", "statusline", "context", "mcp",
                 "memory", "doctor", "vim", "terminal-setup", "privacy-settings", "release-notes"}
 TITLES = "titles.json"
-TURN_TIME = re.compile(r"^### (?:User|Assistant) · (\S+)$", re.MULTILINE)
 
 
 def spoken(text):
@@ -59,17 +56,22 @@ def worker_turns(markdown):
     for match in WORKER_SESSION.finditer(markdown):
         if match.group(1) != "worker":
             continue
-        end = SECTION_END.search(markdown, match.end())
+        end = SECTION_HEAD.search(markdown, match.end())
         section = markdown[match.end():end.start() if end else len(markdown)]
         yield from (turn.group(1) for turn in USER_TURN.finditer(section))
 
 
-def load_titles():
+def history_json(name):
+    """A JSON object kept in the history folder; {} when it is missing, unreadable or not an object."""
     try:
-        value = json.loads((history_root() / TITLES).read_text(encoding="utf-8"))
+        value = json.loads((history_root() / name).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def load_titles():
+    return history_json(TITLES)
 
 
 def connect():
@@ -110,7 +112,7 @@ def first_request(markdown):
         if not spoken(text):
             continue
         text = text.strip()
-        if text.removeprefix("/goal ").startswith(CAPSULE_PROMPT):
+        if (text[len("/goal "):] if text.startswith("/goal ") else text).startswith(CAPSULE_PROMPT):  # 3.7: no removeprefix
             goal = GOAL.search(text)
             if goal and goal.group(1).strip():
                 return goal.group(1).strip()
@@ -163,6 +165,16 @@ def log_time(text):
 def first_time(text):
     times = [m for m in map(moment, TURN_TIME.findall(text)) if m]
     return min(times) if times else None
+
+
+def last_time(text):
+    times = [m for m in map(moment, TURN_TIME.findall(text)) if m]
+    return max(times) if times else None
+
+
+def log_lines(entries):
+    """Session log entries ((time or None, text)) as Markdown list lines."""
+    return [f"- {when} {text}" if when else f"- {text}" for when, text in entries]
 
 
 def section_metadata(text):
@@ -377,7 +389,7 @@ class Conversation:
 
     @property
     def session_log_text(self):
-        return "\n".join(f"- {when} {text}" if when else f"- {text}" for when, text in self.session_log)
+        return "\n".join(log_lines(self.session_log))
 
     @property
     def resumes(self):
@@ -387,14 +399,7 @@ class Conversation:
     def last_active(self):
         """When the conversation last moved: its newest message, else when its newest run started."""
         if not hasattr(self, "_last_active"):
-            newest = None
-            for stamp in TURN_TIME.findall(self.latest["markdown"]):
-                try:
-                    moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                if moment.tzinfo is not None and (newest is None or moment > newest):
-                    newest = moment
+            newest = last_time(self.latest["markdown"])
             if newest is None:
                 stamp = RUN_TIME.match(self.latest["run_id"])
                 # Run IDs are the launch host's clock; show them as they are, like the start time.
@@ -496,266 +501,18 @@ def show(found, words, limit):
         print(f"（ほかに {len(found) - limit} 件。--limit で増やせます）")
 
 
-# Characters Obsidian (and Windows/macOS sync) cannot keep in a file name or a [[link]].
-UNSAFE_NAME = re.compile(r'[\\/:*?"<>|#^\[\]\x00-\x1f]')
-EXPORT_STATE = ".agentrun-export.json"
-ARCHIVE_HEADER = re.compile(r"# Conversation archive\n\n(`{3,})json\n.*?\n\1\n", re.DOTALL)
+# The Obsidian note export lives in history_notes.py, which imports this module; its names are still
+# reachable as history_index.X (loaded on first use, so neither module needs the other to load first).
+NOTE_NAMES = {"UNSAFE_NAME", "EXPORT_STATE", "ARCHIVE_HEADER", "note_name", "iso_time", "CONFIG", "PLAIN_TAG",
+              "load_config", "saved_host", "host_command", "frontmatter", "write_private", "FRONTMATTER_FIELD",
+              "note_identity", "find_notes", "ours", "export_markdown", "with_session_log"}
 
 
-def note_name(run_id, label, begin=None):
-    stamp = RUN_TIME.match(run_id)
-    prefix = f"{begin:%Y-%m-%d %H%M}" if begin else "{}-{}-{} {}{}".format(*stamp.groups()[:5]) if stamp else run_id
-    label = " ".join(UNSAFE_NAME.sub(" ", safe_text(label)).split()).strip(" .")
-    if len(label) > 60:
-        label = label[:59].rstrip() + "…"
-    return f"{prefix} {label}".strip()
-
-
-def iso_time(run_id):
-    stamp = RUN_TIME.match(run_id)
-    return "{}-{}-{}T{}:{}:{}".format(*stamp.groups()) if stamp else None
-
-
-# Notes carry the machine name saved with `history host set`, and nothing when none is saved: the
-# login node's own host name is not a name the Vault knows.
-CONFIG = "config.json"
-PLAIN_TAG = re.compile(r"[A-Za-z0-9_./-]+")
-
-
-def load_config():
-    try:
-        value = json.loads((history_root() / CONFIG).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def saved_host():
-    value = load_config().get("host")
-    return " ".join(value.split()) if isinstance(value, str) else ""
-
-
-def host_command(words):
-    config = load_config()
-    if not words:
-        name = saved_host()
-        print(name if name else "名前は登録されていません（ノートに host は書きません）。")
-        return
-    if words == ["get"]:  # for the wizard: the bare name, or nothing
-        print(saved_host())
-        return
-    if words[0] == "set" and len(words) == 2 and " ".join(words[1].split()):
-        config["host"] = " ".join(words[1].split())
-        message = (f"このマシンの名前を {config['host']} にしました（書き出すノートの host と host/{config['host']} のタグ）。\n"
-                   "次に export-md を実行すると、書き出し済みのノートにも入ります。")
-    elif words == ["unset"]:
-        if config.pop("host", None) is None:
-            print("名前は登録されていません。")
-            return
-        message = "登録した名前を消しました。ノートには host を書きません。"
-    else:
-        raise ValueError("使い方: agentrun history host [set NAME | unset]")
-    root = history_root()
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    write_private(root / CONFIG, json.dumps(config, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
-    print(message)
-
-
-def frontmatter(conversation, label, host=""):
-    first, latest = conversation.first, conversation.latest
-    fields = {
-        "date": f"{conversation.begin:%Y-%m-%dT%H:%M:%S}" if conversation.begin else iso_time(first["run_id"]),
-        "last_active": conversation.last_active.strftime("%Y-%m-%dT%H:%M:%S") if conversation.last_active else None,
-        "agent": latest["agent"], "host": host or None, "mode": conversation.metadata.get("mode"), "repo": latest["repo"],
-        "title": label, "run_id": first["run_id"],
-        "runs": [row["run_id"] for row in conversation.runs] if conversation.resumes else None,
-        "resumes": conversation.resumes or None,
-        "archive_id": latest["archive_id"], "archived_at": latest["updated_at"],
-        # Only in runs split by /clear: which of the run's conversations the note holds.
-        "conversation_id": conversation.part[1] if conversation.part else None,
-    }
-    # JSON values are valid YAML flow scalars and sequences, so any text is safe here.
-    lines = [f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items() if value]
-    tags = ["agentrun"] + ([f"host/{host}"] if host else [])
-    tags = ", ".join(tag if PLAIN_TAG.fullmatch(tag) else json.dumps(tag, ensure_ascii=False) for tag in tags)
-    return "---\n" + "\n".join(lines) + f"\ntags: [{tags}]\n---\n"
-
-
-def write_private(path, text):
-    temporary = path.with_name("." + path.name + ".tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(text)
-    temporary.replace(path)
-
-
-FRONTMATTER_FIELD = re.compile(r"^(archive_id|conversation_id):[ \t]*(.*?)[ \t]*$", re.MULTILINE)
-
-
-def note_identity(path):
-    """(archive_id, conversation_id or "") from a note's properties; None for a note this command did not write."""
-    try:
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            head = stream.read(8192)
-    except OSError:
-        return None
-    if not head.startswith("---\n") or "\n---" not in head[3:]:
-        return None
-    fields = {}
-    for key, value in FRONTMATTER_FIELD.findall(head[4:head.index("\n---", 3)]):
-        try:
-            value = json.loads(value)  # as written; Obsidian may drop the quotes when it saves properties
-        except ValueError:
-            value = value.strip("'\"")
-        fields[key] = str(value)
-    return (fields["archive_id"], fields.get("conversation_id", "")) if fields.get("archive_id") else None
-
-
-def find_notes(directory):
-    """Every note in the export folder, keyed by the archive its properties name.
-
-    Notes renamed or moved inside Obsidian are found here by what they say, not by file name.
-    Hidden folders (.obsidian, .trash) are skipped.
-    """
-    found = {}
-    for root, folders, files in os.walk(directory):
-        folders[:] = sorted(f for f in folders if not f.startswith("."))
-        for file in files:
-            if file.endswith(".md") and not file.startswith("."):
-                path = Path(root) / file
-                identity = note_identity(path)
-                if identity:
-                    found.setdefault(identity[0], []).append((identity[1], path.relative_to(directory).as_posix()))
-    return found
-
-
-def ours(file, name):
-    """True when the note still has the name export-md gave it (perhaps with a clash suffix)."""
-    return Path(file).name == name or bool(re.fullmatch(re.escape(name[:-3]) + r" \(\d+\)\.md", Path(file).name))
-
-
-def export_markdown(found, directory, hidden=()):
-    """Write one Obsidian-friendly note per conversation; touch only notes this command wrote.
-
-    A note renamed or moved inside the export folder is found again by the archive_id in its
-    properties (any run of the conversation) and updated where it is, under the name it now has.
-    """
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    state_path = directory / EXPORT_STATE
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
-    scanned = None
-    host = saved_host()
-
-    def locate(conversation):
-        nonlocal scanned
-        if scanned is None:
-            scanned = find_notes(directory)
-        idents = [conversation.key, *(row["archive_id"] for row in reversed(conversation.runs))]
-        # In a run split by /clear, conversation_id tells its notes apart; a note without one was
-        # written before the split and belongs to the first conversation.
-        wanted = {conversation.part[1]} if conversation.part else {""}
-        if not conversation.part or conversation.part[0] == 1:
-            wanted.add("")
-        matches = list(dict.fromkeys(file for ident in idents for part, file in scanned.get(ident, [])
-                                     if part in wanted))
-        if len(matches) > 1:
-            # Several copies (a duplicated note): keep updating the one edited last.
-            matches.sort(key=lambda file: (directory / file).stat().st_mtime, reverse=True)
-            print(safe_text(f"同じ会話のノートが {len(matches)} 件あります。最後に変更した {matches[0]} を更新します"
-                            f"（ほか: {', '.join(matches[1:])}）"))
-        return matches[0] if matches else None
-
-    # Earlier exports wrote one note per resumed run; those notes now belong to their conversation.
-    merged = 0
-    for conversation in found:
-        if conversation.part and conversation.part[0] > 1:
-            continue  # its runs' archive IDs belong to the first conversation of the run
-        for row in conversation.runs:
-            entry = state.get(row["archive_id"]) if row["archive_id"] != conversation.key else None
-            if entry:
-                (directory / entry["file"]).unlink(missing_ok=True)
-                del state[row["archive_id"]]
-                merged += 1
-    # Notes this command wrote earlier for conversations that turned out to be empty starts.
-    dropped = 0
-    for conversation in hidden:
-        later = conversation.part and conversation.part[0] > 1  # its runs' IDs name the first conversation
-        for ident in {conversation.key} if later else {conversation.key, *(row["archive_id"] for row in conversation.runs)}:
-            entry = state.pop(ident, None)
-            if entry and not entry.get("renamed"):
-                (directory / entry["file"]).unlink(missing_ok=True)
-                dropped += 1
-    titles = load_titles()
-    taken = {entry["file"] for entry in state.values()}
-    counts = {"new": 0, "updated": 0, "same": 0}
-    followed = 0
-    tz = zone()
-    for conversation in reversed(found):
-        latest = conversation.latest
-        label = conversation.label(titles) or one_line(first_request(latest["markdown"]), 60) or latest["agent"]
-        name = note_name(conversation.first["run_id"], label, conversation.begin) + ".md"
-        previous = state.get(conversation.key)
-        if not previous or not (directory / previous["file"]).is_file():
-            # Renamed or moved in Obsidian, or the state file was lost: match by content.
-            located = locate(conversation)
-            if located:
-                if located != (previous["file"] if previous else name):
-                    followed += 1
-                if previous:
-                    taken.discard(previous["file"])
-                # Without an earlier record (no updated_at) the note is rewritten once to be sure.
-                previous = {**(previous or {}), "file": located, "renamed": not ours(located, name)}
-                taken.add(located)
-        version = {"updated_at": latest["updated_at"], "source": latest["archive_id"], "format": FORMAT,
-                   "host": host or None}
-        if previous and previous.get("renamed"):
-            name = previous["file"]  # the name the user gave it stays
-        else:
-            folder = Path(previous["file"]).parent if previous else Path(".")
-            name = (folder / name).as_posix()
-            if previous and ours(previous["file"], Path(name).name) and Path(previous["file"]).parent == folder:
-                name = previous["file"]  # keeps the suffix it got for a name clash earlier
-        if previous and previous["file"] == name and all(previous.get(k) == v for k, v in version.items()) \
-                and (directory / name).is_file():
-            counts["same"] += 1
-            state[conversation.key] = previous
-            continue
-        if not previous or previous["file"] != name:
-            # Never overwrite a note this command did not write (the user's own, or another run's).
-            stem, number = name[:-3], 2
-            while name in taken or ((directory / name).exists() and not (previous and previous["file"] == name)):
-                name, number = f"{stem} ({number}).md", number + 1
-        header = ARCHIVE_HEADER.match(latest["markdown"])
-        if not header:
-            raise ValueError(f"unexpected archive layout: {latest['archive_id']}")
-        (directory / name).parent.mkdir(parents=True, exist_ok=True)
-        write_private(directory / name, frontmatter(conversation, label, host)
-                      + "\n" + with_session_log(obsidian_body(latest["markdown"][header.end():], tz), conversation))
-        if previous and previous["file"] != name:
-            (directory / previous["file"]).unlink(missing_ok=True)  # the title changed
-            taken.discard(previous["file"])
-        taken.add(name)
-        state[conversation.key] = {"file": name, **version}
-        if previous and previous.get("renamed"):
-            state[conversation.key]["renamed"] = True
-        counts["updated" if previous else "new"] += 1
-    write_private(state_path, json.dumps(state, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
-    note = f"、resume 前の重複ノートを {merged} 件まとめました" if merged else ""
-    note += f"、依頼のない会話のノートを {dropped} 件削除しました" if dropped else ""
-    if followed:
-        note += f"、名前か場所が変わったノート {followed} 件を見つけました（今後もその名前と場所のまま更新します）"
-    print(f"書き出しました: 新規 {counts['new']} 件、更新 {counts['updated']} 件、変更なし {counts['same']} 件{note} → {directory}")
-
-
-def with_session_log(body, conversation):
-    """The note body with the agent's session log as its first section, right after the guide comment."""
-    if not conversation.session_log:
-        return body
-    lines = [f"- {when} {text}" if when else f"- {text}" for when, text in conversation.session_log]
-    section = "## セッションログ\n\n" + "\n".join(" ".join(line.split()) for line in lines)
-    if body.startswith(GUIDE + "\n\n"):
-        return GUIDE + "\n\n" + section + "\n\n" + body[len(GUIDE) + 2:]
-    return section + "\n\n" + body
+def __getattr__(name):
+    if name in NOTE_NAMES:
+        import history_notes
+        return getattr(history_notes, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def find_conversation(found, ident):
@@ -781,6 +538,7 @@ def rename(found, ident, name, clear):
         raise ValueError("新しい名前を指定してください（元に戻すときは --clear）")
     if len(name) > 200:
         raise ValueError("名前は 200 文字までにしてください")
+    from history_notes import write_private
     root = history_root()
     titles = load_titles()
     before = conversation.label(titles)
@@ -840,6 +598,7 @@ def save_running(parent):
 
 
 def main():
+    from history_notes import export_markdown, host_command
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("list", "search", "export-md", "rename", "choices", "host"))
     parser.add_argument("words", nargs="*",

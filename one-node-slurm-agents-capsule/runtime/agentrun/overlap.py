@@ -8,12 +8,10 @@ import re
 import shutil
 import sys
 
-from common_util import JOB_ID, query
+from common_util import HOLD_JOB_NAME, JOB_ID, query
 import sessions
 
-
-def label(text):
-    return " ".join(sessions.safe_text(text).split())
+label = sessions.safe_label  # active.py imports it from here
 
 
 def agentrun_runs(parent):
@@ -45,7 +43,7 @@ def jobs(parent):
         if len(fields) != 8 or not JOB_ID.fullmatch(fields[0]):
             continue
         job, partition, nodes, cpus, elapsed, limit, gres, name = map(label, fields)
-        if name == "agentrun-hold":
+        if name == HOLD_JOB_NAME:
             continue  # hold jobs are offered on their own (agentrun hold)
         parts = [job, name or "-", f"partition={partition}", f"node={nodes}", f"CPU={cpus}"]
         if gres and gres != "N/A" and not re.search(r"gpu(?::[^:,]+)?:0$", gres):

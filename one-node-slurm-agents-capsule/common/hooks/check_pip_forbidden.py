@@ -16,7 +16,7 @@ import re
 import sys
 
 sys.dont_write_bytecode = True  # no __pycache__ beside the hooks (the folder is shared, often read-only)
-from shell_words import COMMAND_START, commands, name, unclosed
+from shell_words import COMMAND_START, guard_command, name, refused
 
 # Direct pip invocations are forbidden entirely
 _DIRECT_PIP_RE = re.compile(r"(^|[|;&]\s*)pip[0-9.]*\s", re.IGNORECASE)
@@ -111,27 +111,11 @@ def forbidden(argv: list[str]) -> bool:
 
 
 def _is_forbidden(command: str) -> bool:
-    if _DIRECT_PIP_RE.search(command) or _UV_PIP_MUTATE_RE.search(command):
-        return True
-    try:
-        if any(forbidden(argv) for argv in commands(command)):
-            return True
-        plain = unclosed(command)
-    except Exception:  # noqa: BLE001 - fall back to the plain-text search, never let it through
-        plain = True
-    return plain and bool(FALLBACK_RE.search(command))
+    return refused(command, (_DIRECT_PIP_RE, _UV_PIP_MUTATE_RE), forbidden, FALLBACK_RE)
 
 
 def main() -> int:
-    raw = sys.stdin.read()
-    command = ""
-    try:
-        payload = json.loads(raw)
-        command = payload.get("tool_input", {}).get("command", raw)
-    except json.JSONDecodeError:
-        command = raw
-    if isinstance(command, list):
-        command = " ".join(map(str, command))
+    command = guard_command(sys.stdin.read())
     if _is_forbidden(command):
         print(json.dumps({"decision": "block", "reason": "pip is forbidden. Use uv instead (uv add / uv sync / uv run). uv pip install is also forbidden."}))
         return 2

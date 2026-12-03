@@ -18,6 +18,8 @@ import time
 import unittest
 from unittest import mock
 
+from support import write_jsonl
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "runtime/agentrun/agentrun"
@@ -26,11 +28,6 @@ SPEC = importlib.util.spec_from_file_location("sessions", HELPER)
 sessions = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sessions)
 ID = "12345678-1234-1234-1234-123456789abc"
-
-
-def write_jsonl(path, entries):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
 
 
 def codex_history(store, ident=ID, text="修正しました"):

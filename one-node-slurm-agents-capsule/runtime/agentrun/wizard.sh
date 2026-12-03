@@ -1,5 +1,30 @@
 # wizard の UI・ナビゲーション・前回値（agentrun から source する）。
 # UI の終了コード: 0=回答、1=No、10=戻る、130=キャンセル。
+
+# --- wizard UI backend: gum -> whiptail/dialog -> plain read/select ---
+
+detect_wizard_ui() {
+    [ -n "${WIZARD_UI:-}" ] && return 0
+    if command -v gum >/dev/null 2>&1; then
+        WIZARD_UI="gum"
+        return 0
+    fi
+    printf 'gum がないので whiptail で表示します\n' >&2
+    if command -v whiptail >/dev/null 2>&1; then
+        WIZARD_UI="whiptail"
+        DIALOG_BIN="whiptail"
+        return 0
+    fi
+    printf 'whiptail がないので dialog で表示します\n' >&2
+    if command -v dialog >/dev/null 2>&1; then
+        WIZARD_UI="dialog"
+        DIALOG_BIN="dialog"
+        return 0
+    fi
+    printf 'dialog がないので文字だけの画面で表示します\n' >&2
+    WIZARD_UI="plain"
+}
+
 WIZARD_BACK='← 戻る'
 WIZARD_CANCEL='キャンセル'
 WIZARD_LAST_FILE="$HOME/.agentrun/wizard-last"
@@ -136,7 +161,7 @@ wizard_ask() {
     local var="$1" prompt="$2" value="$3" validator="${4:-}" out rc
     while :; do
         case "$validator" in
-            wizard_valid_repo|wizard_valid_goal|wizard_valid_path) value="$(wizard_path_input "$prompt" "$value")" || return $? ;;
+            wizard_valid_repo|wizard_valid_goal) value="$(wizard_path_input "$prompt" "$value")" || return $? ;;
             *) value="$(wizard_input "$prompt" "$value")" || return $? ;;
         esac
         if [ -z "$validator" ]; then printf -v "$var" '%s' "$value"; return; fi
@@ -197,10 +222,6 @@ wizard_valid_goal() {
     path="$(wizard_expand_tilde "$1")"
     [ -f "$path" ] || { printf '目標ファイルがありません: %s\n' "$1"; return 1; }
     readlink -f "$path"
-}
-
-wizard_valid_path() {
-    wizard_expand_tilde "$1"
 }
 
 wizard_valid_prompt() {

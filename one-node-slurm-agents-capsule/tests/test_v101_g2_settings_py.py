@@ -26,18 +26,11 @@ import common_util  # noqa: E402
 import run_settings  # noqa: E402
 import sessions  # noqa: E402
 import templates  # noqa: E402
+from support import write_jsonl  # noqa: E402
 
 ID = "12345678-1234-1234-1234-123456789abc"
 OTHER = "22345678-1234-1234-1234-123456789abc"
 SUB = "32345678-1234-1234-1234-123456789abc"
-
-
-def write_jsonl(path, entries, when=None):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
-    if when is not None:
-        os.utime(path, (when, when))
-    return path
 
 
 def codex(store, ident, text, meta=None, when=None):

@@ -22,16 +22,16 @@ the run's scripts check out. A hold job made by an earlier version (no key) keep
 form; its dispatcher still checks that each entry names a real run folder. No single entry, and
 no single round of the dispatcher, can end the hold job. hold resume writes its window scripts
 (they carry this terminal's environment) under ~/.agentrun/hold-resume/, never in the folder.
+
+The entries, their keys and the hold folder's notes are read and written by hold_entries.py;
+every name there is also importable from here as hold.<name>.
 """
 
 import argparse
-import hashlib
-import hmac
 import json
 import os
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import stat
@@ -46,19 +46,21 @@ import safe_files
 import sessions
 import tmux_windows
 from common_util import JOB_ID, live, registered_runs
+# The hold folder and its signed entries live in hold_entries.py; hold.<name> keeps working for each.
+from hold_entries import (  # noqa: F401 - re-exported: tests and agent-groupchat use hold.<name>
+    DIGEST_FORM, END_NOTE, ENTRY_LIMIT, KEY_ENV, KEY_FORM, LOOKUP, SIGNED_FILES, SUBMIT_DIGEST_ENV, digest,
+    entries, entry_name, entry_run, folder_key, hold_base, key_for, key_path, known_folders, known_folders_file,
+    mac, make_key, noted, private_dir, queue_items, read, read_entry, remember_folder, run_files, signed_entry)
 
-NAME = "agentrun-hold"
+NAME = common_util.HOLD_JOB_NAME
+# Every state a hold job can be in before it ends (holders() alone lists RUNNING and PENDING).
+ALL_STATES = "RUNNING,PENDING,CONFIGURING,SUSPENDED"
 FIELDS = ("job", "state", "partition", "cpus", "tres", "limit", "left", "elapsed", "workdir")
 ROOT = Path(__file__).resolve().parents[2]
 
-
-def label(text):
-    return " ".join(sessions.safe_text(str(text)).split())
-
-
-def text(value):
-    """Terminal-safe single line that keeps the column spacing (label() would collapse it)."""
-    return sessions.safe_text(str(value)).replace("\n", " ")
+label = sessions.safe_label
+# Terminal-safe single line that keeps the column spacing (label() would collapse it).
+text = sessions.safe_line
 
 
 def query(args, timeout=10):
@@ -88,7 +90,7 @@ def holders(states="RUNNING,PENDING"):
 
 
 def holder(job):
-    for record in holders("RUNNING,PENDING,CONFIGURING,SUSPENDED"):
+    for record in holders(ALL_STATES):
         if record["job"] == job:
             return record
     return None
@@ -129,138 +131,9 @@ def partition_resources(partition):
     return {"cpus": best[0], "mem": best[1], "gpus": best[2], "node": best[3], "limit": limits[0] if limits else ""}
 
 
-def hold_base():
-    configured = os.environ.get("AGENTRUN_HOLD_DIR")
-    # The folder must be visible from the compute node; run folders already are.
-    return Path(configured).expanduser() if configured else Path.cwd() / ".agent-runs" / ".hold"
-
-
-# ---------------------------------------------------------------------------
-# Signed entries: the login host's agentrun is the only writer the hold job trusts
-# ---------------------------------------------------------------------------
-
-KEY_ENV = "AGENTRUN_HOLD_KEY"  # the hold job's key, in the dispatcher's environment only
-ENTRY_LIMIT = 64 * 1024
-# What the dispatcher runs outside the container: their contents are signed with the queue entry.
-SIGNED_FILES = ("submit.sbatch", "apptainer_exec.sh")
-KEY_FORM = re.compile(r"[0-9a-f]{64}")
-DIGEST_FORM = re.compile(r"[0-9a-f]{64}")
-# submit.sbatch's SHA-256 as the launcher recorded it when it wrote the file (optional; checked by enqueue).
-SUBMIT_DIGEST_ENV = "AGENTRUN_SUBMIT_SHA256"
 # What hold.sbatch may hold: hold.json (where resume takes them from) can be edited in the folder.
 PARTITION_FORM = re.compile(r"[A-Za-z0-9_.,+-]*")
 TIME_FORM = re.compile(r"[0-9]+(?:-[0-9]+)?(?::[0-9]+){0,2}|UNLIMITED|infinite|INFINITE")
-
-
-def private_dir(*names):
-    """A folder under ~/.agentrun that only this user can open (and no container sees)."""
-    path = Path.home() / ".agentrun"
-    for name in names:
-        path = path / name
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return path
-
-
-def digest(folder):
-    return hashlib.sha256(os.path.realpath(str(folder)).encode()).hexdigest()[:32]
-
-
-def key_path(folder):
-    return Path.home() / ".agentrun/hold-keys" / f"{digest(folder)}.key"
-
-
-def make_key(folder):
-    key = secrets.token_hex(32)
-    directory = private_dir("hold-keys")
-    safe_files.write(directory / key_path(folder).name, key + "\n", directory)
-    return key
-
-
-def folder_key(folder):
-    """The hold job's key; None for a hold job made before entries were signed."""
-    try:
-        value = key_path(folder).read_text().strip()
-    except OSError:
-        return None
-    return value if KEY_FORM.fullmatch(value) else None
-
-
-def mac(key, kind, fields):
-    message = json.dumps({"kind": kind, **fields}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hmac.new(bytes.fromhex(key), message.encode(), hashlib.sha256).hexdigest()
-
-
-def signed_entry(key, kind, run, **fields):
-    entry = {"run": str(run), "nonce": secrets.token_hex(16), **fields}
-    entry["mac"] = mac(key, kind, entry)
-    return entry
-
-
-def entry_run(entry, key, kind):
-    """The run an entry names; ValueError unless it is signed with the key (key None: the old, unsigned form)."""
-    if not isinstance(entry, dict) or not isinstance(entry.get("run"), str) or not entry["run"].startswith("/"):
-        raise ValueError("run のパスがありません")
-    if "\n" in entry["run"] or "\0" in entry["run"]:
-        raise ValueError("run のパスに使えない文字があります")
-    if key is not None:
-        fields = {name: value for name, value in entry.items() if name != "mac"}
-        claimed = entry.get("mac")
-        if not isinstance(claimed, str) or not hmac.compare_digest(claimed, mac(key, kind, fields)):
-            raise ValueError("ログインノードの agentrun が書いたものではありません（署名が合いません）")
-    return Path(entry["run"])
-
-
-def read_entry(path):
-    """A queue, started or members entry (JSON; an old members entry is the run's path as text)."""
-    raw = safe_files.read(path, path.parent, ENTRY_LIMIT)
-    if len(raw) > ENTRY_LIMIT:
-        raise ValueError("大きすぎます")
-    text = raw.decode("utf-8")
-    try:
-        return json.loads(text)
-    except ValueError:
-        return {"run": text.strip()}
-
-
-def run_files(run):
-    """sha256 of the scripts the dispatcher would run, for those the run has."""
-    found = {}
-    for name in SIGNED_FILES:
-        try:
-            found[name] = hashlib.sha256(safe_files.read(run / name, run)).hexdigest()
-        except FileNotFoundError:
-            continue
-    return found
-
-
-def entry_name(run):
-    """queue/ and members/ name: the run's name and its path, so runs of two projects never meet."""
-    run = Path(run)
-    return f"{run.name}-{hashlib.sha256(str(run).encode()).hexdigest()[:8]}"
-
-
-def queue_items(folder, run):
-    """Where the run's queue entry is: the current name, and the run's bare name of earlier versions."""
-    queue = Path(folder) / "queue"
-    return [queue / f"{entry_name(run)}.json", queue / f"{Path(run).name}.json"]
-
-
-def entries(folder, key):
-    """The runs that joined (members/) or were started (started/), whose entries check out."""
-    found = []
-    for sub, kind, pattern in (("members", "member", "*"), ("started", "queue", "*.json")):
-        try:
-            paths = sorted((Path(folder) / sub).glob(pattern))
-        except OSError:
-            continue
-        for path in paths:
-            if path.name.startswith("."):
-                continue
-            try:
-                found.append(entry_run(read_entry(path), key, kind))
-            except (OSError, ValueError, UnicodeError):
-                continue
-    return found
 
 
 # Run by hold.sbatch before the dispatcher: an older python3 would fail on import, which would end
@@ -307,38 +180,14 @@ def sh_quote(text):
     return "'" + text.replace("'", "'\\''") + "'"
 
 
-def known_folders_file():
-    return Path.home() / ".agentrun/hold-folders.txt"
-
-
-def known_folders():
-    """The hold folders agentrun made or used, from ~/.agentrun/hold-folders.txt (which no container sees)."""
-    try:
-        lines = known_folders_file().read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    return [Path(line.strip()) for line in lines if line.strip()]
-
-
-def remember_folder(folder):
-    """Note a hold job's folder in ~/.agentrun/hold-folders.txt: hold resume finds it there from any
-    directory, and the launcher hides it from the sessions whose repository holds it. A folder of a
-    hold job made by an earlier version (none were noted before v1.0.0) is noted when it is used."""
-    try:
-        real = os.path.realpath(str(folder))
-        if real in {os.path.realpath(str(path)) for path in known_folders()}:
-            return
-        known = known_folders_file()
-        known.parent.mkdir(parents=True, exist_ok=True)
-        with known.open("a", encoding="utf-8") as handle:
-            handle.write(f"{real}\n")
-    except OSError:
-        pass
+def chosen_partition(given):
+    """The partition given, else AGENTRUN_SLURM_PARTITION, else Slurm's default one."""
+    return given or os.environ.get("AGENTRUN_SLURM_PARTITION", "") or default_partition()
 
 
 def start(partition, time_limit, wait=True, base=None):
     """Submit a hold job; returns its ID once it runs (or at once without wait), "" if waiting stopped."""
-    partition = partition or os.environ.get("AGENTRUN_SLURM_PARTITION", "") or default_partition()
+    partition = chosen_partition(partition)
     for record in holders():
         if record["partition"] == partition:
             raise ValueError(f"パーティション {partition} には確保ジョブがあります: {describe(record)}"
@@ -701,17 +550,13 @@ def join(job, run):
                          folder, mode=0o644)
 
 
-# entries() and stranded() look the key up from the folder unless one is given.
-LOOKUP = object()
-
-
 def members_of(folder, key=LOOKUP):
     """The live sessions of a hold job, from its own folder: interactive ones that joined, batch ones it started.
 
     The launch registry in the user's home is not used here: a compute node may not share that home.
     """
     found = {}
-    for run in entries(folder, folder_key(folder) if key is LOOKUP else key):
+    for run in entries(folder, key_for(folder, key)):
         if live(run) and run.resolve() not in found:
             found[run.resolve()] = run
     return list(found.values())
@@ -727,27 +572,12 @@ def note_sessions(folder, key=LOOKUP):
         print(f"sessions.json を書けませんでした: {error!r}", flush=True)
 
 
-# Written once, when the job is told to end (SIGTERM: scancel or its time limit): the sessions it
-# cuts off. sessions.json keeps the v1.0.0 meaning (the sessions a moment ago, every 30 s).
-END_NOTE = "sessions_at_end.json"
-
-
-def noted(path, folder):
-    """The runs a sessions note lists and the note's mtime, or (None, 0.0) without a readable note."""
-    try:
-        data = json.loads(safe_files.read_text(path, folder, 1024 * 1024))
-        listed = {str(Path(p)) for p in data.get("runs") or [] if isinstance(p, str)}
-        return listed, path.stat().st_mtime
-    except (OSError, ValueError, TypeError, AttributeError, UnicodeError):
-        return None, 0.0
-
-
 def note_end(folder, key=LOOKUP):
     """sessions_at_end.json: the sessions on the job as it is told to end, whatever exit code they
     end with. Besides the live ones it keeps those of the last sessions.json that have not ended yet
     (no exit code): their step may already have started cleaning up when this runs."""
     try:
-        key = folder_key(folder) if key is LOOKUP else key
+        key = key_for(folder, key)
         before, _ = noted(folder / "sessions.json", folder)
         runs, seen = [], set()
         for run in entries(folder, key):
@@ -802,17 +632,6 @@ def runs_on(job):
     return list(found.values())
 
 
-def read(path):
-    """A short file in a run or hold folder; "" when missing, a link, not a regular file, or unreadable.
-
-    A session can write in those folders: its links and FIFOs must not send this anywhere or hang it."""
-    path = Path(path)
-    try:
-        return safe_files.read(path, path.parent, 4096)[:4096].decode("utf-8", "replace").strip()
-    except (OSError, ValueError):
-        return ""
-
-
 NOT_ACCEPTED = "確保ジョブが受け付けませんでした"
 
 
@@ -827,8 +646,16 @@ def session_line(run, record):
     return text(f"{run.name}  {manifest['agent']} {manifest['mode']}  {kind}  {where}  repo={manifest['repo']}")
 
 
+def print_members(members, record):
+    for run in members:
+        try:
+            print("  - " + session_line(run, record))
+        except (ValueError, OSError, KeyError):
+            print("  - " + label(run.name))
+
+
 def status():
-    records = holders("RUNNING,PENDING,CONFIGURING,SUSPENDED")
+    records = holders(ALL_STATES)
     if not records:
         print("確保ジョブはありません（agentrun hold start で作れます）。")
         return
@@ -838,11 +665,7 @@ def status():
         members = runs_on(record["job"])
         if not members:
             print("  載っているセッション: なし")
-        for run in members:
-            try:
-                print("  - " + session_line(run, record))
-            except (ValueError, OSError, KeyError):
-                print("  - " + label(run.name))
+        print_members(members, record)
 
 
 def finish_without_start(run, reason):
@@ -931,7 +754,7 @@ def cancel(run):
 
 
 def stop(job, yes):
-    records = holders("RUNNING,PENDING,CONFIGURING,SUSPENDED")
+    records = holders(ALL_STATES)
     if not job:
         if len(records) != 1:
             for record in records:
@@ -943,11 +766,7 @@ def stop(job, yes):
         raise ValueError(f"job {job} は確保ジョブではありません")
     members = runs_on(job)
     print(describe(record))
-    for run in members:
-        try:
-            print("  - " + session_line(run, record))
-        except (ValueError, OSError, KeyError):
-            print("  - " + label(run.name))
+    print_members(members, record)
     if members and not yes:
         if not sys.stdin.isatty():
             raise ValueError(f"載っているセッションが {len(members)} 件あります。止めてよければ --yes を付けてください")
@@ -1025,7 +844,7 @@ def last_ended(choice=""):
             print("[WARN] agentrun が記録していない確保ジョブのフォルダです。一覧のセッションを確かめてから再開してください",
                   file=sys.stderr)
         return folder, record
-    active = {record["job"] for record in holders("RUNNING,PENDING,CONFIGURING,SUSPENDED")}
+    active = {record["job"] for record in holders(ALL_STATES)}
     for folder, record in ended_folders():
         if choice and str(record.get("job")) != choice:
             continue
@@ -1094,7 +913,7 @@ def stranded(folder, key=LOOKUP):
     """
     listed, at = noted(folder / "sessions.json", folder)
     at_end, _ = noted(folder / END_NOTE, folder)  # the dispatcher removes it as it starts
-    joined = entries(folder, folder_key(folder) if key is LOOKUP else key)
+    joined = entries(folder, key_for(folder, key))
     done = resumed_before(folder)
     interactive, batch, seen = [], [], set()
     for run in joined:
@@ -1126,38 +945,24 @@ def window_names(runs):
             base = f"{Path(data['repo']).name}-{data['agent']}"
         except (OSError, ValueError, KeyError):
             base = run.name
-        base = re.sub(r"[^A-Za-z0-9._-]+", "_", base)[:40] or "session"
+        base = tmux_windows.clean_name(base)
         used[base] = used.get(base, 0) + 1
         names.append(base if used[base] == 1 else f"{base}-{used[base]}")
     return names
-
-
-# Not carried into the windows: they belong to this terminal, or tmux sets them itself.
-LOCAL_ENV = tmux_windows.LOCAL_ENV
 
 
 def window_script(run, job, delay):
     """The script one tmux window runs: this terminal's environment, then agentrun resume in the
     run's launch folder (in the window itself), then a wait for Enter that closes the window. A
     running tmux server keeps the environment it started with (perhaps inside an old allocation),
-    so its Slurm variables are dropped first.
+    so its Slurm variables are dropped first (tmux_windows.script_text).
 
     The script holds this terminal's environment, so it lives in a private folder (see
     open_windows) and removes itself as it starts; bash keeps reading it from the open file."""
     launcher = ROOT / "runtime/agentrun/agentrun"
-    lines = ["#!/usr/bin/env bash",
-             'rm -f -- "$0"',
-             tmux_windows.DROP_SLURM, "unset _name"]
-    lines += tmux_windows.environment_lines()
-    lines += [f"sleep {delay}",
-              f"cd {shlex.quote(str(run.parent.parent))} || exit 1",
-              f"printf '%s\\n' {shlex.quote('再開: ' + run.name)}",
-              f"_AGENTRUN_IN_WINDOW=1 _AGENTRUN_RESUME_CONFIRMED=1 {shlex.quote(str(launcher))} resume "
-              f"{shlex.quote(run.name)} --overlap {job}",
-              "_rc=$?",
-              "printf '\\n\\033[1m%s（exit=%s）。Enter で窓を閉じます。\\033[0m' 'この窓のセッションは終わりました' \"$_rc\"",
-              "read -r _ || true", ""]
-    return "\n".join(lines)
+    argv = ["_AGENTRUN_RESUME_CONFIRMED=1", str(launcher), "resume", run.name, "--overlap", job]
+    return tmux_windows.script_text([f"sleep {delay}",
+                                     *tmux_windows.session_body(run.parent.parent, argv, banner="再開: " + run.name)])
 
 
 def remove_old_scripts(folder):
@@ -1340,7 +1145,7 @@ def main():
     elif args.action == "resume":
         return resume_all(args.choice, args.yes, attach=not args.no_attach)
     elif args.action == "partition":
-        partition = args.partition or os.environ.get("AGENTRUN_SLURM_PARTITION", "") or default_partition()
+        partition = chosen_partition(args.partition)
         resources = partition_resources(partition)
         for value in (partition, resources["cpus"], resources["mem"], resources["gpus"], resources["limit"], resources["node"]):
             print(value)

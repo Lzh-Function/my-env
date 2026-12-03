@@ -322,31 +322,29 @@ def discover(run, data, latest=False, cache=None, preview=True):
     return selected
 
 
-def job_of(run):
-    """The Slurm job a run's session ran in (live/slurm_job_id.txt), read without following links."""
+def _live_id(run, name, pattern):
+    """A Slurm ID the run's session recorded in live/NAME, read without following links; "" when
+    it is missing, unreadable or not of the form PATTERN."""
     try:
-        job = safe_files.read_text(run / "live/slurm_job_id.txt", run, limit=64).strip()
+        value = safe_files.read_text(run / "live" / name, run, limit=64).strip()
     except (OSError, ValueError, UnicodeError):
         return ""
-    return job if re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) else ""
+    return value if re.fullmatch(pattern, value) else ""
+
+
+def job_of(run):
+    """The Slurm job a run's session ran in (live/slurm_job_id.txt), read without following links."""
+    return _live_id(run, "slurm_job_id.txt", r"[0-9]+(?:_[0-9]+)?")
 
 
 def step_of(run):
     """The Slurm step a session of a shared (hold or --overlap) job ran as, or ""."""
-    try:
-        step = safe_files.read_text(run / "live/slurm_step_id.txt", run, limit=64).strip()
-    except (OSError, ValueError, UnicodeError):
-        return ""
-    return step if re.fullmatch(r"[0-9]+", step) else ""
+    return _live_id(run, "slurm_step_id.txt", r"[0-9]+")
 
 
 def hold_job_of(run):
     """The hold job a batch run was queued in (live/hold_job.txt), or ""."""
-    try:
-        job = safe_files.read_text(run / "live/hold_job.txt", run, limit=64).strip()
-    except (OSError, ValueError, UnicodeError):
-        return ""
-    return job if re.fullmatch(r"[0-9]+", job) else ""
+    return _live_id(run, "hold_job.txt", r"[0-9]+")
 
 
 def shared(run):
@@ -364,35 +362,37 @@ def shared(run):
         return False
 
 
+def _ask_slurm(what, name, *args):
+    """common_util.NAME(*ARGS) (looked up at call time), or None after saying that WHAT could not
+    be checked when Slurm cannot be asked."""
+    try:
+        import common_util
+        return getattr(common_util, name)(*args)
+    except (RuntimeError, OSError, ImportError, ValueError) as error:
+        print("resume: " + what + "を確認できませんでした（" + safe_text(str(error)) + "）", file=sys.stderr)
+        return None
+
+
 def running_jobs():
     """Running Slurm job IDs, or None when Slurm cannot be asked."""
-    try:
-        from common_util import squeue_running
-        output = squeue_running("%A")
-    except (RuntimeError, OSError, ImportError, ValueError) as error:
-        print("resume: 実行中のジョブを確認できませんでした（" + safe_text(str(error)) + "）", file=sys.stderr)
+    output = _ask_slurm("実行中のジョブ", "squeue_running", "%A")
+    if output is None:
         return None
     return {line.strip() for line in output.splitlines() if line.strip()}
 
 
 def running_steps():
     """job.step IDs of the running Slurm steps, or None when Slurm cannot be asked."""
-    try:
-        import common_util
-        output = common_util.running_steps()
-    except (RuntimeError, OSError, ImportError, ValueError) as error:
-        print("resume: 実行中のステップを確認できませんでした（" + safe_text(str(error)) + "）", file=sys.stderr)
+    output = _ask_slurm("実行中のステップ", "running_steps")
+    if output is None:
         return None
     return {line.strip() for line in output.splitlines() if line.strip()}
 
 
 def queued_jobs():
     """{job ID: job name} of the jobs waiting to start or running, or None when Slurm cannot be asked."""
-    try:
-        import common_util
-        output = common_util.queued_jobs()
-    except (RuntimeError, OSError, ImportError, ValueError) as error:
-        print("resume: 開始待ちのジョブを確認できませんでした（" + safe_text(str(error)) + "）", file=sys.stderr)
+    output = _ask_slurm("開始待ちのジョブ", "queued_jobs")
+    if output is None:
         return None
     jobs = {}
     for line in output.splitlines():
@@ -499,6 +499,16 @@ def refuse_if_running(run, data):
 def safe_text(text):
     # 会話中の ANSI/制御コードを端末コマンドとして実行させない。
     return "".join(c for c in text if c == "\n" or not unicodedata.category(c).startswith("C"))
+
+
+def safe_label(value):
+    """safe_text on one line, with every run of whitespace collapsed to one space."""
+    return " ".join(safe_text(str(value)).split())
+
+
+def safe_line(value):
+    """safe_text on one line that keeps the column spacing (safe_label would collapse it)."""
+    return safe_text(str(value)).replace("\n", " ")
 
 
 def describe(run, cache=None):

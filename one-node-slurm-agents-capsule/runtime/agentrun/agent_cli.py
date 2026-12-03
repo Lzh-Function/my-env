@@ -216,21 +216,34 @@ def prepare_home(home, persisted, provider, worker_home):
             target.chmod(0o600)
     if provider == "claude":
         atomic_json(home / ".claude.json", {"hasCompletedOnboarding": True})
-    if (home / CREDENTIALS[provider][0]).is_file():
+    return has_credentials(home, provider, os.environ)
+
+
+def has_credentials(home, provider, env):
+    """Whether provider can authenticate from home: its login file there or, for Codex and Claude,
+    an API key or token in env. Antigravity has only the login."""
+    if (Path(home) / CREDENTIALS[provider][0]).is_file():
         return True
-    if provider == "antigravity":
-        return False
-    return bool(
-        os.environ.get("OPENAI_API_KEY" if provider == "codex" else "ANTHROPIC_API_KEY")
-        or (provider == "codex" and os.environ.get("CODEX_API_KEY"))
-        or (
-            provider == "claude"
-            and (
-                os.environ.get("ANTHROPIC_AUTH_TOKEN")
-                or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-            )
-        )
-    )
+    if provider == "codex":
+        return bool(env.get("OPENAI_API_KEY") or env.get("CODEX_API_KEY"))
+    if provider == "claude":
+        return bool(env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN")
+                    or env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+    return False
+
+
+def replace_bytes(target, raw):
+    """Replace target with raw atomically, through a private (0600) file beside it."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            os.chmod(temporary, 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def parse_models(provider, output):
@@ -348,6 +361,18 @@ class Reviewer:
                 )
                 temporary.symlink_to(self.temporary)
 
+    def _new_credential(self, path, raw, relative):
+        """Whether raw, read from path, is a credential worth copying: changed since the last
+        synchronization, not empty and, for a JSON file, a complete non-empty object (a partially
+        written file is checked again later). Malformed JSON raises ValueError."""
+        if raw == self.credential_baseline[relative] or not raw.strip():
+            return False
+        if path.suffix == ".json":
+            value = json.loads(raw)
+            if not isinstance(value, dict) or not value:
+                return False
+        return True
+
     def adopt_credentials(self):
         # A login or import after launch updates the worker HOME; take it unless this
         # reviewer refreshed its own copy since the last synchronization.
@@ -357,26 +382,13 @@ class Reviewer:
                 continue
             try:
                 raw = source.read_bytes()
-                if raw == self.credential_baseline[relative] or not raw.strip():
+                if not self._new_credential(source, raw, relative):
                     continue
-                if source.suffix == ".json":
-                    value = json.loads(raw)
-                    if not isinstance(value, dict) or not value:
-                        continue
                 current = target.read_bytes() if target.is_file() else None
                 if current not in (None, self.credential_baseline[relative], raw):
                     continue  # the reviewer's own refresh is published by sync_credentials
                 if current != raw:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
-                        temporary = Path(stream.name)
-                        try:
-                            os.chmod(temporary, 0o600)
-                            stream.write(raw)
-                            stream.flush()
-                            os.replace(temporary, target)
-                        finally:
-                            temporary.unlink(missing_ok=True)
+                    replace_bytes(target, raw)
                 self.credential_baseline[relative] = raw
             except (OSError, ValueError) as error:
                 print("監査担当の認証の更新に失敗しました: " + str(error), file=sys.stderr)
@@ -390,23 +402,10 @@ class Reviewer:
                 continue
             try:
                 raw = credential.read_bytes()
-                if raw == self.credential_baseline[relative] or not raw.strip():
+                if not self._new_credential(credential, raw, relative):
                     continue
-                if credential.suffix == ".json":
-                    value = json.loads(raw)
-                    if not isinstance(value, dict) or not value:
-                        continue  # a partially written JSON file is checked again later
-                target = self.worker_home / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
-                    temporary = Path(stream.name)
-                    try:
-                        stream.write(raw)
-                        stream.flush()
-                        os.replace(temporary, target)
-                        self.credential_baseline[relative] = raw
-                    finally:
-                        temporary.unlink(missing_ok=True)
+                replace_bytes(self.worker_home / relative, raw)
+                self.credential_baseline[relative] = raw
             except (OSError, ValueError) as error:
                 print("監査担当の認証の同期に失敗しました: " + str(error), file=sys.stderr)
 

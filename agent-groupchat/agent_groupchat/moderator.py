@@ -23,93 +23,36 @@ v1.0.3:
 
 from __future__ import annotations
 
-import re
+import json
+import os
+import random
+import signal
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
-from .chat import AGENTS, NAMES, ROUNDS_MAX, Group, printable, write_text
+from .asker import (READY_TIMEOUT, STOP_FAILURES, TURN_TIMEOUT, Failed, SessionAsker,  # noqa: F401
+                    Unavailable, agentrun_modules)
+from .chat import AGENTS, NAMES, ROUNDS_MAX, Group, printable, write_text  # noqa: F401 - AGENTS is in __all__
+from .commands import Commands
+from .proposals import Proposals
+# Everything that was defined here before the split (v1.0.4) stays importable from here.
+from .render import COLORS, clock, is_hidden, new_lines, percent, quota_text, show, stamp, used_now  # noqa: F401
+from .replies import (ACKS, ENTRY_LIMIT, ENTRY_TAIL, ERROR_REPLY, ERRORS, MENTION, NOMINATION, PASS,  # noqa: F401
+                      acknowledgement, error_kind, fields_of, framed, framed_entry, is_conclusion, is_pass, mentions,
+                      nomination, number, shorten, split_memo, without_code)
+from .texts import (ASKED, BLIND, CONCLUSION, DEVIL, FIRST, FOOTER, FORM, FRAME, FUSE_NAMES, FUSES,  # noqa: F401
+                    HEADINGS, LEAD, LETTERS, MEMBER, MEMO, NOMINATE, PROPOSE, REASONS, SUM_UP)
 
-CONCLUSION = "【結論】"
 MESSAGE_LIMIT = 15000  # characters of one turn's message (agentrun's inbox takes 16000 for kind "group")
-ENTRY_LIMIT = 6000  # characters of one entry in a turn's message: a longer one keeps its start and its end
-ENTRY_TAIL = 1500
-TURN_TIMEOUT = 30 * 60
-READY_TIMEOUT = 15 * 60
 SILENT_NOTE = 5 * 60  # a model whose record has not changed this long is pointed out (/skip)
 ACTIVITY_EVERY = 30  # seconds between looks at a model's record while it answers
 FAILURES_TO_REST = 2
-ERROR_REPLY = 600  # a reply this short that reads like a CLI's error message is one
-PASS = re.compile(r"^\s*PASS\s*[。.!！]?\s*$", re.IGNORECASE)
-FRAME = "│ "
-HEADINGS = ("反対意見", "撤退条件", "次の一手", "未解決の問い")
-
-FOOTER = "答えはこの会話の本文に書いてください（ファイルには書かないでください）。"
-NOMINATE = ("次にほかのモデルの意見を聞きたいときは、最後の行に「→ codex」のように相手を書けます（複数なら"
-            "「→ codex、antigravity」）。誰にも聞かずに締めるなら、最後の行を「→ なし」にします。書かなければ、"
-            "全員に順番が回ります。")
-FORM = ("ほかのモデルが話し合いに加わったときは、答えのあとに次の4行を付けてください（なければ「なし」）。\n"
-        "反対意見：誰が何に反対し、どう扱ったか\n撤退条件：この答えを見直すべき条件\n次の一手：まずすること一つ\n"
-        "未解決の問い：残った問い\n"
-        "合意していないことを「全員一致」と書かないでください。ほかのモデルの意見には誤りや偏りがありうるので、"
-        "写さずに検討してください。")
-FIRST = ("あなたは代表です。ユーザーの発言に、まず自分の考えを述べてください。ほかのモデルに意見を求めたいことがあれば"
-         "書いてください（このあと順番が回ります）。ほかの意見を聞くまでもなく答えられるなら、本文を「{c}」で始めて"
-         "ユーザーへの答えを書いてください。").format(c=CONCLUSION) + NOMINATE + FOOTER
-MEMBER = ("あなたの番です。発言するなら本文だけを書いてください（ほかの参加者への問いかけも構いません）。"
-          "付け足すことがなければ PASS とだけ返してください。同意や称賛だけ、またはすでに出た論点の繰り返しになるなら"
-          " PASS にしてください。誤りの訂正、決定的な反例、あなたへの質問には答えてください。") + FOOTER
-LEAD = ("代表のあなたの番です。話し合いを進めるなら本文だけを書いてください。ユーザーに答えられるなら、本文を「{c}」で"
-        "始めて答えを書いてください。付け足すことがなければ PASS とだけ返してください。").format(c=CONCLUSION) \
-    + NOMINATE + FORM + FOOTER
-SUM_UP = ("話し合いをここで締めます。代表として、ここまでの話し合いを踏まえたユーザーへの答えを、本文を「{c}」で始めて"
-          "書いてください。").format(c=CONCLUSION) + FORM + FOOTER
-ASKED = ("ユーザーがあなたを名指ししました。ユーザーへの答えを書いてください（このあと、ほかのモデルに順番は回り"
-         "ません）。") + FOOTER
-
-# What a CLI writes as its whole reply when the turn failed: its own error line, at the start of a
-# short reply. Words like "429" or "rate limit" inside an answer do not count (a talk may be about them).
-ERRORS = (
-    ("limit", re.compile(r"^\s*(API Error: (429|529)\b|Claude AI usage limit reached|"
-                         r"You've (hit|reached) your (usage |weekly |5-hour )?limit|"
-                         r"(5-hour|weekly|session|usage) limit reached|Rate limit reached for|"
-                         r"Quota exceeded|RESOURCE_EXHAUSTED)", re.IGNORECASE)),
-    ("login", re.compile(r"^\s*(API Error: 40[13]\b|Invalid API key|Please run /login|"
-                         r"OAuth token (has )?expired|Not logged in|Your access token could not be refreshed|"
-                         r"Your refresh token)", re.IGNORECASE)),
-    ("error", re.compile(r"^\s*(API Error\b|stream error\b|stream disconnected before completion)", re.IGNORECASE)),
-)
-REASONS = {
-    "limit": "利用枠の上限に達したようです",
-    "login": "ログインが切れているようです",
-    "error": "エラーで止まりました",
-    "empty": "返事の本文がありませんでした",
-    "timeout": "時間内に答えませんでした",
-    "skip": "/skip で飛ばしました",
-}
-# Claude's StopFailure error types (agentrun's session_log hook records them).
-STOP_FAILURES = {"rate_limit": "limit", "authentication_failed": "login", "oauth_org_not_allowed": "login",
-                 "account_on_hold": "login", "billing_error": "login", "cloud_credential_error": "login"}
 RESTING_KINDS = ("limit", "login")
-ACKS = {"ok", "okay", "おk", "おけ", "了解", "了解です", "了解しました", "りょ", "りょうかい", "承知", "承知しました",
-        "ありがとう", "ありがと", "ありがとうございます", "ありがとうございました", "thanks", "thank you", "thx", "ty",
-        "サンキュー", "サンクス", "どうも", "なるほど", "はい", "うん", "👍", "🙏", "🙇", "👌"}
-MENTION = re.compile(r"(?<![A-Za-z0-9_.@/])@(claude|codex|antigravity|all)(?![A-Za-z0-9_])", re.IGNORECASE)
-NOMINATION = re.compile(r"^\s*(?:→|->|⇒)\s*(なし|none|(?:claude|codex|antigravity)"
-                        r"(?:\s*[,、，]\s*(?:claude|codex|antigravity))*)\s*[。.]?\s*$", re.IGNORECASE)
 
 
-class Unavailable(Exception):
-    """The model's session is not there (ended, or never started)."""
-
-
-class Failed(Exception):
-    """The model's turn ended without a reply (its CLI reported an error)."""
-
-    def __init__(self, kind: str):
-        super().__init__(kind)
-        self.kind = kind
+def resting_note(agent: str) -> str:
+    return f"{agent} は休んでいます（/rejoin {agent} で戻せます）"
 
 
 class Stopped(Exception):
@@ -120,195 +63,11 @@ class Skipped(Exception):
     """The user gave up waiting for the model that is answering (/skip)."""
 
 
-def clock(seconds: float) -> str:
-    return datetime.fromtimestamp(seconds).strftime("%H:%M")
 
+class Moderator(Commands, Proposals):
+    """The talk. The user's lines and slash commands (poll, command) are in Commands; /propose and
+    /pick (propose, close_round, pick) in Proposals."""
 
-def shorten(text: str, limit: int = ENTRY_LIMIT, tail: int = ENTRY_TAIL) -> str:
-    """One entry cut to about LIMIT characters: its start and its end, with how much was left out."""
-    if len(text) <= limit:
-        return text
-    head = limit - tail - 40
-    return f"{text[:head]}\n（…長すぎるため、途中の {len(text) - head - tail} 字を省きました…）\n{text[-tail:]}"
-
-
-def is_pass(text: str) -> bool:
-    return bool(PASS.match(text or ""))
-
-
-def is_conclusion(text: str) -> bool:
-    return (text or "").lstrip().startswith(CONCLUSION)
-
-
-def framed(text: str) -> str:
-    """Every line of one speaker's words starts with the frame: no line of it reads as a speaker's line."""
-    return "\n".join(FRAME + line for line in (text.splitlines() or [""]))
-
-
-def framed_entry(text: str) -> str:
-    """One entry as passed on: blank-line runs cut to two, shortened, framed, and kept within about
-    ENTRY_LIMIT characters with its frame (each line adds two)."""
-    text = re.sub(r"\n[ \t]*(?:\n[ \t]*){2,}", "\n\n\n", str(text))
-    limit = ENTRY_LIMIT
-    while True:
-        result = framed(shorten(text, limit, min(ENTRY_TAIL, limit // 4)))
-        if len(result) <= ENTRY_LIMIT + 1000 or limit <= 600:
-            return result
-        limit = limit * 2 // 3
-
-
-def error_kind(reply: str) -> str | None:
-    """Why a reply is no reply: empty, or a short text that starts with the CLI's own error line."""
-    if not reply.strip():
-        return "empty"
-    if len(reply) > ERROR_REPLY or is_conclusion(reply) or is_pass(reply):
-        return None
-    for kind, pattern in ERRORS:
-        if pattern.search(reply):
-            return kind
-    return None
-
-
-def without_code(text: str) -> str:
-    text = re.sub(r"```.*?(```|$)", " ", text, flags=re.DOTALL)
-    return re.sub(r"`[^`\n]*`", " ", text)
-
-
-def mentions(lines: list[str], members: list[str]) -> list[str] | None:
-    """The models the user named (@codex), in order; None when no one (or @all) was named."""
-    named = []
-    for line in lines:
-        for name in MENTION.findall(without_code(line)):
-            name = name.lower()
-            if name == "all":
-                return None
-            if name in members and name not in named:
-                named.append(name)
-    return named or None
-
-
-def acknowledgement(text: str) -> bool:
-    """A bare "ok", "了解", "ありがとう": the user is not asking anything."""
-    word = re.sub(r"[\s。、．，.,!！?？〜~ー…・wｗ笑]+$", "", text.strip()).strip().lower()
-    return word in ACKS
-
-
-def nomination(reply: str) -> list[str] | None:
-    """The lead's choice of who speaks next, from its reply's last line: [] for no one, None when
-    it chose nothing."""
-    lines = [line for line in reply.splitlines() if line.strip()]
-    if not lines:
-        return None
-    found = NOMINATION.match(lines[-1])
-    if not found:
-        return None
-    names = found.group(1).lower()
-    if names in ("なし", "none"):
-        return []
-    chosen = []
-    for name in re.split(r"\s*[,、，]\s*", names):
-        if name not in chosen:
-            chosen.append(name)
-    return chosen
-
-
-def fields_of(text: str) -> dict:
-    """The conclusion's headed lines (反対意見：…), each up to the next heading."""
-    found = {}
-    pattern = re.compile(r"^[\s#*>\-・]*(" + "|".join(HEADINGS) + r")[\s*]*[:：]\s*(.*)$")
-    current = None
-    for line in text.splitlines():
-        match = pattern.match(line)
-        if match:
-            current = match.group(1)
-            found[current] = match.group(2).strip()
-        elif current is not None:
-            found[current] = (found[current] + "\n" + line).strip() if line.strip() else found[current]
-    return found
-
-
-COLORS = {"user": "1;36", "claude": "1;33", "codex": "1;32", "antigravity": "1;34", "moderator": "2"}
-
-
-def show(entry: dict, lead: str = "", color: bool = True) -> str:
-    who = entry["who"]
-    name = "あなた" if who == "user" else NAMES.get(who, who)
-    if who == lead:
-        name += "（代表）"
-    label = {"pass": "（パス）", "conclusion": "【結論】", "late": "（遅れて届いた返事）"}.get(entry["kind"], "")
-    head = f"{clock(entry['at'])} {printable(name)}"
-    if color:
-        head = f"\033[{COLORS.get(who, '1')}m{head}\033[0m"
-    text = printable(entry.get("text", ""))
-    if entry["kind"] == "note":
-        line = f"{clock(entry['at'])} ── {text}"
-        return f"\033[2m{line}\033[0m" if color else line
-    if entry["kind"] == "missing":
-        line = f"{head} （返事なし：{text}）"
-        reply = printable(entry.get("reply") or "") if isinstance(entry.get("reply"), str) else ""
-        return line + ("\n" + "\n".join("  " + part for part in reply.splitlines()) if reply.strip() else "")
-    if entry["kind"] == "pass":
-        return f"{head} {label}"
-    return head + (" " + label if label else "") + "\n" + "\n".join("  " + line for line in text.splitlines())
-
-
-def number(text: str) -> bool:
-    """Digits 0-9 only (str.isdigit also takes "²" and "①", which int() refuses)."""
-    return bool(re.fullmatch(r"[0-9]{1,6}", text))
-
-
-def percent(value: float) -> str:
-    return f"{value:.0f}%"
-
-
-def quota_text(limits: dict | None) -> str:
-    if not limits:
-        return "codex の利用枠は分かりません（codex の記録に残量の情報がありません）"
-    parts = []
-    for window, label in (("primary", "短い枠"), ("secondary", "長い枠")):
-        value = limits.get(window)
-        if not value:
-            continue
-        minutes = value.get("window_minutes")
-        if minutes == 300:
-            label = "5時間枠"
-        elif minutes == 10080:
-            label = "週の枠"
-        when = stamp(value.get("resets_at"))
-        reset = f"、{when} に戻る" if when else ""
-        parts.append(f"{label} {percent(value['used_percent'])} 使用{reset}")
-    at = stamp(limits.get("at"))
-    seen = f"（{at} 時点）" if at else ""
-    return "codex の利用枠：" + "、".join(parts) + seen
-
-
-def stamp(value) -> str:
-    """A time for the screen, or "" for a value that is not one (Codex's record is the model's to write)."""
-    try:
-        return datetime.fromtimestamp(float(value)).strftime("%m/%d %H:%M") if value else ""
-    except (TypeError, ValueError, OverflowError, OSError):
-        return ""
-
-
-def used_now(limits: dict | None, now: float) -> float:
-    """The highest share of a Codex window still in force (a window whose reset time has passed
-    no longer counts: the figure is from before the reset)."""
-    used = 0.0
-    for window in ("primary", "secondary"):
-        value = (limits or {}).get(window)
-        if not isinstance(value, dict):
-            continue
-        resets = value.get("resets_at")
-        if isinstance(resets, (int, float)) and resets <= now:
-            continue
-        try:
-            used = max(used, float(value.get("used_percent") or 0.0))
-        except (TypeError, ValueError):
-            continue
-    return used
-
-
-class Moderator:
     def __init__(self, group: Group, ask, out=None, sleep=time.sleep, color=True, now=time.time):
         """ask(agent, text, on_wait) -> reply; raises Unavailable, Failed, TimeoutError or what on_wait
         raises. It may also have late(pending) -> (done, text), activity(agent) -> time,
@@ -324,6 +83,8 @@ class Moderator:
         self.skip_requested = False
         self.answering = None  # the model asked now
         self.missed = []  # the models of this round that gave no reply
+        self.redo = None  # /fuse MODE now: sum up the last talk again in that way
+        self.shuffle = random.shuffle  # the order of the proposals' letters
         self.told = set()  # (agent, what) told once in this talk
         self.shown = 0  # entries already printed
 
@@ -340,11 +101,9 @@ class Moderator:
         return state
 
     def flush(self) -> None:
-        lead = self.state.get("lead", "")
-        for entry in self.group.entries():
-            if entry["n"] > self.shown:
-                self.out(show(entry, lead, self.color))
-                self.shown = entry["n"]
+        for line, number in new_lines(self.group, self.shown, self.color):
+            self.out(line)
+            self.shown = number
 
     def note(self, text: str) -> None:
         self.group.append("moderator", "note", text)
@@ -359,92 +118,12 @@ class Moderator:
         text = printable(text)
         self.out(f"\033[2m   … {text}\033[0m" if self.color else f"   … {text}")
 
-    # The user's input -----------------------------------------------------------------------
-
-    def poll(self) -> None:
-        """Take the user's lines (also called while a model is answering)."""
-        self.group.beat()
-        for line in self.group.take_said():
-            line = printable(line).strip()
-            if not line:
-                continue
-            if not line.startswith("/"):
-                self.group.append("user", "say", line)
-                continue
-            try:
-                self.command(line)
-            except Exception as error:  # noqa: BLE001 - a command must not stop the talk or the model's turn
-                self.note(f"コマンドを実行できませんでした: {line}（{type(error).__name__}）")
-        self.flush()
+    # The user's input: poll, usage and command are in Commands --------------------------------
 
     def check_stop(self) -> None:
         if self.stop_requested:
             self.stop_requested = False
             raise Stopped()
-
-    def usage(self) -> str:
-        members = "|".join(self.group.members)
-        return (f"/lead {members}、/rounds 1〜{ROUNDS_MAX}、/stop、/skip、/mute・/unmute・/rejoin MODEL、"
-                "/budget MODEL N|off、/quota [N|off]")
-
-    def command(self, line: str) -> None:
-        words = line.split()
-        name, args = words[0], words[1:]
-        members = self.group.members
-        state = self.state
-        model = args[0] if len(args) >= 1 and args[0] in members else None
-        if name == "/lead" and len(args) == 1 and model:
-            self.update(lead=model)
-            self.note(f"代表を {model} に替えました")
-        elif name == "/rounds" and len(args) == 1 and number(args[0]) and 1 <= int(args[0]) <= ROUNDS_MAX:
-            self.update(rounds=int(args[0]))
-            self.note(f"周回の上限を {args[0]} にしました")
-        elif name == "/stop" and not args:
-            if state.get("active"):
-                self.stop_requested = True
-                self.note("話し合いを止めます（話している最中のモデルの返答のあとで）")
-            else:
-                self.note("今は話し合いをしていません")
-        elif name == "/skip" and not args:
-            if self.answering:
-                self.skip_requested = True
-            else:
-                self.note("今は誰も答えていません")
-        elif name == "/mute" and len(args) == 1 and model:
-            self.update(muted=sorted(set(state["muted"]) | {model}))
-            self.note(f"{model} は、名指しか代表の指名のときだけ話します（/unmute {model} で戻します）")
-        elif name == "/unmute" and len(args) == 1 and model:
-            self.update(muted=[m for m in state["muted"] if m != model])
-            self.note(f"{model} にも順番が回ります")
-        elif name == "/rejoin" and len(args) == 1 and model:
-            resting = dict(state["resting"])
-            failures = dict(state["failures"])
-            was = resting.pop(model, None)
-            failures.pop(model, None)
-            # Codex's figures only change when it runs: after /rejoin it gets a turn before the limit
-            # set by /quota N is checked again.
-            self.update(resting=resting, failures=failures,
-                        quota_waived=True if model == "codex" else state.get("quota_waived", False))
-            self.note(f"{model} を戻しました" if was else f"{model} は休んでいません")
-        elif name == "/budget" and len(args) == 2 and model and (args[1] == "off" or number(args[1])):
-            budget = dict(state["budget"])
-            if args[1] == "off" or int(args[1]) == 0:
-                budget.pop(model, None)
-                self.note(f"{model} の発言回数の上限をなくしました")
-            else:
-                budget[model] = int(args[1])
-                self.note(f"{model} は 1 回の話し合いで {args[1]} 回まで話します")
-            self.update(budget=budget)
-        elif name == "/quota" and len(args) <= 1 and (not args or args[0] == "off"
-                                                     or (number(args[0]) and 1 <= int(args[0]) <= 100)):
-            if args:
-                limit = None if args[0] == "off" else int(args[0])
-                self.update(codex_limit=limit)
-                self.note("codex の利用枠で休ませるのをやめました" if limit is None else
-                          f"codex の利用枠のどれかが {limit}% に達したら、codex を休ませます")
-            self.note(quota_text(self.quota("codex")))
-        else:
-            self.note(f"使えない入力です: {line}（{self.usage()}）")
 
     # Asking the sessions --------------------------------------------------------------------
 
@@ -511,21 +190,24 @@ class Moderator:
         if until is not None:
             done = True  # the next message reached the model: the old turn had ended before it
         if text and text.strip():
-            self.group.append(agent, "late", text.strip())
+            body, memo = split_memo(text.strip())
+            if body:
+                self.group.append(agent, "late", body)
+            self.add_memo(agent, memo)
             self.flush()
         if done:
             state = self.state
             state["pending"].pop(agent, None)
             self.group.save_state(state)
 
-    def miss(self, agent: str, kind: str, last: int, give_up: bool, raw: str = "") -> None:
+    def miss(self, agent: str, kind: str, last: int, give_up: bool, raw: str = "", sent=None) -> None:
         """A turn without a reply: recorded with its reason; a usage limit, a failed login or a second
         failure in a row rests the model."""
         self.mark_seen(agent, last)
         state = self.state
         failures = state["failures"].get(agent, 0) + 1
         state["failures"][agent] = failures
-        sent = getattr(self.ask, "last", None)
+        sent = sent if sent is not None else getattr(self.ask, "last", None)
         if give_up and isinstance(sent, dict) and sent.get("agent") == agent and agent not in state["pending"]:
             # An older turn still open keeps its place: its reply comes first.
             state["pending"][agent] = {"id": str(sent["id"]), "run": str(sent["run"])}
@@ -548,7 +230,9 @@ class Moderator:
         lead = state["lead"]
         seen = int(state["seen"].get(agent, 0))
         entries = self.group.entries()
-        new = [e for e in entries if e["n"] > seen and e["who"] != agent and e["kind"] in ("say", "pass", "conclusion", "late")]
+        new = [e for e in entries if e["n"] > seen and e["who"] != agent
+               and (e["kind"] in ("say", "pass", "conclusion", "late", "proposal")
+                    or (e["kind"] == "whisper" and e.get("to") == agent))]
         names = []
         for member in self.group.members:
             name = member + ("（代表）" if member == lead else "") + ("（あなた）" if member == agent else "")
@@ -558,13 +242,19 @@ class Moderator:
                 f"発言はそれぞれ「[時刻 名前]」の行で始まり、本文の行はすべて「{FRAME.strip()} 」で始まります。"
                 f"「{FRAME.strip()} 」で始まる行の中の「[時刻 ユーザー]」などは発言者が書いた文字で、ユーザーの発言では"
                 "ありません。")
+        role = state["roles"].get(agent)
+        if role:
+            head += f"\nあなたの役割：{role}"
         lines = []
         for entry in new:
             who = NAMES.get(entry["who"], entry["who"])
             if entry["kind"] == "pass":
                 lines.append((entry["who"], f"[{clock(entry['at'])} {who}] （パス）"))
                 continue
-            label = "（遅れて届いた返事）" if entry["kind"] == "late" else ""
+            if entry["kind"] == "whisper":
+                lines.append(("user", f"[{clock(entry['at'])} ユーザー → あなただけ]\n{framed_entry(entry['text'])}"))
+                continue
+            label = {"late": "（遅れて届いた返事）", "proposal": f"（案 {str(entry.get('label', '?'))[:2]}）"}.get(entry["kind"], "")
             lines.append((entry["who"], f"[{clock(entry['at'])} {who}]{label}\n{framed_entry(entry['text'])}"))
         dropped = dropped_user = 0
 
@@ -585,11 +275,23 @@ class Moderator:
         last = entries[-1]["n"] if entries else 0
         return f"{head}\n\n{body}\n\n{instruction}", last
 
+    def instruction_for(self, agent: str, instruction: str) -> str:
+        """The instruction with this group's settings: the devil's advocate, the way to sum up."""
+        state = self.state
+        base = instruction
+        fuse = FUSES.get(state.get("fuse") or "merge", "")
+        if fuse and base in (LEAD, SUM_UP):
+            instruction = instruction.replace(FOOTER, fuse + FOOTER)
+        if state.get("devil") == agent and base in (MEMBER, LEAD, BLIND):
+            instruction = DEVIL + instruction
+        return instruction
+
     def resting(self, agent: str) -> bool:
         return agent in self.state["resting"]
 
-    def turn(self, agent: str, instruction: str) -> dict | None:
-        """One model speaks; returns its entry, or None when it could not (noted in the record)."""
+    def prepare(self, agent: str, instruction: str) -> tuple[str, int] | None:
+        """Before a model's turn: whether it may speak now; the message for it and the last entry it
+        covers. None when it may not (absent, resting, out of turns, over Codex's limit)."""
         self.poll()
         self.check_stop()
         state = self.state
@@ -609,79 +311,155 @@ class Moderator:
                           "戻すときは /rejoin codex")
                 return None
         self.pick_late(agent)
-        text, last = self.message_for(agent, instruction)
-        self.status(f"{agent} の番です")
+        text, last = self.message_for(agent, self.instruction_for(agent, instruction))
         state = self.state
         state["spent"][agent] = state["spent"].get(agent, 0) + 1
         if agent == "codex":
             state["quota_waived"] = False
         self.group.save_state(state)
+        return text, last
+
+    def outcome(self, agent: str, call, last: int, sent=None) -> str | None:
+        """Run call() (the model answers) and handle a turn with no reply; the reply, or None."""
         self.answering = agent
         try:
-            reply = self.ask(agent, text, self.waiting(agent))
+            return call()
         except Unavailable as error:
             self.update(absent=sorted(set(self.state["absent"]) | {agent}))
             self.note(f"{agent} のセッションがありません（{error}）。グループから外しました（agentrun group resume で戻せます）")
-            self.check_stop()
-            return None
         except Failed as error:
-            self.pick_after(agent)
-            self.miss(agent, error.kind, last, give_up=False)
-            self.check_stop()
-            return None
+            self.pick_after(agent, sent)
+            self.miss(agent, error.kind, last, give_up=False, sent=sent)
         except TimeoutError:
-            self.pick_after(agent)
-            self.miss(agent, "timeout", last, give_up=True)
-            self.check_stop()
-            return None
+            self.pick_after(agent, sent)
+            self.miss(agent, "timeout", last, give_up=True, sent=sent)
         except Skipped:
-            self.pick_after(agent)
-            self.miss(agent, "skip", last, give_up=True)
-            self.check_stop()
-            return None
+            self.pick_after(agent, sent)
+            self.miss(agent, "skip", last, give_up=True, sent=sent)
         finally:
             self.answering = None
             self.skip_requested = False
-        self.pick_after(agent)
+        return None
+
+    def record(self, agent: str, reply: str, last: int, sent=None, kind: str | None = None, pick=True,
+               **extra) -> dict | None:
+        """A reply received: kept in the record (with its memo apart); None when it was no reply.
+        kind forces the entry's kind (a blind answer or a proposal is never a conclusion). pick=False
+        leaves a late reply for the caller to pick up (a proposal round: after all the proposals)."""
+        if pick:
+            self.pick_after(agent, sent)
         self.mark_seen(agent, last)
         self.poll()  # what the user typed while the model was answering comes before its reply
-        reply = reply.strip()
+        reply, memo = split_memo(reply.strip())
+        label = {"label": extra["label"]} if kind == "proposal" and "label" in extra else {}
+        if not reply and memo:
+            reply = "PASS"  # only a memo for the user: nothing for the group, but an answer
+        if kind == "proposal" and is_pass(reply):
+            self.add_memo(agent, memo, **label)
+            return None  # no proposal (a pass would show its author's name while the others are hidden)
         problem = error_kind(reply)
         if problem:
-            self.miss(agent, problem, 0, give_up=False, raw=reply)  # kept in the record as it was
-            self.check_stop()
+            self.miss(agent, problem, 0, give_up=False, raw=reply, sent=sent)  # kept in the record as it was
+            self.add_memo(agent, memo, **label)
             return None
         state = self.state
         state["failures"].pop(agent, None)
         self.group.save_state(state)
         lead = state["lead"]
         if is_pass(reply):
-            kind = "pass"
+            found = "pass"
+        elif kind is not None:
+            found = kind
         elif is_conclusion(reply) and agent == lead:
-            kind = "conclusion"  # only the lead's: another model's 【結論】 is one more opinion
+            found = "conclusion"  # only the lead's: another model's 【結論】 is one more opinion
         else:
-            kind = "say"
-        extra = {}
-        if kind == "conclusion":
+            found = "say"
+        if found == "conclusion":
             reply = reply.lstrip()[len(CONCLUSION):].lstrip()
-            extra = {"fields": fields_of(reply)} if fields_of(reply) else {}
-        entry = self.group.append(agent, kind, reply, **extra)
+            fields = fields_of(reply)
+            if fields:
+                extra["fields"] = fields
+        entry = self.group.append(agent, found, reply, **(extra if found != "pass" else {}))
+        self.add_memo(agent, memo, **label)
         self.flush()
-        if agent == "codex" and getattr(self.ask, "quota", None) is not None:
+        if agent == "codex" and kind != "proposal" and getattr(self.ask, "quota", None) is not None:
             limits = self.quota("codex")
             if limits:
                 self.status(quota_text(limits))
-        if kind != "conclusion":
+        return entry
+
+    def add_memo(self, agent: str, memo: str, **extra) -> None:
+        """A memo for the user; one written with a proposal carries its letter (hidden like it)."""
+        if memo:
+            self.group.append(agent, "memo", memo, **extra)
+            self.flush()
+
+    def turn(self, agent: str, instruction: str) -> dict | None:
+        """One model speaks; returns its entry, or None when it could not (noted in the record)."""
+        prepared = self.prepare(agent, instruction)
+        if prepared is None:
+            return None
+        text, last = prepared
+        self.status(f"{agent} の番です")
+        reply = self.outcome(agent, lambda: self.ask(agent, text, self.waiting(agent)), last)
+        if reply is None:
+            self.check_stop()
+            return None
+        entry = self.record(agent, reply, last)
+        if entry is None or entry["kind"] != "conclusion":
             self.check_stop()
         return entry
 
-    def pick_after(self, agent: str) -> None:
+    def together(self, agents: list[str], instruction: str, kind: str, labels: dict | None = None) -> list[dict]:
+        """Several models answer without seeing each other (a blind round, a proposal): each gets the
+        chat as it was before any of them answered, all are asked at once when the sessions allow it,
+        and the answers go into the record together, in the order given."""
+        prepared = {}
+        for agent in agents:
+            ready = self.prepare(agent, instruction)
+            if ready is not None:
+                prepared[agent] = ready
+        if not prepared:
+            return []
+        if labels:
+            self.status(f"{len(prepared)} つの案を、互いの答えを見せずに集めています")  # names in letter order would tell
+        else:
+            self.status("、".join(prepared) + " が、互いの答えを見ずに答えます")
+        send = getattr(self.ask, "send", None)
+        receive = getattr(self.ask, "receive", None)
+        replies, sent = {}, {}
+        if send is not None and receive is not None:
+            for agent, (text, last) in prepared.items():
+                handle = self.outcome(agent, lambda a=agent, t=text: send(a, t, self.waiting(a)), last)
+                if handle is not None:
+                    sent[agent] = handle
+            for agent, handle in sent.items():
+                replies[agent] = self.outcome(agent, lambda a=agent, h=handle: receive(h, self.waiting(a)),
+                                              prepared[agent][1], sent=handle)
+        else:
+            for agent, (text, last) in prepared.items():
+                replies[agent] = self.outcome(agent, lambda a=agent, t=text: self.ask(a, t, self.waiting(a)), last)
+        entries = []
+        for agent in agents:
+            if replies.get(agent) is None:
+                continue
+            extra = {"label": labels[agent]} if labels and agent in labels else {}
+            entry = self.record(agent, replies[agent], prepared[agent][1], sent=sent.get(agent), kind=kind, pick=False,
+                                **extra)
+            if entry is not None:
+                entries.append(entry)
+        for agent in prepared:  # late replies to earlier turns, after the round (not next to an answer)
+            self.pick_after(agent, sent.get(agent))
+        self.check_stop()
+        return entries
+
+    def pick_after(self, agent: str, sent=None) -> None:
         """A late reply still open when the model was asked again: the model's turn on the old
         message ended before the new one was typed in, so what it wrote in between is that reply."""
         if agent not in self.state["pending"]:
             return
         delivered = getattr(self.ask, "delivered", None)
-        sent = getattr(self.ask, "last", None)
+        sent = sent if sent is not None else getattr(self.ask, "last", None)
         until = None
         if delivered is not None and isinstance(sent, dict) and sent.get("agent") == agent:
             try:
@@ -704,29 +482,52 @@ class Moderator:
 
     def unanswered(self) -> bool:
         handled = self.handled()
-        return any(e["who"] == "user" and e["n"] > handled for e in self.group.entries())
+        return any(e["who"] == "user" and e["kind"] == "say" and e["n"] > handled for e in self.group.entries())
 
     def discuss(self, resumed: bool = False) -> None:
         handled = self.handled()
         entries = self.group.entries()
-        said = [e["n"] for e in entries if e["who"] == "user"]
-        lines = [str(e["text"]) for e in entries if e["who"] == "user" and e["n"] > handled]
+        said = [e["n"] for e in entries if e["who"] == "user" and e["kind"] == "say"]
+        lines = [e for e in entries if e["who"] == "user" and e["kind"] == "say" and e["n"] > handled]
+        # What the user had said when the talk began is handled, even when the lead could not answer.
+        self.in_talk(lambda: self.talk(resumed, lines), lambda: max([int(self.state.get("answered", 0))] + said))
+
+    def in_talk(self, body, answered=None) -> None:
+        """Run body() as a talk: active while it runs, ended early by /stop. answered(), when given, is
+        read after the talk and saved as the last of the user's lines handled. Not when the moderator
+        itself is stopped (SIGTERM from `group stop` or the end of the job, SIGHUP, Ctrl-C) or fails:
+        the talk stays active, and the next moderator asks the lead to sum up."""
         self.update(active=True, spent={})
         self.told = set()
         try:
-            self.talk(resumed, lines)
+            body()
         except Stopped:
             self.note("話し合いを止めました")
-        # What the user had said when the talk began is handled, even when the lead could not answer.
-        # Not when the moderator itself is stopped (SIGTERM from `group stop` or the end of the job,
-        # SIGHUP, Ctrl-C) or fails: the talk stays active, and the next moderator asks the lead to sum up.
-        self.update(active=False, answered=max([int(self.state.get("answered", 0))] + said))
+        if answered is None:
+            self.update(active=False)
+        else:
+            self.update(active=False, answered=answered())
 
-    def talk(self, resumed: bool, lines: list[str] | None = None) -> None:
-        lines = lines or []
+    def lead_resting(self, lead: str) -> bool:
+        """The lead rests: the user is told, and the talk ends here."""
+        if not self.resting(lead):
+            return False
+        self.note(f"代表の {lead} は休んでいます。/rejoin {lead} か /lead で代表を替えてください")
+        return True
+
+    def talk(self, resumed: bool, said: list[dict] | None = None) -> None:
+        said = said or []
+        lines = [str(e["text"]) for e in said]
         lead = self.state["lead"]
         if lead in self.state["absent"]:
             self.note(f"代表の {lead} が使えません。/lead で代表を替えてください")
+            return
+        proposal = self.state.get("proposal") or {}
+        if resumed and proposal.get("collecting"):
+            # The moderator stopped while it gathered proposals: what came in can still be picked.
+            got = self.close_round(int(proposal.get("since") or 0))
+            self.note("案を集める途中で止まっていました。" + (f"集まった案は /pick {'|'.join(sorted(got))} で選べます"
+                                                       if len(got) >= 2 else "もう一度 /propose してください"))
             return
         if resumed and self.state.get("direct"):
             # A question to named models was cut off: there is nothing for the lead to sum up.
@@ -734,10 +535,12 @@ class Moderator:
             self.note("名指しの質問の途中で止まっていました。もう一度発言してください")
             return
         if resumed:
-            if self.resting(lead):
-                self.note(f"代表の {lead} は休んでいます。/rejoin {lead} か /lead で代表を替えてください")
+            if self.lead_resting(lead):
                 return
             self.conclude(lead)
+            return
+        if any(e.get("propose") for e in said):
+            self.propose()
             return
         if lines and all(acknowledgement(line) for line in lines):
             self.note("相づちとして受け取りました（誰にも回しません）")
@@ -748,10 +551,15 @@ class Moderator:
             self.direct(named)
             self.update(direct=[])
             return
-        if self.resting(lead):
-            self.note(f"代表の {lead} は休んでいます。/rejoin {lead} か /lead で代表を替えてください")
+        if self.lead_resting(lead):
             return
-        first = self.turn(lead, FIRST)
+        if self.state["blind"]:
+            state = self.state
+            everyone = [a for a in self.group.members if a == lead or a not in state["muted"]]
+            self.together(everyone, BLIND, "say")
+            first = self.turn(lead, LEAD)  # the lead weighs every answer first
+        else:
+            first = self.turn(lead, FIRST)
         if first is None:
             self.note(f"代表の {lead} が答えられませんでした。もう一度発言するか、/lead で代表を替えてください")
             return
@@ -773,7 +581,7 @@ class Moderator:
                 others = [a for a in others if a not in state["muted"]]
             for agent in others:
                 if self.resting(agent):
-                    self.note_once((agent, "resting"), f"{agent} は休んでいます（/rejoin {agent} で戻せます）")
+                    self.note_once((agent, "resting"), resting_note(agent))
             spoke = False
             self.missed = []
             for agent in others:
@@ -806,7 +614,7 @@ class Moderator:
             if agent in state["absent"]:
                 self.note(f"{agent} のセッションがありません（agentrun group resume で戻せます）")
             elif self.resting(agent):
-                self.note(f"{agent} は休んでいます（/rejoin {agent} で戻せます）")
+                self.note(resting_note(agent))
             else:
                 self.turn(agent, ASKED)
 
@@ -827,11 +635,12 @@ class Moderator:
             self.rewrite_last(entries, entry)
 
     def rewrite_last(self, entries: list[dict], entry: dict) -> None:
-        import json
-
-        if not entries or entries[-1]["n"] != entry["n"]:
+        for index, found in enumerate(entries):
+            if found["n"] == entry["n"]:
+                entries[index] = entry
+                break
+        else:
             return
-        entries[-1] = entry
         write_text(self.group.record, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
 
     # The loop ---------------------------------------------------------------------------------
@@ -846,127 +655,22 @@ class Moderator:
         while True:
             self.poll()
             self.stop_requested = False  # a /stop between talks has nothing to stop
+            if self.redo and self.unanswered():
+                self.redo = None
+                self.note("新しい発言があるので、締め直しはやめて、その発言に答えます")
+            if self.redo:
+                self.redo = None
+                if any(e["who"] == "user" and e["kind"] == "say" for e in self.group.entries()):
+                    self.in_talk(lambda: self.conclude(self.state["lead"]))
+                else:
+                    self.note("締め直す話し合いがありません")
+                continue
             if self.unanswered():
                 self.discuss()
                 continue
             if once:
                 return
             self.sleep(1.0)
-
-
-# ---------------------------------------------------------------------------
-# Talking to the real sessions through agentrun
-# ---------------------------------------------------------------------------
-
-def agentrun_modules():
-    import os
-
-    root = os.environ.get("AGENTRUN_ROOT")
-    if not root:
-        raise SystemExit("AGENTRUN_ROOT が設定されていません（agentrun group から起動してください）")
-    runtime = str(Path(root) / "runtime/agentrun")
-    if runtime not in sys.path:
-        sys.path.insert(0, runtime)
-    import inbox
-    import overseer
-
-    return inbox, overseer
-
-
-class SessionAsker:
-    """Ask one model through its session's inbox and read the reply from its conversation record."""
-
-    def __init__(self, group: Group, turn_timeout: float = TURN_TIMEOUT, ready_timeout: float = READY_TIMEOUT,
-                 status=None):
-        self.group = group
-        self.turn_timeout = turn_timeout
-        self.ready_timeout = ready_timeout
-        self.status = status or (lambda text: None)
-        self.last = None  # the message sent last: {"agent", "id", "run"}
-        self.inbox, self.overseer = agentrun_modules()
-
-    def session(self, agent: str, on_wait) -> Path:
-        """The model's run folder once its session is up and has answered its start prompt."""
-        deadline = time.monotonic() + self.ready_timeout
-        told = False
-        while True:
-            run = self.group.member_run(agent)
-            if run is not None and (run / "live/session_finished.txt").exists():
-                raise Unavailable(f"{run.name} は終わっています")
-            if run is not None and self.inbox.stopped_at(run / "live") > 0:
-                return run
-            if time.monotonic() >= deadline:
-                raise Unavailable("起動を待ちましたが、入力待ちになりませんでした")
-            if not told:
-                self.status(f"{agent} のセッションが入力待ちになるのを待っています")
-                told = True
-            on_wait()
-            time.sleep(2)
-
-    def __call__(self, agent: str, text: str, on_wait) -> str:
-        self.last = None  # nothing sent yet (a /skip while the session starts gives up no message)
-        run = self.session(agent, on_wait)
-        try:
-            message = self.inbox.put(run / "live", "group", text, **{"from": "group:" + self.group.name})
-        except (self.inbox.InboxError, OSError) as error:
-            raise Unavailable(str(error)) from None
-        self.last = {"agent": agent, "id": message["id"], "run": str(run)}
-        try:
-            return self.overseer.wait_reply(run, message["id"], self.turn_timeout, on_wait=on_wait)
-        except self.overseer.TurnFailed as error:
-            raise Failed(STOP_FAILURES.get(error.error, "error")) from None
-        except ValueError as error:
-            raise Unavailable(str(error)) from None
-
-    def delivered(self, sent: dict) -> float | None:
-        """When a message reached the model (None while it waits in the inbox)."""
-        message = self.inbox.state(Path(sent["run"]) / "live", sent["id"])
-        value = message.get("delivered_at") if message else None
-        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-    def late(self, pending: dict, until: float | None = None) -> tuple[bool, str | None]:
-        """A turn given up earlier: (done, its reply). Done when the model ended a turn after the
-        message reached it (its reply, possibly none) or the message is gone; not yet otherwise.
-        With `until` (when the next message reached the model), only what it wrote before that."""
-        run = Path(pending["run"])
-        live = run / "live"
-        message = self.inbox.state(live, pending["id"])
-        if message is None:
-            return True, None
-        delivered = message.get("delivered_at")
-        if not isinstance(delivered, (int, float)):
-            return False, None
-        if until is None and self.inbox.stopped_at(live) <= delivered:
-            return False, None
-        failed, _error = self.inbox.failed_at(live)
-        if delivered < failed and (until is None or failed < until):
-            until = failed  # what it wrote before the turn failed is still its reply
-        from datetime import timezone
-
-        overseer = self.overseer
-        after = datetime.fromtimestamp(delivered - 2, timezone.utc)
-        before = datetime.fromtimestamp(until, timezone.utc) if until is not None else None
-        turns = overseer.turns(overseer.Run(run, overseer.sessions.manifest(run)), False)
-        texts = [text for moment, role, text in turns if role == "Assistant" and moment is not None
-                 and moment >= after and (before is None or moment < before) and text.strip() != "."]
-        text = "\n\n".join(texts)
-        return True, (text if text.strip() and error_kind(text) is None else None)
-
-    def unconfirmed(self, agent: str) -> bool:
-        """The relay could not confirm that the message just sent left the model's input box."""
-        run = self.group.member_run(agent)
-        last = self.last
-        if run is None or not last or last.get("agent") != agent:
-            return False
-        return last["id"] in self.inbox.unconfirmed(run / "live")
-
-    def activity(self, agent: str) -> float:
-        run = self.group.member_run(agent)
-        return self.overseer.activity(run) if run is not None else 0.0
-
-    def quota(self, agent: str):
-        run = self.group.member_run(agent)
-        return self.overseer.rate_limits(run) if run is not None else None
 
 
 def moderate(folder: Path) -> int:
@@ -977,15 +681,12 @@ def moderate(folder: Path) -> int:
     if group.moderated():
         print("このグループには、もう司会が動いています。", file=sys.stderr)
         return 1
-    import signal
 
     def leave(signum, _frame):
         raise SystemExit(128 + signum)  # the step is cancelled or tmux closed: clear the heartbeat on the way out
 
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, leave)
-    import os
-
     if os.environ.get("SLURM_JOB_ID") and os.environ.get("SLURM_STEP_ID"):
         # `agentrun group stop` cancels this step.
         write_text(group.folder / "moderator.step", f"{os.environ['SLURM_JOB_ID']}.{os.environ['SLURM_STEP_ID']}\n")

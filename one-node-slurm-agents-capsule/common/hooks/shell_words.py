@@ -17,6 +17,7 @@ The guards stop mistakes, not a determined agent: text built while the command r
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import shlex
@@ -493,29 +494,36 @@ def unclosed(text: str) -> bool:
 COMMAND_START = r"(?:^|[;&|(`])\s*(?:\S*/)?"
 
 
-def command_text(payload) -> str:
-    """The shell command of a hook payload (Claude Code, Codex, or worker_hook's translation)."""
-    if isinstance(payload, str):
-        return payload
-    if not isinstance(payload, dict):
-        raise ValueError("hook payload is not a JSON object")
-    tool_input = payload.get("tool_input")
-    if tool_input is None:
-        return ""
-    if not isinstance(tool_input, dict):
-        raise ValueError("tool_input is not a JSON object")
-    command = tool_input.get("command")
-    if command is None:
-        return ""
+def guard_command(raw: str):
+    """The command a guard checks, from the hook's stdin: tool_input.command of the payload (a list
+    of words is joined with spaces), or the raw text when it is not JSON. A payload that is not an
+    object fails here, as it always has."""
+    try:
+        payload = json.loads(raw)
+        command = payload.get("tool_input", {}).get("command", raw)
+    except json.JSONDecodeError:
+        command = raw
     if isinstance(command, list):
-        return _join(str(part) for part in command)
-    if not isinstance(command, str):
-        raise ValueError("tool_input.command is not text")
+        command = " ".join(map(str, command))
     return command
 
 
+def refused(command: str, v1_patterns, refuses, fallback) -> bool:
+    """The guards' two-stage check. First the whole text the v1.0 way (any of v1_patterns), then
+    refuses(argv) for every command of the line. When a quote or $( ) is left open, or the line
+    cannot be split, the whole text is also searched with fallback."""
+    if any(pattern.search(command) for pattern in v1_patterns):
+        return True
+    try:
+        if any(refuses(argv) for argv in commands(command)):
+            return True
+        plain = unclosed(command)
+    except Exception:  # noqa: BLE001 - fall back to the plain-text search, never let it through
+        plain = True
+    return plain and bool(fallback.search(command))
+
+
 if __name__ == "__main__":
-    import json
     import sys
 
     print(json.dumps(commands(sys.stdin.read()), ensure_ascii=False))

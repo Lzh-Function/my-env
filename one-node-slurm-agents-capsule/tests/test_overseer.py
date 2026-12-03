@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "runtime/agentrun"))
 import overseer
 import sessions
 from obsidian_note import zone
+from support import write_jsonl
 
 LAUNCHER = ROOT / "runtime/agentrun/agentrun"
 CLIENT = ROOT / "runtime/agentrun/overseer-client"
@@ -28,11 +29,6 @@ SERVICE = ROOT / "runtime/agentrun/overseer.py"
 ID = "12345678-1234-1234-1234-123456789abc"
 CAPSULE = ("You are running inside an HPC agent capsule.\n\nThis is an interactive session. "
            "Wait for the user's first instruction. Do not read files.")
-
-
-def write_jsonl(path, records):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
 
 
 def iso(moment):

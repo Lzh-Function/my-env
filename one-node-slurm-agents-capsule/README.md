@@ -5,7 +5,7 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 - **使い方**：[利用マニュアル（docs/USER_MANUAL.md）](docs/USER_MANUAL.md) から始めてください。「やりたいことから探す」表で必要な章へ進めます。
 - **開発する人**：先に [docs/HANDOVER.md](docs/HANDOVER.md) を読んでください。
 
-**版：v1.0.3**（2026-12-03）。グループチャットの守りを固め、返事のないターンと Codex の枠の扱いを改めた版です。変わる動作は [docs/RELEASE_v1.0.3.md](docs/RELEASE_v1.0.3.md) を見てください（一つ前の [v1.0.2](docs/RELEASE_v1.0.2.md) は対話セッションを tmux の窓で起動するようにした版）。いま動いている de3ffe2 からの入れ替えは [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) を見てください。計算ノードの `python3` は 3.7 以上が必要です。
+**版：v1.0.4**（2026-12-03）。グループチャットに、話し合いの形を変える機能（互いを見ずに答える回、名前を伏せた案の比べ方、まとめ方、メモ・耳打ち・反対役・役割）を足した版です。[docs/RELEASE_v1.0.4.md](docs/RELEASE_v1.0.4.md) を見てください（一つ前の [v1.0.3](docs/RELEASE_v1.0.3.md) は、グループチャットの守りと返事のないターンの扱いを改めた版）。いま動いている de3ffe2 からの入れ替えは [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) を見てください。計算ノードの `python3` は 3.7 以上が必要です。
 
 ## できること
 
@@ -57,6 +57,7 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | --- | --- |
 | [docs/USER_MANUAL.md](docs/USER_MANUAL.md) | 利用マニュアルの入口（章は `docs/manual/`） |
 | [docs/HANDOVER.md](docs/HANDOVER.md) | 開発の引き継ぎ：作業のルール、テスト、実機で確かめること |
+| [docs/RELEASE_v1.0.4.md](docs/RELEASE_v1.0.4.md) | v1.0.4 のリリースノート：グループチャットの blind 回・/propose・/fuse・メモ・耳打ち・反対役・役割 |
 | [docs/RELEASE_v1.0.3.md](docs/RELEASE_v1.0.3.md) | v1.0.3 のリリースノート：グループチャットの守り、返事のないターン、Codex の枠、名指し |
 | [docs/RELEASE_v1.0.2.md](docs/RELEASE_v1.0.2.md) | v1.0.2 のリリースノート：tmux の窓で起動する、変わる動作、v1.0.1 からの入れ替え |
 | [docs/TMUX_WINDOWS_DESIGN.md](docs/TMUX_WINDOWS_DESIGN.md) | tmux の窓で起動するしくみの設計 |

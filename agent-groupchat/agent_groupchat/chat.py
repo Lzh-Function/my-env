@@ -22,7 +22,9 @@ AGENTS = ("claude", "codex", "antigravity")
 NAMES = {"user": "ユーザー", "claude": "claude", "codex": "codex", "antigravity": "antigravity", "moderator": "司会"}
 # say / pass / conclusion: a model's reply; note: the moderator's; missing: a turn with no reply (its
 # reason in "text"); late: a reply that came after its turn was given up (v1.0.3).
-KINDS = ("say", "pass", "conclusion", "note", "missing", "late")
+# v1.0.4: proposal: an answer to /propose (its letter in "label"); memo: what a model wrote for the user
+# only (not passed to the other models); whisper: the user's line for one model ("to").
+KINDS = ("say", "pass", "conclusion", "note", "missing", "late", "proposal", "memo", "whisper")
 HEARTBEAT = "moderator.alive"
 HEARTBEAT_FRESH = 60  # seconds: a moderator that wrote its heartbeat this recently is running
 GROUPS = "groups"  # in the shared folder
@@ -31,7 +33,8 @@ ROUNDS_MAX = 20
 
 
 def invisible(ch: str) -> bool:
-    """Bidi controls, word joiners, the byte-order mark and tag characters (as agentrun's inbox)."""
+    """Bidi controls, word joiners, the byte-order mark and tag characters (as agentrun's inbox: a copy,
+    since this file is standard library only; tests/test_shared_helpers.py keeps the two the same)."""
     code = ord(ch)
     return (code in (0x200E, 0x200F) or 0x202A <= code <= 0x202E or 0x2060 <= code <= 0x2069
             or code == 0xFEFF or 0xE0000 <= code <= 0xE007F)
@@ -45,16 +48,21 @@ def printable(text: str) -> str:
                                                          and not invisible(ch)))
 
 
+def create_new(path: Path, text: str, mode: int) -> None:
+    """Write a file that did not exist (whatever was at the name, link or file, is removed first)."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+
+
 def write_text(path: Path, text: str, mode: int = 0o600) -> None:
     """Write through a new temporary file (never through a link left at its name), then move it over."""
     temporary = path.with_name(f".tmp-{os.getpid()}-{path.name}")
-    try:
-        temporary.unlink()
-    except FileNotFoundError:
-        pass
-    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(text)
+    create_new(temporary, text, mode)
     os.replace(str(temporary), str(path))
 
 
@@ -67,6 +75,21 @@ def read_json(path: Path, default=None):
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
+
+
+def new_group_folder(parent: Path, name: str) -> Path:
+    """A new, empty group folder in PARENT (made if missing): NAME, or NAME-2, NAME-3... when taken;
+    with said/, members/ and windows/. Every folder is 0700."""
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    folder = parent / name
+    number = 1
+    while folder.exists():
+        number += 1
+        folder = parent / f"{name}-{number}"
+    folder.mkdir(mode=0o700)
+    for sub in ("said", "members", "windows"):
+        (folder / sub).mkdir(mode=0o700)
+    return folder
 
 
 class Group:
@@ -96,17 +119,8 @@ class Group:
 
     @classmethod
     def create(cls, parent: Path, members: list[str], lead: str, rounds: int) -> "Group":
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        folder = parent / stamp
-        number = 1
-        while folder.exists():
-            number += 1
-            folder = parent / f"{stamp}-{number}"
-        folder.mkdir(mode=0o700)
+        folder = new_group_folder(parent, datetime.now().strftime("%Y%m%d-%H%M%S"))
         group = cls(folder)
-        for sub in ("said", "members", "windows"):
-            (folder / sub).mkdir(mode=0o700)
         write_json(folder / "group.json", {"version": 1, "members": members, "created_at": time.time()})
         group.save_state({"lead": lead, "rounds": rounds, "seen": {}, "absent": [], "active": False})
         group.record.touch()
@@ -174,6 +188,30 @@ class Group:
         value["quota_waived"] = value.get("quota_waived") is True
         direct = value.get("direct")
         value["direct"] = [m for m in direct if m in members] if isinstance(direct, list) else []
+        # v1.0.4: a blind first round, how the lead sums up, the devil's advocate, roles, and the
+        # proposals waiting for the user's pick.
+        value["blind"] = value.get("blind") is True
+        if value.get("fuse") not in ("merge", "compare", "checklist"):
+            value["fuse"] = "merge"
+        if value.get("devil") not in members:
+            value["devil"] = None
+        roles = value.get("roles")
+        value["roles"] = {k: v[:200] for k, v in roles.items() if k in members and isinstance(v, str) and v.strip()} \
+            if isinstance(roles, dict) else {}
+        proposal = value.get("proposal")
+        if isinstance(proposal, dict):
+            labels = proposal.get("labels")
+            labels = {k: v for k, v in labels.items() if isinstance(k, str) and len(k) == 1 and v in members} \
+                if isinstance(labels, dict) else {}
+            numbers = proposal.get("entries")
+            numbers = [n for n in numbers if isinstance(n, int) and not isinstance(n, bool)] \
+                if isinstance(numbers, list) else []
+            since = proposal.get("since")
+            value["proposal"] = {"labels": labels, "entries": numbers, "open": proposal.get("open") is True,
+                                 "since": since if isinstance(since, int) and not isinstance(since, bool) else 10 ** 9,
+                                 "collecting": proposal.get("collecting") is True}
+        else:
+            value["proposal"] = {"labels": {}, "entries": [], "open": False, "since": 10 ** 9, "collecting": False}
         limit = value.get("codex_limit")
         if not (isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 100):
             value["codex_limit"] = None

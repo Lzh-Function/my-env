@@ -63,7 +63,8 @@
     - グループの claude の窓で「ほかのセッションを一覧して」と頼み、`ListAgents` と `SendMessage` が拒否されるか（監督セッションの Claude の `permissions.deny`）。ふつうのセッションではサブエージェントが今までどおり使えるか。
     - 入力欄で `@codex 一言で` と書くと codex だけが答えるか。「了解」だけでは誰も答えないか。代表が `→ codex` と書いたとき、次の周が codex だけになるか。
     - Codex のターンのあと、チャット窓に「codex の利用枠：…」が出るか（出なければ、うちの Codex の版は rollout に `rate_limits` を書いていない。`/quota` で「分かりません」と出る）。
-    - 利用枠の上限やログイン切れのとき、そのモデルが「返事なし」になって休むか。Claude なら 30 分待たずに分かるか（`StopFailure` フックが `live/.agent_failed_at` を書く）。Codex と agy の、利用枠の上限のときの返答の文言と、会話の記録に何が残るかを見て、`moderator.py` の `ERRORS` を合わせてください。
+    - 利用枠の上限やログイン切れのとき、そのモデルが「返事なし」になって休むか。Claude なら 30 分待たずに分かるか（`StopFailure` フックが `live/.agent_failed_at` を書く）。Codex と agy の、利用枠の上限のときの返答の文言と、会話の記録に何が残るかを見て、`agent_groupchat/replies.py` の `ERRORS` を合わせてください。
+    - v1.0.4 から（[RELEASE_v1.0.4.md](RELEASE_v1.0.4.md)）：`/blind on` で 3 つのモデルが同時に動くこと（確保ジョブの CPU とメモリが足りるか）と、互いの答えを見ずに答えるか。`/propose` で案が名前を伏せて並び、`/pick` で明かされるか。各モデルが `【メモ】` を使うか、使ったときにほかのモデルの窓に出ないか。
     - モデルの窓で確認のダイアログを出したまま待たせ、5 分で「記録が動いていません」が出るか、`/skip` で次に進めるか、あとでダイアログに答えると、その返事が「遅れて届いた返事」として残るか。
 - `/clear` のあとの会話を別ノートに分ける処理（`history_index.py`）。
 - 3 つのエージェントによる相互監査（cross-review）。`916860b` で受け付ける書き方を広げた（`reply_to` の省略、`answers` の直接指定、元のパスでの `evidence`、`agent-review wait`）。実際のエージェントで監査を 1 往復させ、エラーで呼び直すことが減ったかを見てください。
@@ -96,7 +97,7 @@
   - `agentrun`（bash）と `wizard.sh` の変更は、次に起動したものから効きます。
   - hooks・skills のフォルダの中のファイルと `runtime/agentrun`（コンテナの `/opt/agentrun`）の変更は、`git pull` した時点で、動いているセッションにも効きます。フォルダごと読み取り専用で bind しているためです。
   - `common/AGENTS.md`（`CLAUDE.md` などの実体）の変更と、フックの登録（どのフックを呼ぶか。起動のときに run ごとの `settings.json` を作ります）の変更は、次に起動したセッションから効きます。ファイル単位の bind は、起動したときのファイルを見続けるためです。
-  - `hold.py` の変更は、確保ジョブを作り直すまで効きません（ディスパッチャは確保ジョブの中で動き続けるため）。キューの JSON の形式を変えるときは、古いディスパッチャが動いている場合のことも考えます。
+  - `hold.py`・`hold_entries.py` の変更は、確保ジョブを作り直すまで効きません（ディスパッチャは確保ジョブの中で動き続けるため）。キューの JSON の形式を変えるときは、古いディスパッチャが動いている場合のことも考えます。
   - 開発担当自身に変更を効かせるには、セッションを終えて `agentrun resume` し直してもらいます。
 - 確保ジョブを解放する（`agentrun hold stop`）か、確保した時間が切れると、開発担当のセッションも終わります。作業の途中経過はこまめにコミットし、`/runs/live/current_task.md` を更新しておきます。終わったら、ユーザーに `agentrun resume` で再開してもらいます。
 - 同じリポジトリでは、同時に 1 つのセッションしか動かせません（`.agentrun.lock`）。開発担当が使っている作業ツリーで、テスト用のセッションを起動することはできません。ユーザーにテストの起動を頼むときは、開発用の clone 以外のリポジトリか作業ツリーを `--repo` に指定してもらいます。
@@ -115,7 +116,7 @@
 
 ```bash
 python3 tests/run_parallel.py                             # ユニットテストを 1 件ずつ別のプロセスで並列に実行（約 1 分。順に回すと約 6 分）
-uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（v1.0.3 の時点で 643 件、v1.0.2 では 635 件、v1.0.1 では 622 件。v1.0.1 で、Python 3.9 でも、コンテナの中で動く `review_launch`（`tomllib` を使う）と、それを読み込む `test_v101_g5_review` 以外は通ることを確かめた）。コンテナの中で実行できる
+uv run --no-project python -m unittest discover -s tests -p 'test_*.py'   # 同じテストを順に実行（v1.0.4 の時点で 651 件、v1.0.3 では 643 件、v1.0.2 では 635 件、v1.0.1 では 622 件。v1.0.1 で、Python 3.9 でも、コンテナの中で動く `review_launch`（`tomllib` を使う）と、それを読み込む `test_v101_g5_review` 以外は通ることを確かめた）。コンテナの中で実行できる
 tests/slurm/docker/run.sh                                 # Docker の疑似クラスタ（Slurm + Apptainer）と、全ユニットテスト（並列）。Docker が必要
 tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_and_runs_batch_inside   # 1 件だけ
 ```
@@ -123,7 +124,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 - テストは、ほかのテストの実行順や import に頼らずに単独で通るように書く（`run_parallel.py` は 1 件ずつ別のプロセスで動かす）。
 - v1.0.2 から対話セッションは既定で tmux の窓で動く。`run_parallel.py` と疑似クラスタの `test_cluster.py` は `AGENTRUN_TMUX=off` にし、`TMUX` を外してから動かす（既存のテストはその場で起動する前提）。`python -m unittest` で直接回すときに、tmux の中で、端末を使うテストを動かすなら `AGENTRUN_TMUX=off` を付ける。窓のテスト（`tests/test_tmux_windows.py`）は、自前の tmux サーバー（`TMUX_TMPDIR`）で動かす。
 - v1.0.1 の修正のテストは `tests/test_v101_g*.py`（グループチャットと procwatch の分は、それぞれのフォルダの `tests/test_v101_g7_extensions.py`）。多くは、v1.0.0 のコードに当てると失敗する（修正前の問題が起きる）ことを確かめてある。実際の Apptainer を使うテスト（`RealContainerTests`）は、`apptainer` と環境変数 `AGENTRUN_LOCAL_E2E_IMAGE`（使う `.sif`）がなければ skip される。
-- 計算ノードのホスト側で動く Python（`safe_files.py`・`run_views.py`・`common_util.py`・`hold.py` など）は、Python 3.7 でも構文エラーにならないように書く（`from __future__ import annotations` を使い、3.8 以降の構文を避ける）。
+- 計算ノードのホスト側で動く Python（`safe_files.py`・`run_views.py`・`common_util.py`・`hold.py`・`hold_entries.py`・`run_settings.py`・`overseer.py`・`history_index.py` など）は、Python 3.7 でも構文エラーにならないように書く（`from __future__ import annotations` を使い、3.8 以降の構文を避ける）。
 - `mcp` パッケージがない Python では、MCP のテストは skip される。`jq` と `uv` がない場合も、一部のテストが skip される。
 - 疑似クラスタには Docker が必要で、コンテナの中からは実行できない。push して CI に任せる。CI は `one-node-slurm-agents-capsule/**`・`agent-groupchat/**`・`agent-procwatch/**` を変更したときに動く（`docs/` と README だけの変更では動かない。同じブランチに新しく push すると古い実行は止まる）。疑似クラスタのテストは、かかった秒数（`test_cluster.py` の `SECONDS`）で釣り合う 3 組に分けて別々の仕事で、ユニットテストはもう 1 つの仕事で並行に動く。時間のかかるクラスタのテストを足したら `SECONDS` に秒数を足す（ないと 5 秒として数える）。ログは失敗した仕事のものだけ上げる。`gh run list -L 3` で結果を見る。CI のランナーは CPU が少ないので、CPU 数に依存するテストは、ランナーの CPU 数が少なくても通るように書く（`a9477fa` で直した）。
 - 実際のクラスタで行う検査は `tests/slurm/` にある（ログインノードで実行するので、ユーザーに頼む）（[tests/slurm/README.md](../tests/slurm/README.md)）。
@@ -148,6 +149,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 | コミット | 内容 |
 | --- | --- |
+| v1.0.4 | **グループチャットの話し合いの形と、コードの整理**（[RELEASE_v1.0.4.md](RELEASE_v1.0.4.md)、[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md)）。`/blind`（全員が互いを見ずに同時に答える回。`SessionAsker.send`/`receive` で全員に送ってから順に待つ）、`/propose` と `/pick`（名前を伏せた案、`votes.jsonl`）、`/fuse`（まとめ方）、`【メモ】`（ユーザーだけへの本音、種類 `memo`）、`/whisper`（種類 `whisper`）、`/devil`、`/role`。司会の 1 ターンを `prepare`・`outcome`・`record` に分け、`together()` で同時に尋ねる。。あわせて、機能を変えずにコードを整理した（`moderator.py` を 7 つのモジュールに分ける、`overseer_shared.py`・`history_notes.py`・`hold_entries.py`・`review_schema.py`・procwatch の `shellscan.py` を分ける、`agentrun` の重複（認証ファイルの一覧、`#SBATCH` の見出し、`capsule.yaml` の行、ロックの確かめ）を関数にまとめ、埋め込みの Python を `run_settings.py container-config`・`safe_files.py copy-goal` へ移す、使われていない関数を消す、テストの `write_jsonl` を `tests/support.py` に共有）。動きの変わる直しは 2 つ：`agentrun send --wait` が、ターンがエラーで終わったセッションでトレースバックを出して止まっていたのを、ほかの終わり方と同じく表示して終了コード 1 にした。計算ノードでも動く `run_settings.py` と `history_index.py` の `str.removeprefix`（Python 3.9 から）を、3.7 でも動く書き方にした |
 | v1.0.3 | **グループチャットの守りと、返事のないターン・Codex の枠・名指し**（[RELEASE_v1.0.3.md](RELEASE_v1.0.3.md)、[GROUP_CHAT_DESIGN.md](GROUP_CHAT_DESIGN.md)）。エージェント同士の会話を扱う他のシステム（約 80 件）を調べ、取り入れたもの。A：監督セッションの Claude に `SendMessage`・`ListAgents` の deny と `isolatePeerMachines`（`generate_container_config`、`run_settings.GUARDS`）。司会が発言の本文の行を `│ ` で始めて渡す（ユーザーの行のなりすまし防止）、表示の前に制御文字を除く（`chat.printable`）、受信箱の `clean()` が bidi 制御文字などを除く、結論は代表だけ、省くときにユーザーの発言を残す。B：返事のないターンを種類 `missing` で記録（空・エラーの文言・`Failed`・時間切れ・`/skip`）、休ませる（`resting`）と `/rejoin`、Claude の `StopFailure` フック（`session_log.py` → `live/.agent_failed_at` → `overseer.TurnFailed`）、遅れて届いた返事（`late`、`pending`）、記録が 5 分動かない知らせ（`overseer.activity`）、中継の `live/.delivery_unconfirmed`、Codex の rollout の `rate_limits`（`overseer.rate_limits`、`/quota`）。C：`@名前`、相づち、代表の `→ codex`、`/mute`、`/budget`、結論の見出し（`fields`）、指示の改善。あわせて、tmux の窓のテストの後片付けが、負荷の高いときにシェルの履歴の書き込みと競合して失敗することがあったのを直した。 |
 | v1.0.2 | **対話セッションを tmux の窓で起動する**（`runtime/agentrun/tmux_windows.py`。[TMUX_WINDOWS_DESIGN.md](TMUX_WINDOWS_DESIGN.md)、[RELEASE_v1.0.2.md](RELEASE_v1.0.2.md)）。`run_interactive_session` の入口で `tmux_windows.py want` に尋ね、窓で動かすなら、残り（ロック・srun・後片付け）を `agentrun __window-session` として tmux セッション `agentrun` の新しい窓で動かす。メニュー・確認・run フォルダの準備は打った端末で済ませる。窓の属性 `@agentrun_run`（ホストが書く）で `agentrun attach RUN` と `agentrun ps` が窓を探す。`--no-tmux`・`AGENTRUN_TMUX`・`agentrun tmux on|off`。`hold resume` の窓も `agentrun` に並べ、Enter で閉じる。コマンドで始まった窓（`hold resume`・グループチャット・利用者のスクリプト）の中ではその場で動かす（グループチャットは `AGENTRUN_TMUX=off` も付ける）。あわせて、端末が切れた（SIGHUP）ときの後片付けが、端末への書き込みの失敗で途中で止まり `home/`（認証情報）が残っていた不具合を直した（後片付けの表示を `live/post_exit.log` に書く）。テストは既定で窓を使わない（`run_parallel.py` と `test_cluster.py` が `AGENTRUN_TMUX=off` にする）。 |
 | v1.0.1 | **v1.0.0 の不具合の修正**（[RELEASE_v1.0.1.md](RELEASE_v1.0.1.md)）。中心は、コンテナから書ける場所（`/runs`・`/workspace`）のファイルをホストが信用していた問題。起動スクリプトを SHA-256 で照合して一度に読んでから実行する（`run_checked.sh`。合わなければ終了コード 126）、`/runs` の起動用ファイルを読み取り専用で重ねる、リポジトリの中の `.agent-runs` を各 run の `artifacts/` だけの眺めに差し替える（`run_views.py`。置き場所は `~/.agentrun/runs-folders` に記録）、`launch.json` の SHA-256 を `~/.agentrun/launch-digests` に記録して記録のない run の再開では確認を増やす、ホストが run のフォルダを読み書きするときリンクをたどらない（`safe_files.py`）、確保ジョブの投入に HMAC で署名する（鍵は `~/.agentrun/hold-keys/`）、`hold resume` の窓のスクリプトとグループチャットの環境変数をコンテナから見えない場所に置いてすぐ消す、グループのフォルダを共有フォルダの `groups/` に移す。ほかに、ガードのフック（`shell_words.py` でコマンドを分けて調べる）、`record_file_changes.py`、再開（実行中の会話を止める、確保ジョブ・overlap の資源を引き継がない、ガードを今の定義に戻す）、受信箱の検査と中継の制御文字、監督セッションの読み取りと送信記録、会話履歴の壊れた行、相互監査のスナップショット、procwatch のフック、2 つのスキルを直した。計算ノードのホスト側 `python3` は 3.7 以上が必要。de3ffe2 から入れ替える手順は [UPGRADE_FROM_DE3FFE2.md](UPGRADE_FROM_DE3FFE2.md)。レビューの low の指摘は見送った |
@@ -174,12 +176,13 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | ファイル | 役割 |
 | --- | --- |
 | `runtime/agentrun/agentrun` | 本体（bash）。引数の解釈、srun や sbatch での起動、各コマンドの入口 |
-| `runtime/agentrun/hold.py` | 確保ジョブ（作成、選択、キュー、ディスパッチャ、状態の表示、停止） |
+| `runtime/agentrun/hold.py` | 確保ジョブ（作成、選択、キュー、ディスパッチャ、状態の表示、停止、`hold resume`） |
+| `runtime/agentrun/hold_entries.py` | 確保ジョブのフォルダの中でディスパッチャが信用するもの：署名付きのキュー・参加者・開始の記録と HMAC の鍵（`~/.agentrun/hold-keys`）、`hold-folders.txt`、セッションの記録（`sessions.json`）。名前はすべて `hold.py` からも読める |
 | `runtime/agentrun/overlap.py` | 実行中のジョブに重ねて起動する `--overlap` |
 | `runtime/agentrun/extensions.py` | 拡張の登録・解除と、run ごとの組み込み（マウント、PATH、環境変数、各 CLI のフック設定、共通ルールの写し） |
-| `../agent-groupchat/` | 拡張。グループチャット（司会 `moderator.py`、起動と tmux `launch.py`、記録 `chat.py`）。`agentrun group` で動く。テストは `python3 -m unittest discover -s tests`（v1.0.3 の時点で 75 件。Python 3.9 でも通る） |
-| `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ） |
-| `runtime/agentrun/overseer.py`、`overseer-client`、`overseer_guide.md` | 共有フォルダの設定とプロジェクトの一覧、監督セッションの読み出しサービス、コンテナの中の `agentrun-sessions`、監督セッションの指示 |
+| `../agent-groupchat/` | 拡張。グループチャット。`agentrun group` で動く。司会 `moderator.py`（`Moderator`：話し合い・ターン・結論）、入力欄のコマンド `commands.py`、`/propose` と `/pick` の `proposals.py`（どちらも `Moderator` に混ぜるクラス）、指示の文 `texts.py`、返答とユーザーの行の読み取り `replies.py`（PASS・【結論】・エラーの行・`@名前`・`→` の指名・メモ）、画面の表示 `render.py`、agentrun の受信箱と `wait_reply` へのつなぎ `asker.py`（`SessionAsker`）、記録と状態 `chat.py`、起動と tmux `launch.py`。v1.0.4 で分けるまで `moderator.py` にあった名前は、すべて `moderator` からも読める。テストは `python3 -m unittest discover -s tests`（v1.0.4 の時点で 126 件、v1.0.3 では 75 件。Python 3.9 でも通る） |
+| `../agent-procwatch/` | 拡張の 1 つ目。長時間のプロセスの起動・記録・待機と Stop フック（agentrun とは別のパッケージ）。バックグラウンド起動の見分けは `shellscan.py`（`cli.py` からも読める） |
+| `runtime/agentrun/overseer.py`、`overseer_shared.py`、`overseer-client`、`overseer_guide.md` | 監督セッションの読み出しサービスと `wait_reply`（`overseer.py`）、共有フォルダの設定・プロジェクトの一覧・監督セッションの作業フォルダと印（`overseer_shared.py`。名前は `overseer` からも読める）、コンテナの中の `agentrun-sessions`、監督セッションの指示 |
 | `runtime/agentrun/active.py` | `agentrun ps` |
 | `runtime/agentrun/tmux_windows.py` | 対話セッションを tmux セッション `agentrun` の窓で起動する（窓で動かすかの判定、窓の作成と移動、`agentrun attach`・`agentrun tmux`、`ps` 用の窓の一覧）。`hold.py` の `hold resume` も使う |
 | `runtime/agentrun/inbox.py` | セッションへの伝言の受信箱（置く・取る・整形）と `agentrun send`。ホスト・コンテナ・フックで共用 |
@@ -189,7 +192,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 | `runtime/agentrun/run_views.py` | コンテナから見える `.agent-runs` の眺め（各 run の `artifacts/` だけ、読み取り専用）の bind を作る。`apptainer_exec.sh` がコンテナの起動直前に計算ノードで実行する |
 | `runtime/agentrun/run_checked.sh` | run のフォルダの起動スクリプト（`apptainer_exec.sh`・`submit.sbatch`）を、記録した SHA-256 と照らし合わせ、一度に読み込んでから実行する（合わなければ終了コード 126） |
 | `common/hooks/shell_words.py` | 3 つのガードのフックが読み込む部品（フックではない。マニフェストの `ignored`）。コマンドを行・パイプ・`$( )`・`bash -c` などに分け、前置きを外した先頭の語と、引用を外した語を返す |
-| `runtime/agentrun/history*.py`、`sessions.py`、`obsidian_note.py` | 会話履歴の回収、保存、一覧、書き出し |
+| `runtime/agentrun/history*.py`、`sessions.py`、`obsidian_note.py` | 会話履歴の回収、保存、一覧、書き出し（Obsidian のノートの書き出しと `history host` は `history_notes.py`。名前は `history_index` からも読める） |
 | `runtime/agentrun/review*.py`、`agent-review` | 相互監査（設計は [CROSS_AGENT_REVIEW_DESIGN.md](CROSS_AGENT_REVIEW_DESIGN.md)） |
 | `runtime/agentrun/wizard.sh`、`wizard_tools.sh` | ウィザード（起動までの流れと、その他の機能のメニュー） |
 | `runtime/apptainer/` | コンテナイメージの定義とビルド |

@@ -13,10 +13,10 @@ from pathlib import Path
 import run_settings
 import sessions
 import tmux_windows
-from common_util import JOB_ID, live, registered_runs, short_path, squeue_running, unique_runs
+from common_util import HOLD_JOB_NAME, JOB_ID, live, registered_runs, short_path, squeue_running, unique_runs
 from overlap import label
 
-HOLD_NAME = "agentrun-hold"
+HOLD_NAME = HOLD_JOB_NAME
 
 FIELDS = ("job", "state", "partition", "nodes", "cpus", "elapsed", "limit", "tres", "workdir", "name")
 
@@ -82,9 +82,8 @@ def describe(run, now):
     }
 
 
-def text(value):
-    """Terminal-safe single line that keeps the column spacing (label() would collapse it)."""
-    return sessions.safe_text(value).replace("\n", " ")
+# Terminal-safe single line that keeps the column spacing (label() would collapse it).
+text = sessions.safe_line
 
 
 def show(jobs, runs, others, places=None):

@@ -1,4 +1,3 @@
-# host/compute nodeの補助processを、終了codeを保って有限時間で停止する。
 _agentrun_cleanup_home() {
     local run_dir="$1" attempt
     # Keep mutable CLI preferences before removing the credential-bearing HOME.
@@ -25,6 +24,7 @@ _agentrun_cleanup_views() {
     find "$views" -depth -type d -empty -delete 2>/dev/null || true
 }
 
+# host/compute nodeの補助processを、終了codeを保って有限時間で停止する。
 _agentrun_stop_process() {
     local pid="$1" label="$2" attempt
     kill -TERM "$pid" 2>/dev/null || true

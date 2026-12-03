@@ -138,30 +138,6 @@ agent_cli() {
     esac
 }
 
-# --- wizard UI backend: gum -> whiptail/dialog -> plain read/select ---
-
-detect_wizard_ui() {
-    [ -n "${WIZARD_UI:-}" ] && return 0
-    if command -v gum >/dev/null 2>&1; then
-        WIZARD_UI="gum"
-        return 0
-    fi
-    printf 'gum がないので whiptail で表示します\n' >&2
-    if command -v whiptail >/dev/null 2>&1; then
-        WIZARD_UI="whiptail"
-        DIALOG_BIN="whiptail"
-        return 0
-    fi
-    printf 'whiptail がないので dialog で表示します\n' >&2
-    if command -v dialog >/dev/null 2>&1; then
-        WIZARD_UI="dialog"
-        DIALOG_BIN="dialog"
-        return 0
-    fi
-    printf 'dialog がないので文字だけの画面で表示します\n' >&2
-    WIZARD_UI="plain"
-}
-
 source "$ROOT_DIR/runtime/agentrun/wizard.sh"
 source "$ROOT_DIR/runtime/agentrun/wizard_tools.sh"
 
@@ -211,8 +187,7 @@ profile_mem() {
 
 profile_time() {
     case "$1" in
-        experiment) printf '08:00:00\n' ;;
-        campaign) printf '08:00:00\n' ;;
+        experiment|campaign) printf '08:00:00\n' ;;
         *) printf '01:00:00\n' ;;
     esac
 }
@@ -321,6 +296,21 @@ auth_store_root() {
     printf '%s/.agentrun/auth' "$HOME"
 }
 
+# Usage: auth_files AGENT [required]. Each agent's credential files, relative to the home (and to
+# the agent's folder in the auth store). `required` leaves out the files a login does not need
+# (antigravity's installation_id), as status and doctor check. Returns 1 for an unknown agent.
+auth_files() {
+    case "$1" in
+        claude) printf '%s\n' .claude/.credentials.json .claude.json ;;
+        codex) printf '%s\n' .codex/auth.json ;;
+        antigravity)
+            printf '%s\n' .gemini/antigravity-cli/antigravity-oauth-token
+            [ "${2:-}" = required ] || printf '%s\n' .gemini/antigravity-cli/installation_id
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 stage_auth_file() {
     local store_root="$1" agent="$2" rel="$3" run_dir="$4"
     local store_src="$store_root/$agent/$rel"
@@ -337,14 +327,14 @@ stage_auth_file() {
 
 copy_auth_credentials() {
     local run_dir="$1"
-    local store_root
+    local store_root agent rel
     store_root="$(auth_store_root)"
     # Both providers may be used, but missing peer auth must not prevent work.
-    stage_auth_file "$store_root" "claude" ".claude/.credentials.json" "$run_dir"
-    stage_auth_file "$store_root" "claude" ".claude.json" "$run_dir"
-    stage_auth_file "$store_root" "codex" ".codex/auth.json" "$run_dir"
-    stage_auth_file "$store_root" "antigravity" ".gemini/antigravity-cli/antigravity-oauth-token" "$run_dir"
-    stage_auth_file "$store_root" "antigravity" ".gemini/antigravity-cli/installation_id" "$run_dir"
+    for agent in claude codex antigravity; do
+        while IFS= read -r rel; do
+            stage_auth_file "$store_root" "$agent" "$rel" "$run_dir"
+        done < <(auth_files "$agent")
+    done
     # Later logins and imports update running sessions found through this registry.
     python3 "$ROOT_DIR/runtime/agentrun/auth_sync.py" register --store "$store_root" "$run_dir" 2>/dev/null || \
         printf '認証の更新先として run を登録できませんでした: %s\n' "$run_dir" >&2
@@ -457,30 +447,7 @@ generate_container_config() {
     elif [ "$agent" = "codex" ]; then
         cp "$(codex_config_source "$mode")" "$config_dir/config.toml" || return $?
     fi
-    python3 - "$config_dir" "$agent" "${OVERSEER:-0}" <<'PY' || return $?
-import json
-from pathlib import Path
-import sys
-directory, agent, overseer = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
-if agent == "claude" and overseer:
-    # An overseer (a group chat's models are overseers) reads every project's records: it may not
-    # reach other sessions through Claude's own cross-session messaging. Sending and listing are
-    # denied (a resume keeps current deny rules), and a message beyond this machine asks first.
-    settings = json.loads((directory / "settings.json").read_text())
-    permissions = settings.setdefault("permissions", {})
-    deny = permissions.setdefault("deny", [])
-    deny += [name for name in ("SendMessage", "ListAgents") if name not in deny]
-    settings["isolatePeerMachines"] = True
-    (directory / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
-server = {"command": "/opt/agentrun/agent-review", "args": ["mcp"]}
-(directory / "review-mcp.json").write_text(json.dumps({"mcpServers": {"cross-review": server}}) + "\n")
-if agent == "antigravity":
-    # agy reads MCP servers only from ~/.gemini/config/mcp_config.json.
-    (directory / "mcp_config.json").write_text(json.dumps({"mcpServers": {"cross-review": server}}, indent=2) + "\n")
-if agent == "codex":
-    with (directory / "config.toml").open("a") as stream:
-        stream.write('\n[mcp_servers.cross-review]\ncommand = "/opt/agentrun/agent-review"\nargs = ["mcp"]\nstartup_timeout_sec = 120\ntool_timeout_sec = 900\n')
-PY
+    settings_tool container-config "$config_dir" "$agent" "${OVERSEER:-0}" || return $?
 }
 
 # A mode's own config.MODE.toml, when someone adds one, takes the place of config.toml.
@@ -509,7 +476,7 @@ link_codex_shared_assets() {
 }
 
 home_config_mounts() {
-    local agent="$1" run_dir="${2:-}" mode="${3:-}"
+    local agent="$1" run_dir="${2:-}"
     # Rules: the agent's own file, or the run's copy with its extensions' rules (extensions.py apply).
     local rules=""
     [ -z "$run_dir" ] || [ ! -f "$run_dir/container_config/rules.md" ] || rules="$run_dir/container_config/rules.md"
@@ -1053,6 +1020,17 @@ require_overlap_launch() {
     return 2
 }
 
+# An interactive session (assist without --submit), as opposed to a batch run.
+interactive_launch() {
+    [ "$1" = assist ] && [ "$SUBMIT" -eq 0 ]
+}
+
+# choose_holder for a launch of MODE: interactive, batch (--submit), or none (prepare only).
+choose_holder_for() {
+    if interactive_launch "$1"; then choose_holder interactive
+    elif [ "$SUBMIT" -eq 1 ]; then choose_holder batch; fi
+}
+
 # While a hold job exists, launches go into it unless --no-hold or --overlap says otherwise.
 # kind: interactive (the hold job must be running) or batch (it may still wait for its node).
 choose_holder() {
@@ -1101,9 +1079,13 @@ apply_hold_job() {
     printf '確保ジョブ %s の中で実行します。CPU・メモリ・GPU・制限時間は確保ジョブのものを、ほかのセッションと共有します。\n' "$HOLD_JOB" >&2
 }
 
+# Whether another process holds the lock file FILE (a missing file is free).
+lock_busy() {
+    [ -e "$1" ] && ! flock -n "$1" true 2>/dev/null
+}
+
 repo_lock_busy() {
-    local lock="$1/.agentrun.lock"
-    [ -e "$lock" ] && ! flock -n "$lock" true 2>/dev/null
+    lock_busy "$1/.agentrun.lock"
 }
 
 # The original session usually holds this repository's lock; refuse before
@@ -1311,7 +1293,7 @@ apptainer_command() {
     for extension_line in "${extension_env[@]+"${extension_env[@]}"}"; do
         printf ' --env %q' "$extension_line"
     done
-    home_config_mounts "$agent" "$run_dir" "$mode"
+    home_config_mounts "$agent" "$run_dir"
     local session_mounts session_src session_dst
     session_mounts="$(session_tool mounts "$run_dir" "$agent")" || return $?
     SESSION_MOUNTS="$session_mounts"  # dry-run lists them again
@@ -1351,140 +1333,37 @@ saved_goal_of_resume() {
 
 # copy_saved_goal SOURCE_RUN DEST: SOURCE_RUN/goal.yaml, a regular file read without following links.
 copy_saved_goal() {
-    python3 - "$ROOT_DIR/runtime/agentrun" "$1" "$2" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import safe_files
-source = Path(sys.argv[2]).resolve()
-limit = 1 << 20
-try:
-    data = safe_files.read(source / "goal.yaml", source, limit)
-except (OSError, ValueError) as error:
-    print("safe_files: {}".format(error), file=sys.stderr)
-    sys.exit(1)
-if len(data) > limit:
-    print("目標ファイルが大きすぎます（1 MiB まで）", file=sys.stderr)
-    sys.exit(1)
-Path(sys.argv[3]).write_bytes(data)
-PY
+    python3 "$ROOT_DIR/runtime/agentrun/safe_files.py" copy-goal "$1" "$2"
 }
 
-# Callers run it as `write_plan … || return $?`, and bash ignores set -e inside such a call (and in
-# everything it calls): every step that can fail returns on its own, so a failure never goes on
-# to a half-prepared launch.
-write_plan() {
-    local mode="$1" agent="$2" repo="$3" goal="$4" gpus="$5" time_limit="$6" prompt="$7" run_dir="$8" partition="${9:-}" launch="${10:-batch}"
-    local cpus mem _runs_dir _run_base
-    cpus="${CPUS:-$(profile_cpus "$mode")}"
-    mem="${MEM:-$(profile_mem "$mode")}"
-    [ -d "$repo" ] || { printf '作業リポジトリのフォルダがありません: %s\n' "$repo" >&2; return 2; }
-    repo="$(cd "$repo" && pwd)" || return $?
-    if [ -n "$goal" ] && [ ! -f "$goal" ]; then
-        if [ -n "${RESUME_SOURCE:-}" ]; then
-            # The saved goal file is gone: the resumed conversation already knows its goal.
-            printf '警告: 保存された目標ファイルがないので、目標ファイルなしで再開します: %s\n' "$goal" >&2
-            goal=""
-        else
-            printf '目標ファイル（--goal）がありません: %s\n' "$goal" >&2
-            return 2
-        fi
+# capsule_yaml_lines RUN_ID MODE AGENT REPO GOAL: the capsule.yaml lines write_plan writes and dry-run
+# shows (write_plan adds hold_job and overseer after them).
+capsule_yaml_lines() {
+    printf 'run_id: %s\nmode: %s\nagent: %s\nrepo: %s\ngoal: %s\nallow_fuse: %s\nsecret_keys: %s\ngh_broker: %s\noverlap_job: %s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$(fuse_enabled && printf 'true' || printf 'false')" \
+        "$(secrets_enabled && secret_keys_csv "$SECRETS_FILE")" "$(gh_broker_enabled && printf 'true' || printf 'false')" "${OVERLAP_JOB:-}"
+}
+
+# sbatch_header RUN_DIR JOB_NAME PARTITION TIME MEM CPUS [GPUS]: the start of a submit.sbatch, up to
+# its log directives. The --gres line is there only when GPUS is given.
+sbatch_header() {
+    local run_dir="$1" job_name="$2" partition="$3" time_limit="$4" mem="$5" cpus="$6"
+    printf '#!/usr/bin/env bash\n#SBATCH --job-name=%s\n' "$job_name" || return $?
+    slurm_partition_args "$partition" || return $?
+    printf '#SBATCH --time=%s\n#SBATCH --mem=%s\n#SBATCH --cpus-per-task=%s\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n' \
+        "$time_limit" "$mem" "$cpus" || return $?
+    if [ "$#" -ge 7 ]; then
+        printf '#SBATCH --gres=gpu:%s\n' "$7" || return $?
     fi
-    bind_paths_ok "$run_dir" "$repo" || return $?
-    _runs_dir="$(dirname "$run_dir")"
-    _run_base="$(basename "$run_dir")"
-    make_layout "$run_dir" || return $?
-    record_runs_folder "$_runs_dir"
-    # Made now so that it is bound read-only in the container (PROTECTED_RUN_FILES).
-    mkdir -p "$run_dir/saved_settings" || return $?
-    local session_args=(init "$run_dir" "$agent" "$repo" "$mode")
-    [ -z "${RESUME_SOURCE:-}" ] || session_args+=("$RESUME_SOURCE")
-    session_tool "${session_args[@]}" || return $?
-    generate_container_config "$run_dir" "$agent" "$mode" || return $?
-    if [ "$agent" = "claude" ]; then
-        # Claude atomically replaces settings.json for /effort and other settings.
-        # A file bind mount cannot be renamed over, even if mounted read-write.
-        cp "$run_dir/container_config/settings.json" "$run_dir/home/.claude/settings.json" || return $?
-        mkdir -p "$run_dir/scratch/claude" || return $?
-    fi
-    if [ "$agent" = "codex" ]; then
-        link_codex_shared_assets "$run_dir" || return $?
-    fi
-    if [ "$agent" = "antigravity" ]; then
-        # agy rewrites settings.json at startup and for /model, /config and /permissions,
-        # and /mcp edits mcp_config.json, so both are copies rather than file mounts.
-        cp "$run_dir/container_config/settings.json" "$run_dir/home/.gemini/antigravity-cli/settings.json" || return $?
-        cp "$run_dir/container_config/mcp_config.json" "$run_dir/home/.gemini/config/mcp_config.json" || return $?
-    fi
-    if [ -n "${RESUME_SOURCE:-}" ] && [ "${RESUME_FRESH_CONFIG:-0}" -ne 1 ]; then
-        settings_tool restore "$RESUME_SOURCE" "$run_dir" || return $?
-    fi
-    if [ "${OVERSEER:-0}" -eq 1 ]; then
-        # Before extension_tool apply, which adds the overseer's rules to the run's rules copy.
-        overseer_tool mark "$run_dir" || return $?
-    else
-        # The project joins the overseer's list in the shared folder (agentrun shared); no-op without it.
-        overseer_tool register "$run_dir" || true
-    fi
-    # Registered extensions (agentrun extension add): recorded in the run, hooks into its settings.
-    extension_tool apply "$run_dir" "$agent" "$ROOT_DIR" || return $?
-    if gh_broker_enabled; then
-        cat > "$run_dir/home/.gitconfig" <<'GITCONFIG' || return $?
-[url "agentrun://github.com/"]
-    insteadOf = https://github.com/
-    insteadOf = git@github.com:
-    insteadOf = ssh://git@github.com/
-GITCONFIG
-        chmod 600 "$run_dir/home/.gitconfig" || return $?
-    fi
-    write_prompt "$run_dir/prompt.txt" "$mode" "$agent" "$repo" "$prompt" "$launch" \
-        "$mem" "$cpus" "$gpus" "$time_limit" "$partition" || return $?
-    if [ -n "$goal" ] && saved_goal_of_resume "$goal"; then
-        # The run being resumed had /runs/goal.yaml writable: a link there (to a key of the
-        # person's, say) must not be followed into the new run. Without it, no goal file.
-        if ! copy_saved_goal "$RESUME_SOURCE" "$run_dir/goal.yaml"; then
-            printf '警告: 保存された目標ファイル（%s）が通常のファイルではないので、目標ファイルなしで再開します\n' "$goal" >&2
-            printf 'mode: %s\nagent: %s\n' "$mode" "$agent" > "$run_dir/goal.yaml" || return $?
-        fi
-    elif [ -n "$goal" ]; then
-        cp "$goal" "$run_dir/goal.yaml" || return $?
-    else
-        printf 'mode: %s\nagent: %s\n' "$mode" "$agent" > "$run_dir/goal.yaml" || return $?
-    fi
-    cat > "$run_dir/capsule.yaml" <<EOF || return $?
-run_id: $(basename "$run_dir")
-mode: $mode
-agent: $agent
-repo: $repo
-goal: $goal
-allow_fuse: $(fuse_enabled && printf 'true' || printf 'false')
-secret_keys: $(secrets_enabled && secret_keys_csv "$SECRETS_FILE")
-gh_broker: $(gh_broker_enabled && printf 'true' || printf 'false')
-overlap_job: ${OVERLAP_JOB:-}
-hold_job: ${HOLD_JOB:-}
-overseer: $([ "${OVERSEER:-0}" -eq 1 ] && printf 'true' || printf 'false')
-EOF
-    apptainer_command "$mode" "$agent" "$run_dir" "$gpus" "$repo" "$launch" > "$run_dir/apptainer_exec.sh" || return $?
-    sed -i '1i#!/usr/bin/env bash\nset -euo pipefail' "$run_dir/apptainer_exec.sh" || return $?
-    # What the host runs from the run folder runs only as written here (run_checked.sh): the agent
-    # can write in the run folder (/runs) while the scripts wait or run.
-    EXEC_SHA256="$(file_sha256 "$run_dir/apptainer_exec.sh")" || return $?
-    cat > "$run_dir/submit.sbatch" <<EOF || return $?
-#!/usr/bin/env bash
-#SBATCH --job-name=agentrun-$mode-$agent
-EOF
-    slurm_partition_args "$partition" >> "$run_dir/submit.sbatch" || return $?
-    cat >> "$run_dir/submit.sbatch" <<EOF || return $?
-#SBATCH --time=$time_limit
-#SBATCH --mem=$mem
-#SBATCH --cpus-per-task=$cpus
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-EOF
-    printf '#SBATCH --gres=gpu:%s\n' "$gpus" >> "$run_dir/submit.sbatch" || return $?
-    slurm_log_directives "$run_dir" >> "$run_dir/submit.sbatch" || return $?
-    # The body is one block ending in exit: bash reads all of it before it runs any of it.
-    cat >> "$run_dir/submit.sbatch" <<EOF || return $?
+    slurm_log_directives "$run_dir"
+}
+
+# submit_sbatch_body RUN_DIR REPO RUNS_DIR RUN_BASE AGENT MODE: the script a submit.sbatch runs on
+# the node, after its header. It runs apptainer_exec.sh as write_plan wrote it (EXEC_SHA256).
+# The body is one block ending in exit: bash reads all of it before it runs any of it.
+submit_sbatch_body() {
+    local run_dir="$1" repo="$2" _runs_dir="$3" _run_base="$4" agent="$5" mode="$6"
+    cat <<EOF
 
 {
 set -euo pipefail
@@ -1593,6 +1472,100 @@ fi
 exit "\$rc"
 }
 EOF
+}
+
+# Callers run it as `write_plan … || return $?`, and bash ignores set -e inside such a call (and in
+# everything it calls): every step that can fail returns on its own, so a failure never goes on
+# to a half-prepared launch.
+write_plan() {
+    local mode="$1" agent="$2" repo="$3" goal="$4" gpus="$5" time_limit="$6" prompt="$7" run_dir="$8" partition="${9:-}" launch="${10:-batch}"
+    local cpus mem _runs_dir _run_base
+    cpus="${CPUS:-$(profile_cpus "$mode")}"
+    mem="${MEM:-$(profile_mem "$mode")}"
+    [ -d "$repo" ] || { printf '作業リポジトリのフォルダがありません: %s\n' "$repo" >&2; return 2; }
+    repo="$(cd "$repo" && pwd)" || return $?
+    if [ -n "$goal" ] && [ ! -f "$goal" ]; then
+        if [ -n "${RESUME_SOURCE:-}" ]; then
+            # The saved goal file is gone: the resumed conversation already knows its goal.
+            printf '警告: 保存された目標ファイルがないので、目標ファイルなしで再開します: %s\n' "$goal" >&2
+            goal=""
+        else
+            printf '目標ファイル（--goal）がありません: %s\n' "$goal" >&2
+            return 2
+        fi
+    fi
+    bind_paths_ok "$run_dir" "$repo" || return $?
+    _runs_dir="$(dirname "$run_dir")"
+    _run_base="$(basename "$run_dir")"
+    make_layout "$run_dir" || return $?
+    record_runs_folder "$_runs_dir"
+    # Made now so that it is bound read-only in the container (PROTECTED_RUN_FILES).
+    mkdir -p "$run_dir/saved_settings" || return $?
+    local session_args=(init "$run_dir" "$agent" "$repo" "$mode")
+    [ -z "${RESUME_SOURCE:-}" ] || session_args+=("$RESUME_SOURCE")
+    session_tool "${session_args[@]}" || return $?
+    generate_container_config "$run_dir" "$agent" "$mode" || return $?
+    if [ "$agent" = "claude" ]; then
+        # Claude atomically replaces settings.json for /effort and other settings.
+        # A file bind mount cannot be renamed over, even if mounted read-write.
+        cp "$run_dir/container_config/settings.json" "$run_dir/home/.claude/settings.json" || return $?
+        mkdir -p "$run_dir/scratch/claude" || return $?
+    fi
+    if [ "$agent" = "codex" ]; then
+        link_codex_shared_assets "$run_dir" || return $?
+    fi
+    if [ "$agent" = "antigravity" ]; then
+        # agy rewrites settings.json at startup and for /model, /config and /permissions,
+        # and /mcp edits mcp_config.json, so both are copies rather than file mounts.
+        cp "$run_dir/container_config/settings.json" "$run_dir/home/.gemini/antigravity-cli/settings.json" || return $?
+        cp "$run_dir/container_config/mcp_config.json" "$run_dir/home/.gemini/config/mcp_config.json" || return $?
+    fi
+    if [ -n "${RESUME_SOURCE:-}" ] && [ "${RESUME_FRESH_CONFIG:-0}" -ne 1 ]; then
+        settings_tool restore "$RESUME_SOURCE" "$run_dir" || return $?
+    fi
+    if [ "${OVERSEER:-0}" -eq 1 ]; then
+        # Before extension_tool apply, which adds the overseer's rules to the run's rules copy.
+        overseer_tool mark "$run_dir" || return $?
+    else
+        # The project joins the overseer's list in the shared folder (agentrun shared); no-op without it.
+        overseer_tool register "$run_dir" || true
+    fi
+    # Registered extensions (agentrun extension add): recorded in the run, hooks into its settings.
+    extension_tool apply "$run_dir" "$agent" "$ROOT_DIR" || return $?
+    if gh_broker_enabled; then
+        cat > "$run_dir/home/.gitconfig" <<'GITCONFIG' || return $?
+[url "agentrun://github.com/"]
+    insteadOf = https://github.com/
+    insteadOf = git@github.com:
+    insteadOf = ssh://git@github.com/
+GITCONFIG
+        chmod 600 "$run_dir/home/.gitconfig" || return $?
+    fi
+    write_prompt "$run_dir/prompt.txt" "$mode" "$agent" "$repo" "$prompt" "$launch" \
+        "$mem" "$cpus" "$gpus" "$time_limit" "$partition" || return $?
+    if [ -n "$goal" ] && saved_goal_of_resume "$goal"; then
+        # The run being resumed had /runs/goal.yaml writable: a link there (to a key of the
+        # person's, say) must not be followed into the new run. Without it, no goal file.
+        if ! copy_saved_goal "$RESUME_SOURCE" "$run_dir/goal.yaml"; then
+            printf '警告: 保存された目標ファイル（%s）が通常のファイルではないので、目標ファイルなしで再開します\n' "$goal" >&2
+            printf 'mode: %s\nagent: %s\n' "$mode" "$agent" > "$run_dir/goal.yaml" || return $?
+        fi
+    elif [ -n "$goal" ]; then
+        cp "$goal" "$run_dir/goal.yaml" || return $?
+    else
+        printf 'mode: %s\nagent: %s\n' "$mode" "$agent" > "$run_dir/goal.yaml" || return $?
+    fi
+    { capsule_yaml_lines "$(basename "$run_dir")" "$mode" "$agent" "$repo" "$goal" &&
+        printf 'hold_job: %s\noverseer: %s\n' "${HOLD_JOB:-}" "$([ "${OVERSEER:-0}" -eq 1 ] && printf 'true' || printf 'false')"
+    } > "$run_dir/capsule.yaml" || return $?
+    apptainer_command "$mode" "$agent" "$run_dir" "$gpus" "$repo" "$launch" > "$run_dir/apptainer_exec.sh" || return $?
+    sed -i '1i#!/usr/bin/env bash\nset -euo pipefail' "$run_dir/apptainer_exec.sh" || return $?
+    # What the host runs from the run folder runs only as written here (run_checked.sh): the agent
+    # can write in the run folder (/runs) while the scripts wait or run.
+    EXEC_SHA256="$(file_sha256 "$run_dir/apptainer_exec.sh")" || return $?
+    { sbatch_header "$run_dir" "agentrun-$mode-$agent" "$partition" "$time_limit" "$mem" "$cpus" "$gpus" &&
+        submit_sbatch_body "$run_dir" "$repo" "$_runs_dir" "$_run_base" "$agent" "$mode"; } \
+        > "$run_dir/submit.sbatch" || return $?
     chmod +x "$run_dir/apptainer_exec.sh" "$run_dir/submit.sbatch" || return $?
     SUBMIT_SHA256="$(file_sha256 "$run_dir/submit.sbatch")" || return $?
     local -a saved_options=(save "$run_dir" "--repo=$repo" "--mem=$mem" "--cpus=$cpus"
@@ -1641,34 +1614,15 @@ check_agent_auth() {
             failed=1
         fi
     }
-    case "$agent" in
-        claude)
-            _check_auth_file \
-                "$store_root/.claude/.credentials.json" \
-                "$HOME/.claude/.credentials.json" \
-                "claude:.claude/.credentials.json"
-            _check_auth_file \
-                "$store_root/.claude.json" \
-                "$HOME/.claude.json" \
-                "claude:.claude.json"
-            ;;
-        codex)
-            _check_auth_file \
-                "$store_root/.codex/auth.json" \
-                "$HOME/.codex/auth.json" \
-                "codex:.codex/auth.json"
-            ;;
-        antigravity)
-            _check_auth_file \
-                "$store_root/.gemini/antigravity-cli/antigravity-oauth-token" \
-                "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
-                "antigravity:.gemini/antigravity-cli/antigravity-oauth-token"
-            ;;
-        *)
-            printf '[FAIL] auth:%s - 知らないエージェントです\n' "$agent"
-            failed=1
-            ;;
-    esac
+    local rels rel
+    if rels="$(auth_files "$agent" required)"; then
+        while IFS= read -r rel; do
+            _check_auth_file "$store_root/$rel" "$HOME/$rel" "$agent:$rel"
+        done <<< "$rels"
+    else
+        printf '[FAIL] auth:%s - 知らないエージェントです\n' "$agent"
+        failed=1
+    fi
     unset -f _check_auth_file
     return "$failed"
 }
@@ -2086,10 +2040,12 @@ command_validate() {
         runtime/agentrun/run_settings.py \
         runtime/agentrun/common_util.py \
         runtime/agentrun/inbox.py \
+        runtime/agentrun/overseer_shared.py \
         runtime/agentrun/review_inputs.py \
         runtime/agentrun/history.py \
         runtime/agentrun/history_export.py \
         runtime/agentrun/history_index.py \
+        runtime/agentrun/history_notes.py \
         runtime/agentrun/obsidian_note.py \
         runtime/agentrun/history_schedule.py \
         runtime/agentrun/active.py \
@@ -2097,10 +2053,12 @@ command_validate() {
         runtime/agentrun/review_hook.py \
         runtime/agentrun/overlap.py \
         runtime/agentrun/hold.py \
+        runtime/agentrun/hold_entries.py \
         runtime/agentrun/auth_sync.py \
         runtime/agentrun/agent-review \
         runtime/agentrun/agent_cli.py \
         runtime/agentrun/review.py \
+        runtime/agentrun/review_schema.py \
         runtime/agentrun/review_launch.py \
         runtime/agentrun/review_mcp.py \
         runtime/agentrun/review_snapshot.py \
@@ -2464,7 +2422,9 @@ command_dry_run() {
     local mode="$1"; shift
     parse_run_args "$@"
     require_overlap_launch "$mode" || return $?
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
+    local launch="batch"
+    if interactive_launch "$mode"; then launch="interactive"; fi
+    if [ "$launch" = interactive ]; then
         [ -z "$PROMPT" ] || printf '警告: 対話の assist では PROMPT を使いません\n' >&2
         PROMPT=""
     else
@@ -2474,8 +2434,7 @@ command_dry_run() {
     check_repo_and_goal || return $?
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
     REPO="$(cd "$REPO" && pwd)"
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then choose_holder interactive || return $?
-    elif [ "$SUBMIT" -eq 1 ]; then choose_holder batch || return $?; fi
+    choose_holder_for "$mode" || return $?
     [ -z "$OVERLAP_JOB" ] || apply_overlap_job || return $?
     [ -z "$HOLD_JOB" ] || apply_hold_job || return $?
     id="$(run_id "$mode" "$AGENT")"
@@ -2504,10 +2463,6 @@ command_dry_run() {
     else
         dry_run_sbatch "$mode"
     fi
-    local launch="batch"
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
-        launch="interactive"
-    fi
     printf 'apptainer: '
     local SESSION_MOUNTS=""
     apptainer_command "$mode" "$AGENT" "$run_dir" "$GPUS" "$REPO" "$launch" || return $?
@@ -2534,7 +2489,7 @@ command_dry_run() {
         printf '  %s\n' "$bind"
     done
     if [ "$SHOW_MOUNTS" -eq 1 ]; then
-        home_config_mounts "$AGENT" "$run_dir" "$mode"
+        home_config_mounts "$AGENT" "$run_dir"
         printf '\n'
     fi
     if secrets_enabled; then
@@ -2544,9 +2499,7 @@ command_dry_run() {
     fi
     printf 'gh_broker: %s\n' "$(gh_broker_enabled && printf 'enabled (token: %s)' "$GH_ENV_FILE" || printf 'disabled')"
     printf '\n--- capsule.yaml ---\n'
-    printf 'run_id: %s\nmode: %s\nagent: %s\nrepo: %s\ngoal: %s\nallow_fuse: %s\nsecret_keys: %s\ngh_broker: %s\noverlap_job: %s\n' \
-        "$id" "$mode" "$AGENT" "$REPO" "$GOAL" "$(fuse_enabled && printf 'true' || printf 'false')" \
-        "$(secrets_enabled && secret_keys_csv "$SECRETS_FILE")" "$(gh_broker_enabled && printf 'true' || printf 'false')" "$OVERLAP_JOB"
+    capsule_yaml_lines "$id" "$mode" "$AGENT" "$REPO" "$GOAL"
     printf '\n--- prompt.txt ---\n'
     local _ptmp
     _ptmp="$(mktemp)"
@@ -2593,7 +2546,7 @@ session_window_wanted() {
     [ "${IN_TMUX_WINDOW:-0}" -eq 0 ] || return 1
     lock="$(session_lock_file "$run_dir" "$repo_abs")"
     [ ! -L "$lock" ] || return 1
-    if [ -e "$lock" ] && ! flock -n "$lock" true 2>/dev/null; then return 1; fi
+    if lock_busy "$lock"; then return 1; fi
     local -a args=(want)
     [ "${NO_TMUX:-0}" -eq 0 ] || args+=(--no-tmux)
     tmux_tool "${args[@]}"
@@ -2744,8 +2697,8 @@ run_interactive_session() {
     copy_auth_credentials "$run_dir"
     # An overseer's workspace is a shared notes folder, not a repository with git work: several
     # overseers (a group chat, for one) may run at once, so each locks only its own run.
-    local lock_file="$repo_abs/.agentrun.lock"
-    [ ! -f "$run_dir/overseer.json" ] || lock_file="$run_dir/live/.session.lock"
+    local lock_file
+    lock_file="$(session_lock_file "$run_dir" "$repo_abs")"
     # The lock lives where agents write (/workspace): never opened through a link they left there.
     if [ -L "$lock_file" ]; then
         printf 'ロックファイル %s がシンボリックリンクになっているので、起動しません（消してからやり直してください）\n' "$lock_file" >&2
@@ -2782,7 +2735,9 @@ command_prepare() {
         printf '警告: テンプレート %s は %s 用に保存したものですが、%s として起動します\n' "$TEMPLATE_NAME" "$TEMPLATE_MODE" "$mode" >&2
     fi
     require_overlap_launch "$mode" || return $?
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
+    local launch="batch"
+    if interactive_launch "$mode"; then launch="interactive"; fi
+    if [ "$launch" = interactive ]; then
         [ -z "$PROMPT" ] || printf '警告: 対話の assist では PROMPT を使いません\n' >&2
         PROMPT=""
         [ -t 0 ] || { printf '対話の assist には端末が必要です。バッチで動かすときは --submit を付けてください\n' >&2; return 1; }
@@ -2793,22 +2748,17 @@ command_prepare() {
     check_repo_and_goal || return $?
     bind_paths_ok "$PWD/.agent-runs" "$(cd "$REPO" && pwd)" || return $?
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then choose_holder interactive || return $?
-    elif [ "$SUBMIT" -eq 1 ]; then choose_holder batch || return $?; fi
+    choose_holder_for "$mode" || return $?
     if [ -n "$OVERLAP_JOB" ]; then
         require_overlap_repo "$(cd "$REPO" && pwd)" || return $?
         apply_overlap_job || return $?
     fi
     [ -z "$HOLD_JOB" ] || apply_hold_job || return $?
     run_dir="$(allocate_run_dir "$mode" "$AGENT")" || return $?
-    local launch="batch"
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
-        launch="interactive"
-    fi
     write_plan "$mode" "$AGENT" "$REPO" "$GOAL" "$GPUS" "$TIME_LIMIT" "$PROMPT" "$run_dir" "$PARTITION" "$launch" || return $?
     report_run_dir "$run_dir" || return $?
     printf '起動の準備をしました: %s\n' "$run_dir"
-    if [ "$mode" = "assist" ] && [ "$SUBMIT" -eq 0 ]; then
+    if [ "$launch" = interactive ]; then
         local repo_abs
         repo_abs="$(cd "$REPO" && pwd)"
         local -a SRUN_ARGS
@@ -2851,19 +2801,7 @@ EOF
     printf 'run_id: %s\nagent: %s\nmode: smoke-test\n' "$id" "$agent" > "$run_dir/capsule.yaml"
     printf 'Write {"smoke_test": true, "status": "passed"} to /runs/artifacts/metrics.json.\n' > "$run_dir/prompt.txt"
     printf 'mode: smoke-test\nagent: %s\n' "$agent" > "$run_dir/goal.yaml"
-    cat > "$run_dir/submit.sbatch" <<EOF
-#!/usr/bin/env bash
-#SBATCH --job-name=agentrun-smoke-$agent
-EOF
-    slurm_partition_args "$partition" >> "$run_dir/submit.sbatch"
-    cat >> "$run_dir/submit.sbatch" <<EOF
-#SBATCH --time=$time_limit
-#SBATCH --mem=$mem
-#SBATCH --cpus-per-task=1
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-EOF
-    slurm_log_directives "$run_dir" >> "$run_dir/submit.sbatch"
+    sbatch_header "$run_dir" "agentrun-smoke-$agent" "$partition" "$time_limit" "$mem" 1 > "$run_dir/submit.sbatch"
     cat >> "$run_dir/submit.sbatch" <<EOF
 
 set -euo pipefail
@@ -3312,27 +3250,15 @@ _auth_login_agent() {
 
 _auth_import_agent() {
     local agent="$1"
-    local store_root
+    local store_root rels rel
     store_root="$(auth_store_root)/$agent"
-    case "$agent" in
-        claude)
-            _auth_import_file "$HOME/.claude/.credentials.json" "$store_root/.claude/.credentials.json"
-            _auth_import_file "$HOME/.claude.json" "$store_root/.claude.json"
-            ;;
-        codex)
-            _auth_import_file "$HOME/.codex/auth.json" "$store_root/.codex/auth.json"
-            ;;
-        antigravity)
-            _auth_import_file "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
-                "$store_root/.gemini/antigravity-cli/antigravity-oauth-token"
-            _auth_import_file "$HOME/.gemini/antigravity-cli/installation_id" \
-                "$store_root/.gemini/antigravity-cli/installation_id"
-            ;;
-        *)
-            printf '[FAIL] 知らないエージェントです: %s\n' "$agent" >&2
-            return 1
-            ;;
-    esac
+    rels="$(auth_files "$agent")" || {
+        printf '[FAIL] 知らないエージェントです: %s\n' "$agent" >&2
+        return 1
+    }
+    while IFS= read -r rel; do
+        _auth_import_file "$HOME/$rel" "$store_root/$rel"
+    done <<< "$rels"
 }
 
 _auth_status_agent() {
@@ -3348,18 +3274,10 @@ _auth_status_agent() {
         printf '  %-50s  store:%-8s  host:%s\n' "$rel" "$s" "$h"
     }
     printf '%s:\n' "$agent"
-    case "$agent" in
-        claude)
-            _show_status ".claude/.credentials.json"
-            _show_status ".claude.json"
-            ;;
-        codex)
-            _show_status ".codex/auth.json"
-            ;;
-        antigravity)
-            _show_status ".gemini/antigravity-cli/antigravity-oauth-token"
-            ;;
-    esac
+    local rel
+    while IFS= read -r rel; do
+        _show_status "$rel"
+    done < <(auth_files "$agent" required)
     unset -f _show_status
 }
 
@@ -3462,7 +3380,7 @@ main() {
         resume) command_resume "$@" ;;
         hold) command_hold "$@" ;;
         history) command_history "$@" ;;
-        extension) python3 "$ROOT_DIR/runtime/agentrun/extensions.py" "$@" ;;
+        extension) extension_tool "$@" ;;
         shared) overseer_tool shared "$@" ;;
         overseer) command_overseer "$@" ;;
         ps) python3 "$ROOT_DIR/runtime/agentrun/active.py" "$@" ;;

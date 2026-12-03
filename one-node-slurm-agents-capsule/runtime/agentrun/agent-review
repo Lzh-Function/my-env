@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import socket
 import sys
@@ -67,13 +68,18 @@ def summary(state):
     return short
 
 
-def wait_for(ident, deadline):
-    """Block until the review needs the worker (a question) or ends; events wait at most 20 s per call."""
-    state = call("status", {"review_id": ident})
+def follow(state, deadline=math.inf, ident=None):
+    """Block until the review needs the worker (a question) or ends; events wait at most 20 s per call.
+    The review is ident, or the one state describes."""
     while state["status"] in ("prepared", "running") and time.monotonic() < deadline:
-        state = call("events", {"review_id": ident, "after": state["cursor"],
+        state = call("events", {"review_id": state["review_id"] if ident is None else ident,
+                                "after": state["cursor"],
                                 "wait_seconds": max(1, min(20, deadline - time.monotonic()))})
     return state
+
+
+def wait_for(ident, deadline):
+    return follow(call("status", {"review_id": ident}), deadline, ident)
 
 
 def main():
@@ -169,16 +175,7 @@ def main():
     result = call(action, {k: v for k, v in params.items() if v is not None})
 
     def await_result(state):
-        while wait and state["status"] in ("prepared", "running"):
-            state = call(
-                "events",
-                {
-                    "review_id": state["review_id"],
-                    "after": state["cursor"],
-                    "wait_seconds": 20,
-                },
-            )
-        return state
+        return follow(state) if wait else state
 
     if "reviews" in result:
         result = {"reviews": [await_result(item) for item in result["reviews"]]}

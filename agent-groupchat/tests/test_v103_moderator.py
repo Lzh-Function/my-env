@@ -527,7 +527,7 @@ class SessionAskerTests(Base):
     def test_a_late_reply_and_a_stuck_message_are_seen(self):
         pending = self.deliver("質問")
         self.assertEqual(self.asker.late(pending), (False, None))  # no turn ended since
-        self.asker.last = pending
+        self.asker.sent_by["codex"] = pending
         self.assertFalse(self.asker.unconfirmed("codex"))
         self.inbox.mark_unconfirmed(self.run / "live", [pending["id"]])
         self.assertTrue(self.asker.unconfirmed("codex"))

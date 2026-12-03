@@ -24,14 +24,10 @@ import history as collector
 import history_export
 import obsidian_note
 import sessions
+from support import write_jsonl
 
 LAUNCHER = ROOT / "runtime/agentrun/agentrun"
 ID = "12345678-1234-1234-1234-123456789abc"
-
-
-def write_jsonl(path, records):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
 
 
 def message(role, text, **extra):

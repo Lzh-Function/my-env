@@ -183,14 +183,18 @@ def environment_lines():
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
 
 
-def write_script(body, directory=None, name=""):
+def script_text(body):
     """A window's script: removes itself, drops Slurm variables, takes this terminal's environment,
-    then runs BODY (lines of bash). Returns its path."""
+    then runs BODY (lines of bash)."""
+    return "\n".join(["#!/usr/bin/env bash", 'rm -f -- "$0"', DROP_SLURM, "unset _name",
+                      *environment_lines(), *body, ""])
+
+
+def write_script(body, directory=None, name=""):
+    """Write script_text(BODY) to a new file only this user can read. Returns its path."""
     directory = directory or private_dir()
     path = Path(directory) / f"{name or 'window'}-{secrets.token_hex(6)}.sh"
-    lines = ["#!/usr/bin/env bash", 'rm -f -- "$0"', DROP_SLURM, "unset _name",
-             *environment_lines(), *body, ""]
-    safe_files.write(path, "\n".join(lines), directory, mode=0o700)
+    safe_files.write(path, script_text(body), directory, mode=0o700)
     return path
 
 
@@ -298,14 +302,17 @@ def switch(target):
     return 0
 
 
-def session_body(cwd, argv):
-    """The window's script body: run the launch in place, then wait for Enter."""
+def session_body(cwd, argv, banner=""):
+    """The window's script body: run the launch in place (after printing BANNER, if given), then
+    wait for Enter."""
     command = " ".join(shlex.quote(word) for word in argv)
-    return [f"cd {shlex.quote(str(cwd))} || exit 1",
-            f"_AGENTRUN_IN_WINDOW=1 {command}",
-            "_rc=$?",
-            "printf '\\n\\033[1m%s（exit=%s）。Enter で窓を閉じます。\\033[0m' 'この窓のセッションは終わりました' \"$_rc\"",
-            "read -r _ || true"]
+    lines = [f"cd {shlex.quote(str(cwd))} || exit 1"]
+    if banner:
+        lines.append(f"printf '%s\\n' {shlex.quote(banner)}")
+    return lines + [f"_AGENTRUN_IN_WINDOW=1 {command}",
+                    "_rc=$?",
+                    "printf '\\n\\033[1m%s（exit=%s）。Enter で窓を閉じます。\\033[0m' 'この窓のセッションは終わりました' \"$_rc\"",
+                    "read -r _ || true"]
 
 
 def open_session(run, cwd, name, argv):

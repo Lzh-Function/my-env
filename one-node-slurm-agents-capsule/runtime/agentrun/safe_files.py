@@ -14,6 +14,7 @@ Command line, for the bash parts of the launcher:
   safe_files.py append ROOT REL               stdin appended to ROOT/REL
   safe_files.py prepare-run RUN               after a session: live/ is a real folder again and
                                               the files the clean-up writes are not links
+  safe_files.py copy-goal RUN DEST            RUN/goal.yaml (a regular file, at most 1 MiB) -> DEST
 """
 
 from __future__ import annotations
@@ -157,13 +158,6 @@ def no_links(path, root) -> bool:
     return True
 
 
-def unlink_link(path) -> None:
-    """Remove path when it is a symbolic link (never what it points to)."""
-    path = Path(path)
-    if path.is_symlink():
-        path.unlink()
-
-
 def prepare_run(run) -> list:
     """After a session, before the clean-up writes: live/ and artifacts/ are real folders, and
     the files the clean-up writes are not links. Returns what was set aside or removed."""
@@ -192,6 +186,29 @@ def prepare_run(run) -> list:
     return changed
 
 
+GOAL_LIMIT = 1 << 20
+
+
+def copy_goal(run, dest) -> int:
+    """Copy RUN/goal.yaml, a regular file read without following links, to dest (a resume's new
+    run). RUN itself is resolved first. Returns the exit status: 1 when it cannot be copied."""
+    source = Path(run).resolve()
+    try:
+        data = read(source / "goal.yaml", source, GOAL_LIMIT)
+    except (OSError, ValueError) as error:
+        print("safe_files: {}".format(error), file=sys.stderr)
+        return 1
+    if len(data) > GOAL_LIMIT:
+        print("目標ファイルが大きすぎます（1 MiB まで）", file=sys.stderr)
+        return 1
+    try:
+        Path(dest).write_bytes(data)
+    except OSError as error:
+        print("safe_files: {}".format(error), file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="action", required=True)
@@ -201,7 +218,12 @@ def main(argv) -> int:
         command.add_argument("rel")
         command.add_argument("--mode", default="600")
     sub.add_parser("prepare-run").add_argument("run", type=Path)
+    command = sub.add_parser("copy-goal")
+    command.add_argument("run", type=Path)
+    command.add_argument("dest", type=Path)
     options = parser.parse_args(argv)
+    if options.action == "copy-goal":
+        return copy_goal(options.run, options.dest)
     if options.action == "prepare-run":
         for line in prepare_run(options.run):
             print(f"実行フォルダの中のシンボリックリンクを片付けました: {line}", file=sys.stderr)

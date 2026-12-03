@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from .chat import AGENTS, Group, groups_in
+from .chat import AGENTS, ROUNDS_MAX, Group, groups_in
 
 HELP = """入力欄の使い方
   ふつうの文       発言する（行末に \\ を付けると次の行に続けて書ける）
@@ -20,6 +20,12 @@ HELP = """入力欄の使い方
   /rejoin MODEL    休ませたモデル（利用枠の上限、ログイン切れ、2 回続けて返事なし）を戻す
   /budget MODEL N  1 回の話し合いでそのモデルが話す回数の上限（off でなくす。代表には効かない）
   /quota [N|off]   codex の利用枠を表示する。N を付けると、N% に達したら codex を休ませる
+  /blind on|off    最初の回は、全員が互いの答えを見ずに同時に答える
+  /propose 質問    全員が互いを見ずに案を出し、名前を伏せて A・B・C で並べる（/pick A で選ぶと名前を明かす）
+  /fuse MODE       代表のまとめ方: merge（統合）・compare（比較表）・checklist（選択肢）。now を付けると今の話を締め直す
+  /whisper M 文    そのモデルの次の番にだけ渡す（ほかのモデルには見せない）
+  /devil MODEL     そのモデルを反対役にする（off でやめる）
+  /role MODEL 役割 そのモデルの役割を決める（off でなくす）
   /help            この説明
 窓の切り替えは Ctrl-b n / Ctrl-b w、tmux から抜けるのは Ctrl-b d です。"""
 
@@ -54,8 +60,8 @@ def summary(group: Group) -> str:
     except ValueError as error:
         return f"{group.name}  （読めません: {error}）"
     entries = group.entries()
-    said = [e for e in entries if e["kind"] not in ("note", "missing")]
-    first = next((e["text"] for e in entries if e["who"] == "user"), "")
+    said = [e for e in entries if e["kind"] not in ("note", "missing", "memo")]
+    first = next((e["text"] for e in entries if e["who"] == "user" and e["kind"] == "say"), "")
     members = "・".join(m + ("（代表）" if m == state.get("lead") else "") for m in settings["members"])
     running = "動いている" if group.moderated() else "止まっている"
     head = first.splitlines()[0][:40] if first else "（発言なし）"
@@ -63,16 +69,14 @@ def summary(group: Group) -> str:
 
 
 def show(group: Group, follow: bool) -> int:
-    from .moderator import show as render
+    from .render import new_lines
 
     color = sys.stdout.isatty()
-    lead = group.state().get("lead", "")
     printed = 0
     while True:
-        for entry in group.entries():
-            if entry["n"] > printed:
-                print(render(entry, lead, color), flush=True)
-                printed = entry["n"]
+        for line, number in new_lines(group, printed, color):
+            print(line, flush=True)
+            printed = number
         if not follow:
             return 0
         time.sleep(1)
@@ -131,7 +135,7 @@ def menu() -> int:
         if index < 0:
             return 0
         answer = input("モデル同士の周回の上限 [5]: ").strip() or "5"
-        if not answer.isdigit() or not 1 <= int(answer) <= 20:
+        if not answer.isdigit() or not 1 <= int(answer) <= ROUNDS_MAX:
             raise ValueError("周回の上限は 1〜20 の数で指定してください")
         return launch.start(list(AGENTS), AGENTS[index], int(answer), "", "", False, True)
     groups = all_groups()
@@ -204,7 +208,7 @@ def main(argv: list[str]) -> int:
         members = parse_members(options.members)
         if options.lead not in members:
             raise ValueError(f"代表 {options.lead} が --members に入っていません")
-        if not 1 <= options.rounds <= 20:
+        if not 1 <= options.rounds <= ROUNDS_MAX:
             raise ValueError("--rounds は 1〜20 にしてください")
         return launch.start(members, options.lead, options.rounds, options.overlap, options.partition,
                             options.yes, not options.no_attach)

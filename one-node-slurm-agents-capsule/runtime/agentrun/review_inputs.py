@@ -31,9 +31,13 @@ def server(directory):
         raise ValueError("Review input root is not a directory")
     mcp = FastMCP("capsule-input", log_level="WARNING")
 
+    def relative(path, message="Use a relative snapshot path, not an original workspace path"):
+        """Refuse a path that could leave the input root, before any file is touched."""
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError(message)
+
     def paths(prefix):
-        if Path(prefix).is_absolute() or ".." in Path(prefix).parts:
-            raise ValueError("Use paths relative to the review input directory")
+        relative(prefix, "Use paths relative to the review input directory")
         base = safe_file(root / prefix, (root,))
         result = []
         for path in sorted(base.rglob("*") if base.is_dir() else [base]):
@@ -68,10 +72,7 @@ def server(directory):
     @mcp.tool(annotations=READ_ONLY)
     def read_file(path: str, start_line: int = 1, max_lines: int = 200) -> dict:
         """Read UTF-8 evidence, manifest.json or diff.patch with line numbers; paginate large files."""
-        if Path(path).is_absolute() or ".." in Path(path).parts:
-            raise ValueError(
-                "Use a relative snapshot path, not an original workspace path"
-            )
+        relative(path)
         if start_line < 1 or not 1 <= max_lines <= 2000:
             raise ValueError(
                 "start_line must be positive; max_lines must be between 1 and 2000"
@@ -101,8 +102,7 @@ def server(directory):
     @mcp.tool(annotations=READ_ONLY)
     def view_image(path: str) -> Image:
         """View a captured PNG, JPEG, GIF or WebP image (figures, plots) listed in binary_files."""
-        if Path(path).is_absolute() or ".." in Path(path).parts:
-            raise ValueError("Use a relative snapshot path, not an original workspace path")
+        relative(path)
         content = read_snapshot_file(root / path, (root,))
         if len(content) > MAX_IMAGE:
             raise ValueError("Image is larger than 20 MiB; ask for a smaller export")
@@ -115,8 +115,7 @@ def server(directory):
 
     def pdf(path, page, tool, *args):
         """Run a Poppler tool on a private copy of one captured PDF page."""
-        if Path(path).is_absolute() or ".." in Path(path).parts:
-            raise ValueError("Use a relative snapshot path, not an original workspace path")
+        relative(path)
         if page < 1:
             raise ValueError("page must be positive")
         if any(shutil.which(name) is None for name in (tool, "pdfinfo")):

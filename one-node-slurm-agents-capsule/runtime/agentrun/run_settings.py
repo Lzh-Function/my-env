@@ -179,7 +179,7 @@ def legacy(run):
             if not line.startswith("#SBATCH "):
                 continue
             for word in shlex.split(line[len("#SBATCH ") :]):
-                key, _, value = (word.removeprefix("--")).partition("=")
+                key, _, value = (word[2:] if word.startswith("--") else word).partition("=")  # 3.7: no removeprefix
                 if key in names:
                     options[names[key]] = value
                 elif key == "gres" and re.fullmatch(r"gpu:\d+", value):
@@ -455,6 +455,30 @@ def restore(source, destination):
     atomic(destination / "container_config" / path.name, data, destination)
 
 
+def container_config(directory, agent, overseer):
+    """The rest of a new run's container_config (generate_container_config): an overseer's guards
+    and the cross-review MCP server for each agent's CLI."""
+    directory = Path(directory)
+    if agent == "claude" and overseer:
+        # An overseer (a group chat's models are overseers) reads every project's records: it may not
+        # reach other sessions through Claude's own cross-session messaging. Sending and listing are
+        # denied (a resume keeps current deny rules), and a message beyond this machine asks first.
+        settings = json.loads((directory / "settings.json").read_text())
+        permissions = settings.setdefault("permissions", {})
+        deny = permissions.setdefault("deny", [])
+        deny += [name for name in ("SendMessage", "ListAgents") if name not in deny]
+        settings["isolatePeerMachines"] = True
+        (directory / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
+    server = {"command": "/opt/agentrun/agent-review", "args": ["mcp"]}
+    (directory / "review-mcp.json").write_text(json.dumps({"mcpServers": {"cross-review": server}}) + "\n")
+    if agent == "antigravity":
+        # agy reads MCP servers only from ~/.gemini/config/mcp_config.json.
+        (directory / "mcp_config.json").write_text(json.dumps({"mcpServers": {"cross-review": server}}, indent=2) + "\n")
+    if agent == "codex":
+        with (directory / "config.toml").open("a") as stream:
+            stream.write('\n[mcp_servers.cross-review]\ncommand = "/opt/agentrun/agent-review"\nargs = ["mcp"]\nstartup_timeout_sec = 120\ntool_timeout_sec = 900\n')
+
+
 def nul(values):
     for value in values:
         if "\0" in value:
@@ -559,6 +583,11 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["container-config"]:
+        # container-config DIR AGENT OVERSEER(1/0), from generate_container_config. Outside the
+        # handler below: a failure ends with Python's own message and exit status 1, as always.
+        container_config(sys.argv[2], sys.argv[3], sys.argv[4] == "1")
+        raise SystemExit(0)
     try:
         main()
     except (OSError, ValueError, KeyError, TypeError) as error:

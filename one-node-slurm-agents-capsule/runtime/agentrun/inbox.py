@@ -23,10 +23,11 @@ import secrets
 import sys
 import time
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 
 import safe_files
+from obsidian_note import zone  # imported here, not when used: the hooks take this folder off sys.path again
 
 TEXT_LIMIT = 4000
 TEXT_LIMITS = {"group": 16000}  # a group chat turn carries what the other models said
@@ -208,15 +209,6 @@ def take(live: Path, via: str) -> list[dict]:
             pass
         taken.append(message)
     return taken
-
-
-def zone():
-    try:
-        from zoneinfo import ZoneInfo
-
-        return ZoneInfo(os.environ.get("AGENTRUN_TIMEZONE") or "Asia/Tokyo")
-    except Exception:  # noqa: BLE001 - no tz database: use Japan time
-        return timezone(timedelta(hours=9))
 
 
 def stamp(seconds: float) -> str:
@@ -515,6 +507,10 @@ def wait_replies(sent: list[tuple[str, Path, str]], seconds: float) -> int:
             continue
         except ValueError as error:
             print(f"\n== {label} ==\n（返答を読めません: {error}）")
+            failed += 1
+            continue
+        except overseer.TurnFailed as error:
+            print(f"\n== {label} ==\n（エラーで終わったので、返答はありません: {error.error}）")
             failed += 1
             continue
         print(f"\n== {label} ==\n{reply or '（返答の本文がありません）'}")

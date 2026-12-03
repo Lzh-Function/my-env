@@ -16,7 +16,7 @@ from pathlib import Path
 
 from review import Reviews
 from review_snapshot import atomic_json, git, text
-from agent_cli import CREDENTIALS, PROVIDERS
+from agent_cli import PROVIDERS, has_credentials
 from run_settings import REVIEW_ENV
 
 
@@ -179,17 +179,7 @@ def main():
     atomic_json(run / "reviews/worker-start.json", baseline)
     atomic_json(
         run / "reviews/auth-readiness.json",
-        {
-            "codex": (Path.home() / ".codex/auth.json").is_file()
-            or bool(env.get("OPENAI_API_KEY") or env.get("CODEX_API_KEY")),
-            "claude": (Path.home() / ".claude/.credentials.json").is_file()
-            or bool(
-                env.get("ANTHROPIC_API_KEY")
-                or env.get("ANTHROPIC_AUTH_TOKEN")
-                or env.get("CLAUDE_CODE_OAUTH_TOKEN")
-            ),
-            "antigravity": (Path.home() / CREDENTIALS["antigravity"][0]).is_file(),
-        },
+        {provider: has_credentials(Path.home(), provider, env) for provider in PROVIDERS},
     )
     session = json.loads((run / "session.json").read_text())
     config = {

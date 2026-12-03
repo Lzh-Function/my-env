@@ -17,11 +17,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import chat
-from .chat import Group, write_text
-from .moderator import agentrun_modules
+from .asker import agentrun_module, agentrun_modules  # noqa: F401 - agentrun_modules was importable from here
+from .chat import Group, create_new, write_text
 
 HERE = Path(__file__).resolve().parent.parent
 TOOL = HERE / "bin/agentgroup"
@@ -39,10 +40,7 @@ def launcher() -> str:
 
 
 def shared_folder() -> Path:
-    agentrun_modules()
-    import overseer  # agentrun's, on sys.path now
-
-    shared = overseer.shared_dir()
+    shared = agentrun_module("overseer").shared_dir()
     if shared is None:
         raise ValueError("グループチャットには共有フォルダが必要です。agentrun shared set DIR で設定してください"
                          "（parent と計算ノードから同じパスで見えるフォルダ）")
@@ -137,10 +135,7 @@ def warn_legacy_scripts() -> None:
 
 
 def overseer_runs(shared: Path) -> Path:
-    agentrun_modules()
-    import overseer
-
-    return overseer.workspace(shared) / ".agent-runs"
+    return agentrun_module("overseer").workspace(shared) / ".agent-runs"
 
 
 def is_overseer_run(run: Path, shared: Path) -> bool:
@@ -161,16 +156,7 @@ def move_legacy(group: Group) -> Group:
     settings = group.settings()  # checks the members
     state = group.state()  # normalised
     shared = shared_folder()
-    parent = groups_parent()
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target = parent / group.name
-    number = 1
-    while target.exists():
-        number += 1
-        target = parent / f"{group.name}-{number}"
-    target.mkdir(mode=0o700)
-    for sub in ("said", "members", "windows"):
-        (target / sub).mkdir(mode=0o700)
+    target = chat.new_group_folder(groups_parent(), group.name)
     moved = Group(target)
     kept = {k: settings[k] for k in ("version", "members", "created_at") if k in settings}
     chat.write_json(target / "group.json", kept)
@@ -178,7 +164,7 @@ def move_legacy(group: Group) -> Group:
     record = group.record
     entries = group.entries() if record.is_file() and not record.is_symlink() else []
     entries = [e for e in entries if e.get("who") in (*chat.AGENTS, "user", "moderator")
-               and e.get("kind") in chat.KINDS and isinstance(e.get("text"), str)
+               and e.get("kind") in chat.KINDS[:4] and isinstance(e.get("text"), str)  # the kinds v1.0.0 wrote
                and isinstance(e.get("at"), (int, float))]
     write_text(target / "chat.jsonl", "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
     # A line of the old record that no talk took up is not answered on its own after the move: anyone
@@ -216,10 +202,7 @@ def move_legacy(group: Group) -> Group:
 
 
 def hold_module():
-    agentrun_modules()
-    import hold
-
-    return hold
+    return agentrun_module("hold")
 
 
 # ---------------------------------------------------------------------------
@@ -264,17 +247,6 @@ def environment_lines(extra: dict) -> list[str]:
     values = {k: v for k, v in os.environ.items() if k not in LOCAL_ENV and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)}
     values.update(extra)
     return [f"export {key}={shlex.quote(value)}" for key, value in sorted(values.items())]
-
-
-def create_new(path: Path, text: str, mode: int) -> None:
-    """Write a file that did not exist (whatever was at the name, link or file, is removed first)."""
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(text)
 
 
 def script(group: Group, name: str, body: list[str], after: str) -> Path:
@@ -408,13 +380,19 @@ def start(members: list[str], lead: str, rounds: int, overlap: str, partition: s
     return attach(name, attach_now)
 
 
+def _live_id(run: Path, name: str) -> str | None:
+    """The Slurm id the run's session wrote in live/slurm_NAME_id.txt (job or step); None when unread."""
+    try:
+        return (run / f"live/slurm_{name}_id.txt").read_text().strip()
+    except OSError:
+        return None
+
+
 def step_of(run: Path, job: str = "") -> str:
     """JOB.STEP of a run's session, or "" while it is not known. The session can write these files
     (its live/ folder), so with JOB given only a step of that job (the group's) is taken."""
-    try:
-        found = (run / "live/slurm_job_id.txt").read_text().strip()
-        step = (run / "live/slurm_step_id.txt").read_text().strip()
-    except OSError:
+    found, step = _live_id(run, "job"), _live_id(run, "step")
+    if found is None or step is None:
         return ""
     if job and found != job:
         return ""
@@ -423,10 +401,7 @@ def step_of(run: Path, job: str = "") -> str:
 
 def other_job(run: Path, job: str) -> bool:
     """The run says it runs in a job other than the group's (its live/ is the session's to write)."""
-    try:
-        found = (run / "live/slurm_job_id.txt").read_text().strip()
-    except OSError:
-        return False
+    found = _live_id(run, "job")
     return bool(found) and found != job
 
 
@@ -466,10 +441,8 @@ def session_step_name(run: Path) -> str:
 
 def step_gone(run: Path) -> bool:
     """The run's Slurm step has ended, even if its launcher never cleaned up (its terminal was closed)."""
-    try:
-        job = (run / "live/slurm_job_id.txt").read_text().strip()
-        step = (run / "live/slurm_step_id.txt").read_text().strip()
-    except OSError:
+    job, step = _live_id(run, "job"), _live_id(run, "step")
+    if job is None or step is None:
         return False
     if not (job.isdigit() and step.isdigit()) or not shutil.which("squeue"):
         return False
@@ -525,8 +498,6 @@ def stop_moderator(group: Group, moderator: str) -> None:
     """End the moderator before the sessions: stopped while it waits for a model, it leaves the talk
     active (to be summed up on resume). Ending a session first would make the moderator mark that
     model absent, run the talk to its end with nobody left, and mark the question answered."""
-    import time
-
     if not group.moderated():
         return
     if not moderator:
@@ -550,8 +521,6 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
     ends and each launcher cleans up in its window), then close the tmux session. What a session's
     live/ says about its step is checked with Slurm (the step's job and name) before anything is
     cancelled: the session can write those files."""
-    import time
-
     from common_util import live
 
     hold = hold_module()

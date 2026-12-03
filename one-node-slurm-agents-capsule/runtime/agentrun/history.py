@@ -19,6 +19,11 @@ from common_util import slurm_env, slurm_query
 from history_export import archive_key, atomic_text, export_run, history_root, json_text
 
 
+# Slurm job states after which the job will not run again.
+TERMINAL_STATES = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
+                   "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED"}
+
+
 def archive(run):
     data = sessions.manifest(run)
     return export_run(run, data, sessions.state_dir(run, data))
@@ -54,22 +59,24 @@ def query_active(job_ref):
             if cluster:
                 accounting += ["--clusters", cluster]
             result2 = slurm_query(accounting, env=env)
-            terminal = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
-                        "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED"}
             if result2.returncode == 0:
                 for line in result2.stdout.splitlines():
                     fields = line.split("|")
-                    if len(fields) >= 2 and fields[0] == job and fields[1].strip() and fields[1].split()[0].rstrip("+") in terminal:
+                    if len(fields) >= 2 and fields[0] == job and fields[1].strip() and fields[1].split()[0].rstrip("+") in TERMINAL_STATES:
                         return False
         raise RuntimeError("squeue failed; job completion has not been established")
     lines = result.stdout.strip().splitlines()
-    completed = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
-                 "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED"}
     # --states=all keeps suspended jobs visible. Retained terminal records do
     # not require waiting for MinJobAge or a working accounting database.
     return any(not (line.split("|", 1)[0] == job and "|" in line
-                    and line.split("|", 1)[1].strip().rstrip("+") in completed)
+                    and line.split("|", 1)[1].strip().rstrip("+") in TERMINAL_STATES)
                for line in lines)
+
+
+def record_failure(run, error):
+    """Mark the run's conversation export as failed (live/history_export.json)."""
+    atomic_text(run / "live/history_export.json", json_text({
+        "status": "failed", "archive_host": socket.gethostname(), "error": error}) + "\n")
 
 
 def watch(parent, run_id, poll_interval=5):
@@ -109,8 +116,7 @@ def watch(parent, run_id, poll_interval=5):
         except Exception as error:
             info.update(status="failed", error=str(error))
             atomic_text(control, json_text(info) + "\n")
-            atomic_text(run / "live/history_export.json", json_text({
-                "status": "failed", "archive_host": socket.gethostname(), "error": str(error)}) + "\n")
+            record_failure(run, str(error))
             raise
         info.pop("error", None)
         info.update(status="archived", archive=status)
@@ -204,9 +210,7 @@ def main():
     os.umask(0o077)
     path = args.path.resolve()
     if args.action == "failure":
-        atomic_text(path / "live/history_export.json", json_text({
-            "status": "failed", "archive_host": socket.gethostname(),
-            "error": args.run_id or "Conversation export failed"}) + "\n")
+        record_failure(path, args.run_id or "Conversation export failed")
     elif args.action == "watch":
         if not args.run_id:
             raise ValueError("watch requires the original run ID")
@@ -232,8 +236,7 @@ def main():
         try:
             print(json_text(archive(path)))
         except Exception as error:
-            atomic_text(path / "live/history_export.json", json_text({
-                "status": "failed", "archive_host": socket.gethostname(), "error": str(error)}) + "\n")
+            record_failure(path, str(error))
             raise
 
 

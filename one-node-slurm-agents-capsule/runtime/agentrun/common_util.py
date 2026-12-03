@@ -14,6 +14,8 @@ import subprocess
 import tempfile
 
 JOB_ID = re.compile(r"[0-9]+")
+# The Slurm job name of a hold job (agentrun hold start).
+HOLD_JOB_NAME = "agentrun-hold"
 
 
 def slurm_query(args, *, env=None, timeout=20):

@@ -15,12 +15,13 @@ import stat
 import tempfile
 
 import safe_files
-from sessions import AGY_REQUEST
+from obsidian_note import COMPACTED, EMPTY
+from sessions import AGY_REQUEST, NATIVE_ID
 
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 PROVIDERS = ("codex", "claude", "antigravity")
-RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+RUN_ID = NATIVE_ID
 SECTION_HEAD = re.compile(r"^## (?:Session: |Review: |Archive notes$)", re.MULTILINE)
 SESSION_ROLE = re.compile(r"## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)\n")
 AGY_LOGS = ".gemini/antigravity-cli/brain/*/.system_generated/logs"
@@ -177,10 +178,6 @@ def json_text(value):
     return json.dumps(value, ensure_ascii=False, indent=2)
 
 
-def within(path, root):
-    return path.resolve().is_relative_to(root.resolve())
-
-
 def inside(path, root):
     """Whether path lies under root by its name alone (.. collapsed, links not followed)."""
     path, root = os.path.normpath(path), os.path.normpath(root)
@@ -329,7 +326,7 @@ def codex_transcript(path, warnings, entries=None, root=None):
                 if isinstance(text, str) and text.strip():
                     parts.append(turn(entries, role, record.get("timestamp", ""), text))
         elif record.get("type") == "compacted":
-            parts.append("\n_Context compacted; original records above remain part of this archive._\n")
+            parts.append(f"\n{COMPACTED}\n")
     return metadata, "".join(parts)
 
 
@@ -479,15 +476,18 @@ def archive_lock(directory):
         yield
 
 
+def aware_time(stamp):
+    """An ISO message time as an aware datetime (a time without a zone is UTC); None if unreadable."""
+    try:
+        moment = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 def started(section):
     """The earliest message time in an archived session section (None if it has none)."""
-    moments = []
-    for stamp in TURN_STAMP.findall(section):
-        try:
-            moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        moments.append(moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc))
+    moments = [moment for moment in map(aware_time, TURN_STAMP.findall(section)) if moment is not None]
     return min(moments) if moments else None
 
 
@@ -599,7 +599,7 @@ def export_run(run, data, store):
             info["session_log"] = log
             atomic_text(target / "session_log.md", log_text)
         markdown = "# Conversation archive\n\n" + fence(json_text({k: v for k, v in info.items() if k not in ("transcripts", "session_log")}), "json")
-        markdown += "".join(parts) if parts else "\nNo persisted conversation records were found.\n"
+        markdown += "".join(parts) if parts else f"\n{EMPTY}\n"
         markdown = chronological(markdown)
         if warnings:
             markdown += "\n## Archive notes\n\n" + "".join(f"- {clean(w)}\n" for w in sorted(warnings))

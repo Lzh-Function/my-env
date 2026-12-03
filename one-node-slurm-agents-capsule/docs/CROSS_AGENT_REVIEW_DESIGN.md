@@ -278,7 +278,7 @@ MCP serverだけが切断した場合は共通runtimeを残してCLIからの再
 
 ## 実装とファイルの対応
 
-- `runtime/agentrun/agent_cli.py`がproviderごとの実行とprocess回収を担当し、`review.py`が状態・結果を管理する。`review_snapshot.py`が入力取得と再監査差分、`agent-review`と`review_mcp.py`が両方の入口、`review_launch.py`が作業agentとサービスの監督、`review_view.py`がホストでの対話表示（`agentrun reviews`）、`review_hook.py`がAntigravity監査担当の読み取り制限を担当する。schemaは`review.py`に定義し、実際に使ったものを発言ごとに保存する。
+- `runtime/agentrun/agent_cli.py`がproviderごとの実行とprocess回収を担当し、`review.py`が状態・結果を管理する。`review_snapshot.py`が入力取得と再監査差分、`agent-review`と`review_mcp.py`が両方の入口、`review_launch.py`が作業agentとサービスの監督、`review_view.py`がホストでの対話表示（`agentrun reviews`）、`review_hook.py`がAntigravity監査担当の読み取り制限を担当する。schemaは`review_schema.py`に定義し（`review.py`から再エクスポート）、実際に使ったものを発言ごとに保存する。
 - `common/skills/cross-review/SKILL.md`と`references/research.md`を共通skillとして搭載する。
 - `agentrun`、`sessions.py`、installerとの接続処理を拡張する。相手の準備状態、起動時点の情報、役割別directory、導入記録の分離、作業agentへのMCP登録、実行管理processの起動・終了を扱う。
 - 履歴の検出・書き出しを拡張し、監査会話と監査要約の対応を扱う。

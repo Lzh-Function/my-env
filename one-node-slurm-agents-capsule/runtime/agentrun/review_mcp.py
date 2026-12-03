@@ -17,6 +17,12 @@ loader.exec_module(client)
 mcp = FastMCP("cross-review", log_level="WARNING")
 
 
+def present(params, **optional):
+    """Add the optional parameters the caller gave (not None) to params, in order."""
+    params.update({key: value for key, value in optional.items() if value is not None})
+    return params
+
+
 @mcp.tool()
 def review_start(
     request_id: str,
@@ -51,10 +57,7 @@ def review_start(
     }
     if base:
         params["base"] = base
-    for key, value in (("reviewers", reviewers), ("models", models), ("efforts", efforts),
-                       ("model_source", model_source)):
-        if value is not None:
-            params[key] = value
+    present(params, reviewers=reviewers, models=models, efforts=efforts, model_source=model_source)
     return client.call("run", params)
 
 
@@ -81,11 +84,8 @@ def review_reply(
     message_id: str | None = None,
 ) -> dict:
     """Answer the pending questions. Minimal: message={"answers":[{"question_id":"q1","answer":"..."}]} (or answers=[...]). Optional: each answer's "evidence" (files from the snapshot; an original path or a path in the repository also works), "include" (extra original files to capture; files, not folders) and "questions" (your own questions). Answer every question ID exactly once. A rejected call changed nothing: fix it and call again."""
-    params = {"review_id": review_id, "request_id": request_id}
-    for key, value in (("message", message), ("reply_to", reply_to), ("answers", answers),
-                       ("include", include), ("questions", questions), ("message_id", message_id)):
-        if value is not None:
-            params[key] = value
+    params = present({"review_id": review_id, "request_id": request_id}, message=message, reply_to=reply_to,
+                     answers=answers, include=include, questions=questions, message_id=message_id)
     return client.call("reply", params)
 
 
@@ -107,12 +107,9 @@ def review_recheck(
     responses: Annotated[list | str | None, Field(description="The responses list, instead of response.")] = None,
 ) -> dict:
     """Start the next round after fixes/rebuttal, or ask the same reviewer about new work with a new brief/include. Respond once to each finding in this round's result (not earlier rounds'): {"responses":[{"finding_id":"f1","action":"fixed|disputed|deferred","reason":"..."}]}; "evidence" is optional. model/effort default to the previous round's choice. A rejected call changed nothing: fix it and call again."""
-    params = {"review_id": review_id, "request_id": request_id}
-    for key, value in (("response", response), ("responses", responses), ("brief", brief), ("base", base),
-                       ("include", include), ("exclude", exclude), ("model", model), ("effort", effort),
-                       ("model_source", model_source)):
-        if value is not None:
-            params[key] = value
+    params = present({"review_id": review_id, "request_id": request_id}, response=response, responses=responses,
+                     brief=brief, base=base, include=include, exclude=exclude, model=model, effort=effort,
+                     model_source=model_source)
     return client.call("recheck", params)
 
 
@@ -120,10 +117,8 @@ def review_recheck(
 def review_retry(review_id: str, request_id: str, model: str | None = None, effort: str | None = None,
                  model_source: str | None = None) -> dict:
     """Retry the same round after a failure that names recovery (invalid_model, authentication, rate_limit, timeout, provider errors); pass a model from review_models after invalid_model. Use a fresh request_id; the snapshot and pending reply are retained, so no new review_start is needed."""
-    params = {"review_id": review_id, "request_id": request_id}
-    for key, value in (("model", model), ("effort", effort), ("model_source", model_source)):
-        if value is not None:
-            params[key] = value
+    params = present({"review_id": review_id, "request_id": request_id}, model=model, effort=effort,
+                     model_source=model_source)
     return client.call("retry", params)
 
 

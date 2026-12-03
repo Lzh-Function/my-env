@@ -28,8 +28,29 @@ from review_snapshot import (
     current,
     digest,
     git,
+    input_roots,
     plan_supplement,
     write_supplement,
+)
+from review_schema import (  # noqa: F401 -- re-exported
+    ANSWER_SCHEMA,
+    DISPOSITION,
+    FINDING,
+    LINE_BREAKS,
+    MESSAGE_SCHEMA,
+    QUESTION,
+    RESPONSE_SCHEMA,
+    STRING,
+    STRINGS,
+    json_line,
+    json_value,
+    object_schema,
+    read_events,
+    recheck_response,
+    reply_defaults,
+    reply_message,
+    response_defaults,
+    validate,
 )
 
 TERMINAL = {"success", "failed", "cancelled", "timeout"}
@@ -52,9 +73,6 @@ RECOVERY = {
 # Files a worker includes in its replies to one round, all replies together (the snapshot itself is
 # bounded separately when it is captured).
 SUPPLEMENT_LIMIT = 32 * 1024 * 1024
-# Characters JSON leaves unescaped that line-splitting readers (str.splitlines, JavaScript) treat
-# as line ends; events.jsonl keeps one event per line for them too.
-LINE_BREAKS = {"\u2028": "\\u2028", "\u2029": "\\u2029", "\x85": "\\u0085"}
 MODEL_SOURCES = ("user", "agent")
 MODEL_CACHE_SECONDS = 600
 MODEL_NOTES = {
@@ -84,208 +102,18 @@ def check_model_selection(provider, selection, models):
         raise ProviderError("invalid_model", f"{model} does not support effort {effort}; supported: {supported}")
 
 
-def object_schema(properties):
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": list(properties),
-        "additionalProperties": False,
-    }
-
-
-STRING = {"type": "string"}
-STRINGS = {"type": "array", "items": STRING}
-FINDING = object_schema(
-    {
-        "finding_id": STRING,
-        "severity": {"type": "string", "enum": ["critical", "major", "minor", "nit"]},
-        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
-        "basis": {"type": "string", "enum": ["observed", "hypothesis"]},
-        "evidence_method": {
-            "type": "string",
-            "enum": ["static_source", "provided_log"],
-        },
-        "file": STRING,
-        "line": {"type": "integer", "minimum": 1},
-        "message": STRING,
-        "suggestion": STRING,
-        "evidence": STRINGS,
-    }
-)
-DISPOSITION = object_schema(
-    {
-        "finding_id": STRING,
-        "status": {
-            "type": "string",
-            "enum": ["resolved", "withdrawn", "unresolved", "insufficient_evidence"],
-        },
-        "reason": STRING,
-        "evidence": STRINGS,
-    }
-)
-QUESTION = object_schema(
-    {
-        "question_id": STRING,
-        "text": STRING,
-        "evidence": {
-            **STRINGS,
-            "description": "Exact snapshot-relative file paths only. For environment/access failures use [] and explain in text and limitations.",
-        },
-    }
-)
-MESSAGE_SCHEMA = object_schema(
-    {
-        "kind": {"type": "string", "enum": ["question", "review_result"]},
-        "target_id": STRING,
-        "summary": STRING,
-        "verdict": {
-            "type": "string",
-            "enum": ["none", "approve", "request_changes", "comment"],
-        },
-        "coverage": {"type": "string", "enum": ["complete", "incomplete"]},
-        "limitations": STRINGS,
-        "checked_scope": STRINGS,
-        "praise": STRINGS,
-        "questions": {"type": "array", "items": QUESTION},
-        "findings": {"type": "array", "items": FINDING},
-        "prior_dispositions": {"type": "array", "items": DISPOSITION},
-    }
-)
-ANSWER_SCHEMA = object_schema(
-    {
-        "answers": {
-            "type": "array",
-            "items": object_schema(
-                {"question_id": STRING, "answer": STRING, "evidence": STRINGS}
-            ),
-        },
-        "questions": STRINGS,
-        "include": STRINGS,
-    }
-)
-RESPONSE_SCHEMA = object_schema(
-    {
-        "responses": {
-            "type": "array",
-            "items": object_schema(
-                {
-                    "finding_id": STRING,
-                    "action": {
-                        "type": "string",
-                        "enum": ["fixed", "disputed", "deferred"],
-                    },
-                    "reason": STRING,
-                    "evidence": STRINGS,
-                }
-            ),
-        }
-    }
-)
-
-
-def validate(value, schema, location="message"):
-    """Check a wire value; each error names the exact place and what was expected there."""
-    types = {"object": dict, "array": list, "string": str, "integer": int}
-    if not isinstance(value, types[schema["type"]]) or isinstance(value, bool):
-        raise ValueError(f"{location}: expected {schema['type']}, got {type(value).__name__}")  # noqa: TRY004 -- invalid wire-schema values
-    if "enum" in schema and value not in schema["enum"]:
-        raise ValueError(f"{location}: {value!r} is not one of {', '.join(schema['enum'])}")
-    if schema["type"] == "object":
-        missing = [key for key in schema["required"] if key not in value]
-        unexpected = sorted(set(value) - set(schema["required"]))
-        if missing or unexpected:
-            parts = ([f"missing field(s) {', '.join(missing)}"] if missing else []) + (
-                [f"unknown field(s) {', '.join(unexpected)}"] if unexpected else [])
-            raise ValueError(f"{location}: {'; '.join(parts)} (fields: {', '.join(schema['required'])})")
-        for key, child in value.items():
-            validate(child, schema["properties"][key], location + "." + key)
-    elif schema["type"] == "array":
-        if len(value) > 1000:
-            raise ValueError(location + ": too many elements")
-        for index, child in enumerate(value):
-            validate(child, schema["items"], f"{location}[{index}]")
-    elif schema["type"] == "string" and len(value) > 100000:
-        raise ValueError(location + ": string too long")
-    elif schema["type"] == "integer" and value < schema.get("minimum", value):
-        raise ValueError(location + ": out of range")
-
-
-def reply_defaults(message):
-    """Only the answers are required in a worker reply; empty lists may be omitted."""
-    if not isinstance(message, dict):
-        return message
-    message = {"questions": [], "include": [], **message}
-    if isinstance(message.get("answers"), list):
-        message["answers"] = [{"evidence": [], **a} if isinstance(a, dict) else a for a in message["answers"]]
-    return message
-
-
-def response_defaults(response):
-    """A response to a finding may omit its evidence list."""
-    if isinstance(response, dict) and isinstance(response.get("responses"), list):
-        response = dict(response, responses=[{"evidence": [], **r} if isinstance(r, dict) else r
-                                             for r in response["responses"]])
-    return response
-
-
-def json_value(value):
-    """Agents sometimes send an object or a list as JSON text; read it as the value it spells."""
-    if isinstance(value, str) and value.strip()[:1] in ("{", "["):
-        try:
-            return json.loads(value)
-        except ValueError:
-            return value
-    return value
-
-
-def reply_message(params):
-    """The reply's message from the forms agents use: message={...}, message as JSON text, a bare
-    list of answers, or answers/include/questions passed next to it."""
-    message = json_value(params.pop("message", None))
-    if isinstance(message, list):
-        message = {"answers": message}
-    if message is None:
-        message = {}
-    if isinstance(message, dict):
-        for key in ("answers", "include", "questions"):
-            if key in params and key not in message:
-                message[key] = params.pop(key)
-            if key in message:
-                message[key] = json_value(message[key])
-    return message
-
-
-def recheck_response(params):
-    """The recheck's response: response={"responses": [...]}, the list itself, JSON text, or
-    responses=[...] next to it. No findings to answer needs no response at all."""
-    response = json_value(params.pop("response", None))
-    responses = json_value(params.pop("responses", None))
-    if isinstance(response, list):
-        response = {"responses": response}
-    if response is None:
-        response = {"responses": [] if responses is None else responses}
-    if isinstance(response, dict) and "responses" in response:
-        response["responses"] = json_value(response["responses"])
-    return response
-
-
 def load(path):
     return json.loads(Path(path).read_text())
 
 
-def json_line(value):
-    """One JSON document on one line, whatever its strings contain."""
-    line = json.dumps(value, ensure_ascii=False)
-    for character, escaped in LINE_BREAKS.items():
-        line = line.replace(character, escaped)
-    return line
+def reviewed_files(state):
+    """The round's reviewed files and included supplements, by snapshot path."""
+    return {e["path"]: e for e in state["manifest"]["files"] + state["supplements"] if e.get("path")}
 
 
-def read_events(path):
-    """events.jsonl records; only "\\n" ends a record (older files may hold U+2028 unescaped)."""
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
+def evidence_paths(state):
+    """The snapshot paths a reviewer may cite as evidence: reviewed files, context files and the diff."""
+    return set(reviewed_files(state)) | set(state.get("context_files", {})) | {"diff.patch"}
 
 
 class Reviews:
@@ -444,7 +272,7 @@ class Reviews:
         return value
 
     def check_inputs(self, state):
-        roots = (self.repo, self.run / "artifacts", self.run / "reviews")
+        roots = input_roots(self.repo, self.run)
         if not current(state["manifest"], roots) or not current({"files": state.get("supplements", [])}, roots):
             return False
         directory = self.input_dir(state)
@@ -1043,23 +871,22 @@ class Reviews:
         return peer
 
     def create_peer(self, provider):
-        if provider not in self.peers:
-            settings = self.reviewer_settings(provider)
-            self.peers[provider] = Reviewer(
-                provider,
-                Path(self.config["worker_home"]) / ".reviewer" / provider,
-                Path(self.config["reviewer_store"]) / provider,
-                self.run / "reviews/runtime" / provider,
-                self.config["worker_home"],
-                self.config["installer"],
-                self.config["cache"],
-                binary=self.config.get("reviewer_binary"),
-                model=settings.get("model"),
-                effort=settings.get("effort"),
-            )
+        """Create the reviewer for provider; peer() calls this under peer_lock only when none exists yet."""
+        settings = self.reviewer_settings(provider)
+        self.peers[provider] = Reviewer(
+            provider,
+            Path(self.config["worker_home"]) / ".reviewer" / provider,
+            Path(self.config["reviewer_store"]) / provider,
+            self.run / "reviews/runtime" / provider,
+            self.config["worker_home"],
+            self.config["installer"],
+            self.config["cache"],
+            binary=self.config.get("reviewer_binary"),
+            model=settings.get("model"),
+            effort=settings.get("effort"),
+        )
 
     def work(self, state, message, cancelled):
-        ident = state["review_id"]
         directory = self.round_dir(state)
         inputs = self.input_dir(state)
         peer = None
@@ -1102,7 +929,7 @@ class Reviews:
                 native = state["session_id"]
                 resumed = bool(native)
                 timeout = self.config["active_timeout"] or None
-                turn = directory / "turns" / ("turn-" + uuid.uuid4().hex)
+                turn = self._new_turn(directory)
                 if "started_at" not in state:
                     state["started_at"] = time.time()
                     self.persist(state)
@@ -1134,7 +961,7 @@ class Reviews:
                         state.update(session_id=None, continues=None)
                         prompt = self.prompt(state, message)
                     native = None
-                    turn = directory / "turns" / ("turn-" + uuid.uuid4().hex)
+                    turn = self._new_turn(directory)
                     result, native, elapsed = peer.turn(
                         inputs, prompt, MESSAGE_SCHEMA, turn, None, timeout, cancelled,
                         model=selection.get("model"), effort=selection.get("effort"),
@@ -1163,88 +990,103 @@ class Reviews:
                             "review, following every rule given before."
                         )
                         prompt = correction if native else prompt + "\n" + correction
-                        turn = directory / "turns" / ("turn-" + uuid.uuid4().hex)
+                        turn = self._new_turn(directory)
             with self.lock:
                 if state["status"] in TERMINAL:
                     return
-                if result["kind"] == "question":
-                    state.update(status="waiting_reply")
-                    event = self.event(state, "question", "reviewer", "worker", result)
-                    state["question"] = event
-                    self.persist(state)
-                else:
-                    state.update(
-                        status="success",
-                        result=result,
-                        coverage=result["coverage"],
-                        verdict=result["verdict"],
-                        question=None,
-                    )
-                    findings = dict(
-                        result,
-                        review_id=ident,
-                        review_thread_id=state["review_thread_id"],
-                        round=state["round"],
-                        provider=state["provider"],
-                        session_id=native,
-                        evidence_hash=digest(
-                            canonical(
-                                {
-                                    "target_id": state["target_id"],
-                                    "supplements": state["supplements"],
-                                    "context": state["context_files"],
-                                }
-                            )
-                        ),
-                        schema_version=1,
-                        provider_metadata=peer.last_metadata,
-                        model_selection=selection,
-                        model_used=state["model_used"],
-                        applicability=self.applicability(state),
-                    )
-                    atomic_json(directory / "review_findings.json", findings)
-                    (directory / "report.md").write_text(self.report(findings))
-                    state.update(
-                        findings_path=str(directory / "review_findings.json"),
-                        report_path=str(directory / "report.md"),
-                    )
-                    self.event(state, "review_result", "reviewer", "worker", findings)
+                self._record_outcome(state, result, native, peer, selection, directory)
         except Exception as error:  # noqa: BLE001 -- persist unexpected background failures for the caller
             with self.lock:
-                if state["status"] not in ("failed", "cancelled", "timeout"):
-                    status = (
-                        "timeout"
-                        if isinstance(error, TimeoutError)
-                        else "cancelled"
-                        if isinstance(error, InterruptedError)
-                        else "failed"
-                    )
-                    state.update(
-                        status=status, error=str(error), question=None, verdict=None
-                    )
-                    if attempted and peer:
-                        state["exit_code"] = peer.last_exit_code
-                        if peer.last_session_id:
-                            state["session_id"] = peer.last_session_id
-                    state["error_kind"] = getattr(
-                        error,
-                        "kind",
-                        status if status != "failed" else "invalid_output_or_input",
-                    )
-                    if state["error_kind"] in RECOVERY:
-                        state["recovery"] = {
-                            "retry_command": f"cd /workspace && agent-review retry {ident} --request-id retry-{uuid.uuid4().hex}",
-                            "message": RECOVERY[state["error_kind"]],
+                self._record_failure(state, error, peer, attempted)
+
+    def _new_turn(self, directory):
+        return directory / "turns" / ("turn-" + uuid.uuid4().hex)
+
+    def _record_outcome(self, state, result, native, peer, selection, directory):
+        """Record the reviewer's accepted message: a question waits for the worker, a result is written
+        out as review_findings.json and report.md. The caller holds self.lock."""
+        ident = state["review_id"]
+        if result["kind"] == "question":
+            state.update(status="waiting_reply")
+            event = self.event(state, "question", "reviewer", "worker", result)
+            state["question"] = event
+            self.persist(state)
+        else:
+            state.update(
+                status="success",
+                result=result,
+                coverage=result["coverage"],
+                verdict=result["verdict"],
+                question=None,
+            )
+            findings = dict(
+                result,
+                review_id=ident,
+                review_thread_id=state["review_thread_id"],
+                round=state["round"],
+                provider=state["provider"],
+                session_id=native,
+                evidence_hash=digest(
+                    canonical(
+                        {
+                            "target_id": state["target_id"],
+                            "supplements": state["supplements"],
+                            "context": state["context_files"],
                         }
-                    if state["error_kind"] == "invalid_model":
-                        cached = self.model_cache.get(state["provider"])
-                        state["recovery"] = {
-                            "available_models": [m["id"] for m in cached[1]["models"]] if cached else None,
-                            "list_command": f"cd /workspace && agent-review models --reviewers {state['provider']}",
-                            "retry_command": f"cd /workspace && agent-review retry {ident} --request-id retry-{uuid.uuid4().hex} --model MODEL",
-                            "message": "review_modelsで利用可能なモデルを確認し、review_retryでmodel（必要ならeffort）を指定して同じラウンドを再試行してください。",
-                        }
-                    self.event(state, status, payload={"error": str(error)})
+                    )
+                ),
+                schema_version=1,
+                provider_metadata=peer.last_metadata,
+                model_selection=selection,
+                model_used=state["model_used"],
+                applicability=self.applicability(state),
+            )
+            atomic_json(directory / "review_findings.json", findings)
+            (directory / "report.md").write_text(self.report(findings))
+            state.update(
+                findings_path=str(directory / "review_findings.json"),
+                report_path=str(directory / "report.md"),
+            )
+            self.event(state, "review_result", "reviewer", "worker", findings)
+
+    def _record_failure(self, state, error, peer, attempted):
+        """Record an unexpected failure of the round and how to recover from it. The caller holds
+        self.lock."""
+        ident = state["review_id"]
+        if state["status"] not in ("failed", "cancelled", "timeout"):
+            status = (
+                "timeout"
+                if isinstance(error, TimeoutError)
+                else "cancelled"
+                if isinstance(error, InterruptedError)
+                else "failed"
+            )
+            state.update(
+                status=status, error=str(error), question=None, verdict=None
+            )
+            if attempted and peer:
+                state["exit_code"] = peer.last_exit_code
+                if peer.last_session_id:
+                    state["session_id"] = peer.last_session_id
+            state["error_kind"] = getattr(
+                error,
+                "kind",
+                status if status != "failed" else "invalid_output_or_input",
+            )
+            if state["error_kind"] in RECOVERY:
+                state["recovery"] = {
+                    "retry_command": f"cd /workspace && agent-review retry {ident} --request-id retry-{uuid.uuid4().hex}",
+                    "message": RECOVERY[state["error_kind"]],
+                }
+            if state["error_kind"] == "invalid_model":
+                cached = self.model_cache.get(state["provider"])
+                state["recovery"] = {
+                    "available_models": [m["id"] for m in cached[1]["models"]] if cached else None,
+                    "list_command": f"cd /workspace && agent-review models --reviewers {state['provider']}",
+                    "retry_command": f"cd /workspace && agent-review retry {ident} --request-id retry-{uuid.uuid4().hex} --model MODEL",
+                    "message": "review_modelsで利用可能なモデルを確認し、review_retryでmodel（必要ならeffort）を指定して同じラウンドを再試行してください。",
+                }
+            self.event(state, status, payload={"error": str(error)})
 
     def resolve_base(self, base):
         """The commit to compare with, or None for a workspace without Git (or without a commit):
@@ -1425,8 +1267,7 @@ class Reviews:
         """Map common spellings of a listed path to that path; anything else still fails validation."""
         if not isinstance(result, dict):
             return  # validate_result reports malformed results.
-        allowed = ({e["path"] for e in state["manifest"]["files"] + state["supplements"] if e.get("path")}
-                   | set(state.get("context_files", {})) | {"diff.patch"})
+        allowed = evidence_paths(state)
         root = str(self.input_dir(state)).rstrip("/") + "/"
 
         def listed(path):
@@ -1460,15 +1301,11 @@ class Reviews:
             raise ValueError("Reviewer summary is empty")
         if result["target_id"] != state["target_id"]:
             raise ValueError("Reviewer returned a different target ID")
-        allowed = {
-            e["path"]: e
-            for e in state["manifest"]["files"] + state["supplements"]
-            if e.get("path")
-        }
-        evidence_paths = set(allowed) | set(state.get("context_files", {})) | {"diff.patch"}
+        allowed = reviewed_files(state)
+        evidence = evidence_paths(state)
         for key in ("findings", "questions", "prior_dispositions"):
             for index, item in enumerate(result[key]):
-                unknown = [p for p in item["evidence"] if p not in evidence_paths]
+                unknown = [p for p in item["evidence"] if p not in evidence]
                 if unknown:
                     raise ValueError(
                         f"{key}[{index}].evidence lists paths that are not in this snapshot: {json.dumps(unknown)}. "

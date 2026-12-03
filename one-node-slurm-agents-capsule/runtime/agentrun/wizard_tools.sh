@@ -346,6 +346,20 @@ wizard_run_template() {
 # Conversation history
 # ---------------------------------------------------------------------------
 
+# The folder to export the conversations to, with ~ expanded (the last one used is the default).
+# Returns wizard_path_input's status (10: back, 130: cancel).
+wizard_export_dir() {
+    local directory
+    directory="$(cat "$WIZARD_EXPORT_DIR_FILE" 2>/dev/null || true)"
+    directory="$(wizard_path_input '書き出し先のフォルダ（Obsidian の保管庫の中のフォルダなど）' "${directory:-$HOME/agent-history}")" || return $?
+    wizard_expand_tilde "$directory"
+}
+
+# Remembers DIR as the next export's default folder.
+wizard_remember_export_dir() {
+    mkdir -p "$(dirname "$WIZARD_EXPORT_DIR_FILE")" && printf '%s\n' "$1" > "$WIZARD_EXPORT_DIR_FILE"
+}
+
 wizard_history_schedule() {
     local state choice rc=0 directory at
     local add='登録する（登録済みなら置き換える）' off='解除する'
@@ -356,12 +370,10 @@ wizard_history_schedule() {
         wizard_exec '自動書き出しの解除' wizard_python history_schedule.py remove
         return
     fi
-    directory="$(cat "$WIZARD_EXPORT_DIR_FILE" 2>/dev/null || true)"
-    directory="$(wizard_path_input '書き出し先のフォルダ（Obsidian の保管庫の中のフォルダなど）' "${directory:-$HOME/agent-history}")" || return $?
-    directory="$(wizard_expand_tilde "$directory")"
+    directory="$(wizard_export_dir)" || return $?
     [ -n "$directory" ] || { wizard_banner 'フォルダを入力してください。'; return; }
     at="$(wizard_input '毎日の実行時刻（東京時間、時:分）' '04:00')" || return $?
-    mkdir -p "$(dirname "$WIZARD_EXPORT_DIR_FILE")" && printf '%s\n' "$directory" > "$WIZARD_EXPORT_DIR_FILE"
+    wizard_remember_export_dir "$directory"
     wizard_exec '自動書き出しの登録' wizard_python history_schedule.py install "$directory" --at "${at:-04:00}"
 }
 
@@ -392,14 +404,12 @@ wizard_history() {
             "$schedule") wizard_history_schedule || rc=$? ;;
             "$host") wizard_history_host || rc=$? ;;
             "$export")
-                directory="$(cat "$WIZARD_EXPORT_DIR_FILE" 2>/dev/null || true)"
-                directory="$(wizard_path_input '書き出し先のフォルダ（Obsidian の保管庫の中のフォルダなど）' "${directory:-$HOME/agent-history}")" || rc=$?
+                directory="$(wizard_export_dir)" || rc=$?
                 [ "$rc" -ne 10 ] || continue
                 [ "$rc" -eq 0 ] || return "$rc"
-                directory="$(wizard_expand_tilde "$directory")"
                 [ -n "$directory" ] || { wizard_banner 'フォルダを入力してください。' || return $?; continue; }
                 if wizard_confirm "$directory に、1 会話 1 ファイルで書き出します。2 回目以降は変わった会話だけ書き直し、このコマンドが書いていないファイルには触れません。書き出しますか？" 1; then
-                    mkdir -p "$(dirname "$WIZARD_EXPORT_DIR_FILE")" && printf '%s\n' "$directory" > "$WIZARD_EXPORT_DIR_FILE"
+                    wizard_remember_export_dir "$directory"
                     local live=()
                     if wizard_confirm '実行中のセッションも、今の時点の内容で保存してから書き出しますか？（終了時の保存で、あとから全文に置き換わります）' 1; then live=(--live)
                     else rc=$?; [ "$rc" -ne 10 ] || continue; [ "$rc" -eq 1 ] || return "$rc"; rc=0; fi

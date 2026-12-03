@@ -97,23 +97,28 @@ def text(value):
     return value.decode("utf-8", "backslashreplace")
 
 
+# Git without the repository's fsmonitor and hooks: the reviewed workspace must not run code here.
+GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+
+
+def input_roots(repo, run):
+    """The folders a review may read inputs from: the workspace and the run's artifacts and reviews."""
+    return (Path(repo), Path(run) / "artifacts", Path(run) / "reviews")
+
+
 def git(repo, *args, binary=False):
     result = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-C",
-            str(repo),
-            *args,
-        ],
+        [*GIT, "-C", str(repo), *args],
         capture_output=True,
         timeout=30,
         check=True,
     )
     return result.stdout if binary else result.stdout.decode("utf-8").strip()
+
+
+def tracked_status(repo):
+    """`git status` of the tracked files, as bytes."""
+    return git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", binary=True)
 
 
 def private(path):
@@ -196,7 +201,7 @@ def check_include(name, repo, run):
     path = Path(os.path.abspath(name if Path(name).is_absolute() else repo / name))
     if path.is_relative_to(repo) and private(path.relative_to(repo)):
         raise ValueError("Private/cache input cannot be included: " + str(path))
-    safe_file(path, (repo, run / "artifacts", run / "reviews"))
+    safe_file(path, input_roots(repo, run))
     if not path.is_file():
         raise ValueError("Included input is not an existing regular file: " + str(path))
     if path.stat().st_size > MAX_FILE:
@@ -214,9 +219,7 @@ def brief_file(value, repo, run):
         )
     path = Path(value) if Path(value).is_absolute() else Path(repo) / value
     try:
-        content = read_file(
-            path, (Path(repo), Path(run) / "artifacts", Path(run) / "reviews")
-        )
+        content = read_file(path, input_roots(repo, run))
     except (FileNotFoundError, NotADirectoryError) as error:
         raise ValueError(
             "brief must name an existing file; write the brief under /runs/artifacts first"
@@ -243,11 +246,7 @@ def bounded_patch(repo, selected, limit):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
             [
-                "git",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
+                *GIT,
                 "-C",
                 str(repo),
                 "--literal-pathspecs",
@@ -296,7 +295,7 @@ def capture(
         Path(run).resolve(),
         Path(destination),
     )
-    roots = (repo, run / "artifacts", run / "reviews")
+    roots = input_roots(repo, run)
     # Without Git (base None) only the brief and the included files are captured, with no patch.
     head = status = index_hash = None
     names, changed = set(), set()
@@ -320,7 +319,7 @@ def capture(
     if base is not None:
         base = git(repo, "rev-parse", "--verify", base + "^{commit}")
         head = git(repo, "rev-parse", "HEAD")
-        status = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", binary=True)
+        status = tracked_status(repo)
         index_hash = digest(git(repo, "ls-files", "--stage", "-z", binary=True))
         names = listed(git(repo, "ls-files", "-z", binary=True))
         changed = listed(git(repo, "diff", "--name-only", "-z", "--no-renames", base, binary=True))
@@ -444,9 +443,7 @@ def capture(
         and not private(Path(e["original"]).relative_to(repo))
     ]
     destination.mkdir(parents=True, exist_ok=True)
-    if base is not None and (head != git(repo, "rev-parse", "HEAD") or status != git(
-        repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", binary=True
-    )):
+    if base is not None and (head != git(repo, "rev-parse", "HEAD") or status != tracked_status(repo)):
         raise ValueError("Repository changed during snapshot capture")
     result = {
         "version": 1,
@@ -503,15 +500,7 @@ def current(manifest, roots):
         try:
             if (
                 git(manifest["repo"], "rev-parse", "HEAD") != manifest["head"]
-                or text(git(
-                    manifest["repo"],
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=no",
-                    binary=True,
-                ))
-                != manifest["status"]
+                or text(tracked_status(manifest["repo"])) != manifest["status"]
             ):
                 return False
             if (
@@ -545,7 +534,7 @@ def plan_supplement(paths, repo, run, destination):
     only after every other check has passed.
     """
     planned = []
-    roots = (repo, run / "artifacts", run / "reviews")
+    roots = input_roots(repo, run)
     for name in paths:
         path = Path(name) if Path(name).is_absolute() else repo / name
         if path.is_dir():
