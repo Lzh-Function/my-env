@@ -51,7 +51,7 @@
 | うまく動かない | `agentrun doctor` | [困ったとき](manual/troubleshooting.md) |
 | 新しく出たエラーの意味を知る | （「…は、準備したあとで書き換えられています」など） | [v1.0.1 から出るメッセージ](manual/troubleshooting.md#v101-から出るメッセージ) |
 | コンテナの中から見えるもの・変えられないものを知る | — | [コンテナの中から変えられないもの](manual/outputs.md#コンテナの中から変えられないもの) |
-| 古い版（de3ffe2）から入れ替える | `git pull --ff-only` | [de3ffe2 から v1.0.1 に入れ替える](UPGRADE_FROM_DE3FFE2.md) |
+| 古い版（de3ffe2）から入れ替える | `git pull --ff-only` | [de3ffe2 から v1.0.5 に入れ替える](UPGRADE_FROM_DE3FFE2.md) |
 | この版で変わったことを知る | — | [v1.0.5 のリリースノート](RELEASE_v1.0.5.md)・[v1.0.4](RELEASE_v1.0.4.md)・[v1.0.3](RELEASE_v1.0.3.md)・[v1.0.2](RELEASE_v1.0.2.md)・[v1.0.1](RELEASE_v1.0.1.md) |
 | コマンドとオプションを一覧で見る | `agentrun --help` | [コマンド一覧](manual/commands.md) |
 
@@ -76,5 +76,5 @@
 - [README](../README.md)：リポジトリの構成と概要
 - [HANDOVER.md](HANDOVER.md)：開発の引き継ぎ（開発する人向け）
 - [RELEASE_v1.0.1.md](RELEASE_v1.0.1.md)：v1.0.1 で直したこと、変わる動作、残る制約
-- [UPGRADE_FROM_DE3FFE2.md](UPGRADE_FROM_DE3FFE2.md)：de3ffe2 から v1.0.1 に入れ替える手順
+- [UPGRADE_FROM_DE3FFE2.md](UPGRADE_FROM_DE3FFE2.md)：de3ffe2 から v1.0.5 に入れ替える手順
 - 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)

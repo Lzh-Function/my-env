@@ -1,13 +1,18 @@
-# de3ffe2 から v1.0.1 に入れ替える
+# de3ffe2 から v1.0.5 に入れ替える
 
-ログインノードで動いている agentrun（コミット `de3ffe2`）を、v1.0.1 に入れ替える手順です。チェックアウトのフォルダはそのままで、中身だけを入れ替えます。
+ログインノードで動いている agentrun（コミット `de3ffe2`）を、最新の v1.0.5 に入れ替える手順です。チェックアウトのフォルダはそのままで、中身だけを入れ替えます。途中の版を順に入れる必要はなく、`git pull` 1 回で入れ替わります。
 
-- v1.0.1 で直したことと、変わる動作は [RELEASE_v1.0.1.md](RELEASE_v1.0.1.md) にあります。
-- v1.0.2 に入れ替えるときも、手順は同じです（`git checkout v1.0.2`）。v1.0.2 では、加えて対話セッションが既定で tmux の窓で動きます。今までどおり打った端末で動かすなら、入れ替えたあとに `agentrun tmux off` を 1 回実行します（[RELEASE_v1.0.2.md](RELEASE_v1.0.2.md)）。
-- v1.0.5 も、手順は同じです（`git checkout v1.0.5`。[RELEASE_v1.0.5.md](RELEASE_v1.0.5.md)）。
-- v1.0.4 も、手順は同じです（`git checkout v1.0.4`。[RELEASE_v1.0.4.md](RELEASE_v1.0.4.md)）。
-- v1.0.3 も、手順は同じです（`git checkout v1.0.3`）。v1.0.3 で変わるのはグループチャットと監督セッションの Claude の設定だけです（[RELEASE_v1.0.3.md](RELEASE_v1.0.3.md)）。
+- 入れ替えで入る変更は、各版のリリースノートにあります。
+
+  | 版 | 主な変更 |
+  | --- | --- |
+  | [v1.0.1](RELEASE_v1.0.1.md) | v1.0.0 の不具合の修正。コンテナから書ける場所のファイルを、ホストが信用しないようにした。この手順の確認の多くは、この版の変更のためのもの |
+  | [v1.0.2](RELEASE_v1.0.2.md) | 対話セッションが、既定で tmux の窓で動く（[3 の冒頭](#3-入れ替えた後の確認)） |
+  | [v1.0.3](RELEASE_v1.0.3.md)・[v1.0.4](RELEASE_v1.0.4.md) | グループチャットと監督セッションの改良 |
+  | [v1.0.5](RELEASE_v1.0.5.md) | 動いているセッションを一括で止め（`agentrun stop-all`）、あとで一括で再開する（`agentrun resume-all`） |
+
 - de3ffe2 から v1.0.0 までに増えた機能（監督セッション、伝言、グループチャット、拡張、`hold resume` など）も一緒に入ります。一覧は [HANDOVER.md の「最近の大きな変更」](HANDOVER.md#最近の大きな変更) にあります。
+- 途中の版（v1.0.1〜v1.0.4）にしたいときも、手順は同じです。2 で `git checkout v1.0.N` にします。
 - 下の例では、チェックアウトを `~/workspace/my-env`、agentrun のフォルダを `~/workspace/my-env/one-node-slurm-agents-capsule` としています。自分の場所に読み替えてください。
 
 ## 目次
@@ -47,6 +52,7 @@ squeue -u $USER -t PENDING,RUNNING,SUSPENDED,CONFIGURING,COMPLETING -o '%i %j %T
 squeue --steps -u $USER                                                              # 自分の step（--overlap で重ねたものも）
 ```
 
+- de3ffe2 には `agentrun stop-all` がないので、ここは手で確かめて止めます。v1.0.5 にしたあとは、次の入れ替えやクラスタの停止の前に `agentrun stop-all` で一括で止め、`agentrun resume-all` で一括で再開できます。
 - 名前で絞らずに、出たジョブと step をすべて見ます。agentrun で起動したものが 1 つもなければ次へ進みます。
 - 名前で見分けられるのは、確保ジョブ（`agentrun-hold`）と一括実行（`agentrun-assist-claude` など）だけです。de3ffe2 の対話セッションのジョブには名前を付けていないので、名前は `bash` になります。コマンドの欄（`%o`）も手がかりにして、agentrun の対話セッションが残っていないか確かめます。
 - agentrun のものが残っていれば、終わるのを待つか止めます。
@@ -54,7 +60,7 @@ squeue --steps -u $USER                                                         
 - 理由：
   - 動いているセッションの中身が途中から新しい版に替わり、終わるときの後片付け（会話の保存、認証の入った `home/` の削除）が新旧混ざって動きます。
   - 待ち行列のバッチは、古い起動スクリプトと新しい部品の組み合わせで始まります。
-  - de3ffe2 の確保ジョブは古いディスパッチャのまま動き続けます。v1.0.1 の守り（投入の署名）が効かず、中の対話セッションは `hold resume` の候補にも出ません。de3ffe2 で起動した対話の step には名前がないので、`hold cancel` でも止められません。
+  - de3ffe2 の確保ジョブは古いディスパッチャのまま動き続けます。v1.0.1 からの守り（投入の署名）が効かず、中の対話セッションは `hold resume` の候補にも出ません。de3ffe2 で起動した対話の step には名前がないので、`hold cancel` でも止められません。
   - de3ffe2 の `agentrun ps` は実行中のジョブしか見ないので、`squeue` で開始待ちも含めて確かめます。
   - ログインノードが落ちて残った対話セッションのジョブは、次の 1-3 の `pgrep` では見つかりません。ここで確かめます。
 
@@ -77,7 +83,7 @@ grep -l '"watching"' ~/.agentrun/history/jobs/*.json 2>/dev/null  # 何も出な
 
 ```bash
 agentrun history schedule                 # 今の設定（書き出し先と時刻）を控える
-crontab -l > ~/crontab.before-v1.0.1      # crontab の控え
+crontab -l > ~/crontab.before-upgrade     # crontab の控え
 agentrun history schedule --off           # 止める
 ```
 
@@ -86,9 +92,9 @@ agentrun history schedule --off           # 止める
 ### 1-5. 控えを取る
 
 ```bash
-cp -a ~/.agentrun ~/.agentrun.before-v1.0.1
-cp -a ~/workspace/my-env/one-node-slurm-agents-capsule/secrets ~/secrets.before-v1.0.1
-chmod 700 ~/.agentrun.before-v1.0.1 ~/secrets.before-v1.0.1
+cp -a ~/.agentrun ~/.agentrun.before-upgrade
+cp -a ~/workspace/my-env/one-node-slurm-agents-capsule/secrets ~/secrets.before-upgrade
+chmod 700 ~/.agentrun.before-upgrade ~/secrets.before-upgrade
 ```
 
 Obsidian への書き出し先のフォルダ（`.agentrun-export.json` を含む）も、丸ごと写しておきます。
@@ -104,8 +110,8 @@ sbatch -p <パーティション> -t 5 --wrap 'command -v python3; python3 -V'  
 
 - **3.7 以上**であること。監督セッションとグループチャットを使うなら **3.9 以上**です。
 - `python3` という名前のものが 3.7 以上である必要があります。`python3.9` などが別にあっても、セッションはそれを使いません。
-- `sha256sum`・`flock`・`timeout` の 3 つのパスが出ること。v1.0.1 は、起動スクリプトの照合（`run_checked.sh`）で、計算ノードの `sha256sum` を新しく使います。
-- 理由：v1.0.1 は、コンテナを起動する前に、計算ノードのホスト側の `python3` で run の置き場所を隠す準備（`run_views.py`）をします。古いと、どのセッションも「計算ノードの python3 が古いか見つからないので、起動しません」で止まります。de3ffe2 では、ここで `python3` をほとんど使っていませんでした。
+- `sha256sum`・`flock`・`timeout` の 3 つのパスが出ること。v1.0.1 からは、起動スクリプトの照合（`run_checked.sh`）で、計算ノードの `sha256sum` も使います。
+- 理由：v1.0.1 からは、コンテナを起動する前に、計算ノードのホスト側の `python3` で run の置き場所を隠す準備（`run_views.py`）をします。古いと、どのセッションも「計算ノードの python3 が古いか見つからないので、起動しません」で止まります。de3ffe2 では、ここで `python3` をほとんど使っていませんでした。
 - 足りないときは、計算ノードからも見える新しい `python3` が `PATH` の先頭に来るようにします（`~/.bashrc` に `module load …` や `export PATH=…` を書く）。`srun` も `sbatch` も、ふつうはログインノードの `PATH` を引き継ぎます。
 - `ls -d ~/.agentrun` が見つからないときは、計算ノードとホームを共有していません。そのときは「[残る制約](RELEASE_v1.0.1.md#残る制約)」の run の置き場所の項を読んでください。
 
@@ -116,23 +122,29 @@ ls -1 <リポジトリ>/.agent-runs | grep -vc '^\.'
 ```
 
 - いちばん多いリポジトリを、あとで起動の時間を測る対象として控えます。
-- 理由：v1.0.1 は起動のたびに、リポジトリの中の run ごとに 1 本の読み取り専用のマウントを足します。run が数百あると、起動が遅くなる心配があります（実機では未確認）。
+- 理由：v1.0.1 からは起動のたびに、リポジトリの中の run ごとに 1 本の読み取り専用のマウントを足します。run が数百あると、起動が遅くなる心配があります（実機では未確認）。
 
 ## 2. 入れ替える
 
 ```bash
 cd ~/workspace/my-env
-git pull --ff-only                           # main（= v1.0.1）にする
-git log -1 --oneline                         # v1.0.1 になったことを確かめる
+git pull --ff-only                           # main（= v1.0.5）にする
+git describe --tags                          # v1.0.5 と出ることを確かめる
 ```
 
-タグで指定したいときは `git fetch --tags && git checkout v1.0.1` でもかまいません（ブランチから外れた状態になるので、あとで `git checkout main` に戻します）。
+タグで指定したいときは `git fetch --tags && git checkout v1.0.5` でもかまいません（ブランチから外れた状態になるので、あとで `git checkout main` に戻します）。
 
-- **`install.sh` は要りません**。フォルダ名が同じなので、`~/.local/bin/agentrun` と Bash 補完のリンクはそのまま使えます。`install.sh` 自体も de3ffe2 から変わっていません（実行しても、同じリンクを張り直すだけです）。
-- **イメージの作り直しも要りません**。イメージの定義（`base-system.def`）は de3ffe2 から変わっていません。
+- **`install.sh` は要りません**。フォルダ名が同じなので、`~/.local/bin/agentrun` と Bash 補完のリンクはそのまま使えます。`install.sh` 自体も de3ffe2 から v1.0.5 まで変わっていません（実行しても、同じリンクを張り直すだけです）。
+- **イメージの作り直しも要りません**。イメージの定義（`base-system.def`）も de3ffe2 から v1.0.5 まで変わっていません。
 - このあとの作業は、新しく開いた端末で行います（古い版を読み込んだ端末を使わないため）。
 
 ## 3. 入れ替えた後の確認
+
+始める前に、対話セッションの開き方が変わったことを知っておいてください（v1.0.2 から）。
+
+- 対話セッション（`assist`・`resume`・`overseer`。wizard からの起動も同じ）は、既定で tmux のセッション `agentrun` の新しい窓で動きます。打った端末はその窓に移り、窓 0 にはログインノードのシェルが残ります。ssh が切れてもセッションは止まらず、`agentrun attach` で戻れます。
+- 今までどおり打った端末で動かしたいなら、ここで `agentrun tmux off` を 1 回実行します（`agentrun tmux on` で戻せます）。ログインノードに tmux がなければ、何もしなくても今までどおり端末で動きます。
+- 詳しくは [利用マニュアルの「tmux の窓で起動する」](manual/sessions.md#tmux) にあります。
 
 ### 3-1. 点検する
 
@@ -153,7 +165,7 @@ find <作業領域> -type d -name .agent-runs -prune -exec realpath {} \; | grep
 chmod 600 ~/.agentrun/runs-folders
 ```
 
-- 理由：v1.0.1 がコンテナから隠すのは、その run の置き場所、リポジトリ直下の `.agent-runs`、`~/.agentrun/runs-folders` に記録した置き場所です。記録は v1.0.1 で起動したときに増えるので、de3ffe2 がサブフォルダに作ったものは、そのままでは隠れません。そこには古い run の `home/`（認証の写しが残っていることがある）や `.sessions/` があります。
+- 理由：v1.0.1 から、コンテナから隠すようになったのは、その run の置き場所、リポジトリ直下の `.agent-runs`、`~/.agentrun/runs-folders` に記録した置き場所です。記録は新しい版で起動したときに増えるので、de3ffe2 がサブフォルダに作ったものは、そのままでは隠れません。そこには古い run の `home/`（認証の写しが残っていることがある）や `.sessions/` があります。
 - 「,」「:」を含むパスは記録できません（Apptainer に渡せないため）。そうした場所の `.agent-runs` は、名前を変えるか、そのリポジトリでセッションを使わないでください。
 
 ### 3-3. 起動計画を見る
@@ -234,7 +246,7 @@ agentrun hold start --partition <パーティション>
 agentrun assist --agent claude                   # 確保ジョブの中で対話セッションを 1 つ
 ```
 
-対話セッションは、その端末で前面に動き続けます。次のコマンドは、別の端末（tmux の別の窓など）で実行します。
+対話セッションは前面で動き続けるので、次のコマンドは別の場所で実行します。tmux の窓で起動したときは `agentrun` の窓 0（シェル）で、`agentrun tmux off` にしたときは別の端末で実行します。
 
 ```bash
 squeue --steps -u $USER -o '%i|%j'               # agentrun-<run 名> の step があること
@@ -246,7 +258,7 @@ agentrun hold status                             # 「受け付けられませ�
 
 確保ジョブのフォルダ（`hold status` に出ます）の `hold.out` に、「鍵が届いていません」「受け付けませんでした」が出ていないことも見ます。
 
-- 理由：v1.0.1 の確保ジョブは、一括実行の投入に署名します。署名を確かめる鍵は、`sbatch` の環境変数（なければ計算ノードから見えるホーム）でディスパッチャに届きます。サイトの設定で届かないと、確保ジョブの中の一括実行が始まりません（対話セッションは動きます）。
+- 理由：v1.0.1 からの確保ジョブは、一括実行の投入に署名します。署名を確かめる鍵は、`sbatch` の環境変数（なければ計算ノードから見えるホーム）でディスパッチャに届きます。サイトの設定で届かないと、確保ジョブの中の一括実行が始まりません（対話セッションは動きます）。
 
 ### 3-9. 前の会話を再開する
 
@@ -267,7 +279,7 @@ ls -d <リポジトリ>/.agent-runs/*/home 2>/dev/null
 ```
 
 - 終わった run に `home/` が残っていたら、`agentrun history RUN_ID` で会話を保存し直してから、その `home/` を消します。
-- 理由：de3ffe2 では、後片付けの前に止まった一括実行の `home/`（認証ファイルの写し）が残ることがありました。v1.0.1 はこれから止まるものは消しますが、前から残っているものは消しません。
+- 理由：de3ffe2 では、後片付けの前に止まった一括実行の `home/`（認証ファイルの写し）が残ることがありました。新しい版はこれから止まるものの `home/` は消しますが、前から残っているものは消しません。
 
 ## 4. 実機で確かめてほしいこと
 
@@ -286,35 +298,38 @@ ls -d <リポジトリ>/.agent-runs/*/home 2>/dev/null
 | 伝言のノートでの見え方 | 伝言を受けたセッションを保存して `export-md` し、ノートを見る | 伝言は「ユーザー」の発言として出る（既知）。それ以外の崩れがあれば知らせる |
 | 後片付け | 3-4・3-5 のあと、`scancel` で止めたセッションのあとにも、`<run>/home` と `<run>/.runs-view` が消えていること | `live/home_cleanup.log` を添えて知らせる |
 
-ほかに、確保ジョブの step から GPU が見えるかなど、前から残っている確認項目は [HANDOVER.md の「最初に確かめること」](HANDOVER.md#最初に確かめること) にあります。
+ほかに、確保ジョブの step から GPU が見えるか、tmux の窓での起動、一括で止める・再開する（`stop-all`・`resume-all`）など、残りの確認項目は [HANDOVER.md の「最初に確かめること」](HANDOVER.md#最初に確かめること) にあります。
 
 ## 5. 戻し方
 
-v1.0.1 で困ったときは、de3ffe2 に戻せます。
+新しい版で困ったときは、de3ffe2 に戻せます。
 
-1. **動いているものを止める**：1-2・1-3 と同じことを確かめます。とくに、v1.0.1 で作った確保ジョブは `agentrun hold stop` で解放し、待ち行列の一括実行も残さないでください。
-   - 理由：v1.0.1 の確保ジョブのスクリプトは `hold.py dispatch … --signed` を呼びますが、de3ffe2 の `hold.py` はこれを知らないので、待っていた確保ジョブは始まった瞬間に終わります。de3ffe2 からの投入は署名がないので、動いている v1.0.1 の確保ジョブは受け付けません。v1.0.1 で投入した一括実行は `run_checked.sh` を呼びますが、de3ffe2 にはこのファイルがありません。
+1. **動いているものを止める**：`agentrun stop-all` で、対話セッション・確保ジョブ・グループチャットをまとめて止められます。一括実行は止めないので、終わるのを待つか `scancel` します。そのあと 1-2・1-3 と同じことを確かめ、tmux のセッション `agentrun` と `agentrun-group`（2 つ目からは `agentrun-group-2` など）も閉じます。待ち行列の確保ジョブと一括実行も残さないでください。
+   - 理由：新しい版の確保ジョブのスクリプトは `hold.py dispatch … --signed` を呼びますが、de3ffe2 の `hold.py` はこれを知らないので、待っていた確保ジョブは始まった瞬間に終わります。de3ffe2 からの投入は署名がないので、動いている新しい版の確保ジョブは受け付けません。新しい版で投入した一括実行は `run_checked.sh` を呼びますが、de3ffe2 にはこのファイルがありません。
+   - de3ffe2 には `agentrun resume-all` がないので、`stop-all` で止めたセッションは、戻したあとは 1 つずつ `agentrun resume RUN_ID` で再開します。
 2. **自動の書き出しを止める**：`agentrun history schedule --off`。
 3. **戻す**：
 
    ```bash
    cd ~/workspace/my-env
-   git checkout de3ffe2      # もう一度 v1.0.1 にするときは git checkout main
+   git checkout de3ffe2      # もう一度新しい版にするときは git checkout main
    ```
 
    `install.sh` もイメージの作り直しも要りません（どちらも同じものです）。
 4. **自動の書き出しを戻す**：`agentrun history schedule <書き出し先> --at <時刻>`。
 
-`~/.agentrun` に v1.0.1（と v1.0.0）が作ったものは、消さずに残してかまいません。de3ffe2 はどれも読まないので、動きに影響しません。もう一度 v1.0.1 にするときに、そのまま使えます。
+`~/.agentrun` に新しい版が作ったものは、消さずに残してかまいません。de3ffe2 はどれも読まないので、動きに影響しません。もう一度新しい版にするときに、そのまま使えます。
 
-| v1.0.1・v1.0.0 が作るもの | 中身 |
+| 新しい版が作るもの | 中身 |
 | --- | --- |
-| `~/.agentrun/launch-digests` | 起動設定（`launch.json`）の SHA-256。v1.0.1 に戻ったとき、再開の確認を増やさずに済む |
+| `~/.agentrun/launch-digests` | 起動設定（`launch.json`）の SHA-256。新しい版に戻ったとき、再開の確認を増やさずに済む |
 | `~/.agentrun/runs-folders` | 使った run の置き場所 |
 | `~/.agentrun/auth-delivered/` | 起動時に渡した認証ファイルの SHA-256 |
 | `~/.agentrun/hold-keys/`、`hold-resume/`、`hold-folders.txt` | 確保ジョブの鍵、`hold resume` の作業場所、確保ジョブのフォルダの一覧 |
 | `~/.agentrun/shared.json`、`extensions.json` | 共有フォルダと拡張の登録（v1.0.0 から） |
+| `~/.agentrun/tmux.json`、`tmux-windows/` | tmux の窓で起動するかの設定と、窓の記録（v1.0.2 から） |
+| `~/.agentrun/stop-all/` | `stop-all` で止めたものの記録（v1.0.5 から） |
 
-v1.0.1 で作った run も、ふつうの run なら de3ffe2 で再開できます（`launch.json` の形は同じです）。監督セッション、拡張、グループチャットは de3ffe2 にない機能なので、それを使った run は同じようには続けられません。
+新しい版で作った run も、ふつうの run なら de3ffe2 で再開できます（`launch.json` の形は同じです）。監督セッション、拡張、グループチャットは de3ffe2 にない機能なので、それを使った run は同じようには続けられません。
 
 戻すと、v1.0.1 で直した問題（コンテナから `.agent-runs` が見える、など）も戻ります。戻している間は、信用できない文書やリポジトリをエージェントに読ませないでください。

@@ -307,7 +307,7 @@ agentrun dry-run assist --agent codex --partition <partition> --show-mounts
 
 `install.sh --apply` は、コマンドと Bash 補完のシンボリックリンクを登録し、未作成の秘密情報ファイルをテンプレートから用意します。`uninstall.sh --apply` は、コマンドと補完の登録を削除します。リポジトリ内の設定、秘密情報ファイル、`.agent-runs/` は削除しません。`~/.agentrun`（認証ストア、会話履歴、テンプレート、起動設定の記録 `launch-digests`、run の置き場所の記録 `runs-folders`、認証の受け渡しの記録 `auth-delivered/`、確保ジョブの鍵 `hold-keys/` など）も残ります。要らなければ手で消してください。
 
-古い版（de3ffe2 など）から入れ替えるときは、[de3ffe2 から v1.0.1 に入れ替える](../UPGRADE_FROM_DE3FFE2.md) を見てください。同じフォルダで入れ替えるなら、`install.sh` の実行は要りません。
+古い版（de3ffe2 など）から入れ替えるときは、[de3ffe2 から v1.0.5 に入れ替える](../UPGRADE_FROM_DE3FFE2.md) を見てください。同じフォルダで入れ替えるなら、`install.sh` の実行は要りません。
 
 ---
 

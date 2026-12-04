@@ -75,7 +75,7 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | [docs/RELEASE_v1.0.2.md](docs/RELEASE_v1.0.2.md) | v1.0.2 のリリースノート：tmux の窓で起動する、変わる動作、v1.0.1 からの入れ替え |
 | [docs/TMUX_WINDOWS_DESIGN.md](docs/TMUX_WINDOWS_DESIGN.md) | tmux の窓で起動するしくみの設計 |
 | [docs/RELEASE_v1.0.1.md](docs/RELEASE_v1.0.1.md) | v1.0.1 のリリースノート：直したこと、v1.0.0 から変わる動作、残る制約 |
-| [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) | de3ffe2 から v1.0.1 に入れ替える手順（前後の確認、戻し方） |
+| [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) | de3ffe2 から v1.0.5 に入れ替える手順（前後の確認、戻し方） |
 | [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計 |
 | [docs/SESSION_MESSAGES_DESIGN.md](docs/SESSION_MESSAGES_DESIGN.md) | セッションへの伝言と端末の中継の設計 |
 | [docs/GROUP_CHAT_DESIGN.md](docs/GROUP_CHAT_DESIGN.md) | グループチャットの設計 |
