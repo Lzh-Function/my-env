@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -75,6 +76,8 @@ def read_json(path: Path, default=None):
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
+    except RecursionError:  # nested too deep for the parser: not a file the code wrote
+        raise ValueError(f"{path} を読めません（入れ子が深すぎます）") from None
 
 
 def new_group_folder(parent: Path, name: str) -> Path:
@@ -335,6 +338,13 @@ def groups_in(*parents: Path) -> list[Group]:
             paths = list(parent.iterdir())
         except (FileNotFoundError, NotADirectoryError):
             continue
-        found += [(path.name, order, Group(path)) for path in paths
-                  if not path.name.startswith(".") and (path / "group.json").is_file()]
+        except OSError as error:  # e.g. overseer/groups/ made unreadable from a session: the other folder still counts
+            print(f"グループのフォルダ {parent} を読めなかったので飛ばしました: {error}", file=sys.stderr)
+            continue
+        for path in paths:
+            try:
+                if not path.name.startswith(".") and (path / "group.json").is_file():
+                    found.append((path.name, order, Group(path)))
+            except OSError:
+                continue
     return [group for _name, _order, group in sorted(found, key=lambda item: item[:2])]

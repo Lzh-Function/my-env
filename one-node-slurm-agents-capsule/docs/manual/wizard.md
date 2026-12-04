@@ -73,7 +73,8 @@ agentrun wizard --agent codex    # 起動用のオプションを付けると、
 | 認証 | 状態の確認、ログイン、取り込み、保存した認証の削除（確認あり） | `auth status`・`auth login`・`auth import`・`auth reset` |
 | 起動内容だけ確認する | 起動と同じ質問に答えたあと、何も起動せずにマウントやコマンドを表示します。結果を見てから「この設定で実際に起動する」「設定を変更する」「wizard を終了する」を選べます。会話の再開は対象外です | `dry-run --show-mounts` |
 | 環境の点検と設定 | 起動に必要なものの点検（エージェントを選択）、エージェント CLI の確認、設定ファイルの検証、テストジョブ（投入か準備のみかを選択）、フックとスキルの設定の同期（確認あり）、[共有フォルダ](overseer.md#overseer)の設定と解除 | `doctor`・`agents`・`validate`・`smoke-test`・`sync-claude`・`sync-codex`・`sync-antigravity`・`shared` |
-| tmux（メニューの最後） | `agentrun` の tmux に入る（wizard は終わり、端末が tmux に入ります）、今の設定と窓の一覧を見る、対話セッションを [tmux の窓で起動する](sessions.md#tmux)か、起動した端末でそのまま動かすかを切り替える | `attach`・`tmux status`・`tmux on`・`tmux off` |
+| tmux | `agentrun` の tmux に入る（wizard は終わり、端末が tmux に入ります）、今の設定と窓の一覧を見る、対話セッションを [tmux の窓で起動する](sessions.md#tmux)か、起動した端末でそのまま動かすかを切り替える | `attach`・`tmux status`・`tmux on`・`tmux off` |
+| 全部止める・全部再開する（メニューの最後） | 動いているセッションを全部記録して止める（止めるものの一覧を出して確認します）。記録したものを全部再開する（作り終えたら、tmux に入るか尋ねます。入ると wizard は終わります）。[全部止める・全部再開する](sessions.md#stop-all) | `stop-all`・`resume-all` |
 | スキル・拡張の追加と目標ファイル | フォルダか Git の URL からのスキル追加（入れる名前と上書きを選択）、今いるディレクトリへの `goal.yaml` の作成、[拡張](extending.md#拡張)の一覧・登録・解除 | `skill-install`・`init-goal`・`extension` |
 
 各機能が表示する結果（`doctor` の `[OK]` 行など）は、サブコマンドの出力そのものです。

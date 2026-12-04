@@ -10,6 +10,7 @@ windows' scripts run on the login node, and what `stop` cancels is read from it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -332,10 +333,50 @@ def session_alive(name: str) -> bool:
     return bool(name) and subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True).returncode == 0
 
 
+SESSION_MARK = "@agentrun_group"  # the tmux session option open_windows sets: which group it is
+
+
+def session_mark(group: Group) -> str:
+    """What open_windows marks the group's tmux session with: a digest of the group's folder (resolved).
+    A digest, as tmux shows option values escaped (and non-ASCII letters as _ in a C locale)."""
+    return hashlib.sha256(os.path.realpath(str(group.folder)).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def owns_session(group: Group, name: str) -> bool:
+    """NAME is a running tmux session whose windows run this group's scripts. group.json keeps the
+    name of the session the group last ran in, and session_name() gives a free name out again: once
+    that session is gone, another group's session may have the name.
+
+    open_windows marks the session it makes (SESSION_MARK); a session made by an earlier version has
+    no mark, and is known by the start commands of its panes (which tmux shows escaped: a folder
+    with $ or, in a C locale, non-ASCII letters is not found that way)."""
+    if not name or not shutil.which("tmux") or not session_alive(name):
+        return False
+    marked = subprocess.run(["tmux", "show-options", "-q", "-v", "-t", f"={name}:", SESSION_MARK],
+                            capture_output=True, text=True)
+    if marked.returncode == 0 and marked.stdout.strip():
+        return marked.stdout.strip() == session_mark(group)
+    result = subprocess.run(["tmux", "list-panes", "-s", "-t", f"={name}", "-F", "#{pane_start_command}"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        return False
+    # The windows were opened with the folder as the group had it then (the shared folder as given,
+    # or resolved): every spelling of this group's windows/ is looked for.
+    folders = {str(group.windows), os.path.realpath(str(group.windows))}
+    try:
+        for parent in group_parents():
+            if os.path.realpath(str(parent / group.name)) == os.path.realpath(str(group.folder)):
+                folders.add(str(parent / group.name / "windows"))
+    except (ValueError, ImportError, SystemExit):
+        pass
+    return any(f"{folder}/" in result.stdout for folder in folders)
+
+
 def open_windows(group: Group, job: str, resume: bool) -> str:
     name = session_name()
     chat = moderator_script(group, job)
     tmux("new-session", "-d", "-s", name, "-n", "chat", "bash " + shlex.quote(str(chat)))
+    tmux("set-option", "-t", f"={name}:", SESSION_MARK, session_mark(group))
     pane = tmux("split-window", "-v", "-P", "-F", "#{pane_id}", "-t", f"{name}:chat", "-l", str(INPUT_LINES),
                 "bash " + shlex.quote(str(input_script(group)))).strip()
     for index, agent in enumerate(group.members):
@@ -462,7 +503,8 @@ def running_members(group: Group) -> list[str]:
 def resume(group: Group, overlap: str, partition: str, yes: bool, attach_now: bool) -> int:
     require_tmux()
     settings = group.settings()
-    if session_alive(settings.get("tmux", "")) and (group.moderated() or running_members(group)):
+    # The tmux session alone does not say the group runs (its name may be another group's by now).
+    if owns_session(group, settings.get("tmux", "")) and (group.moderated() or running_members(group)):
         print(f"このグループはまだ動いています。tmux attach -t {settings['tmux']} で開きます。")
         return 1
     if group.moderated():
@@ -516,11 +558,24 @@ def stop_moderator(group: Group, moderator: str) -> None:
         print("司会がまだ止まっていませんが、セッションを止めます。")
 
 
+def forget_session(group: Group, name: str) -> None:
+    """Clear the tmux name in group.json once the group's session is closed (or was never this
+    group's any more), so a later stop of this group cannot close a session another group has under
+    that name. A session of that name still there runs no window of this group: say so."""
+    if not name:
+        return
+    if shutil.which("tmux") and session_alive(name):
+        print(f"tmux のセッション {name} にはこのグループの窓がないので閉じませんでした（別のグループのものかもしれません）。")
+    group.update_settings(tmux="")
+
+
 def stop(group: Group, yes: bool, wait: float = 120) -> int:
     """End the group's moderator, then its sessions the way `agentrun hold cancel` does (their step
     ends and each launcher cleans up in its window), then close the tmux session. What a session's
     live/ says about its step is checked with Slurm (the step's job and name) before anything is
-    cancelled: the session can write those files."""
+    cancelled: the session can write those files. Only a tmux session whose windows run this
+    group's scripts is closed: group.json keeps the name of the last one, which another group may
+    have by now; the name is cleared once the group has stopped."""
     from common_util import live
 
     hold = hold_module()
@@ -529,13 +584,16 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
     job = str(settings.get("job") or "")
     alive = running_members(group)
     moderator = moderator_step(group)
-    if not alive and not group.moderated() and not session_alive(name):
+    own = owns_session(group, name)
+    if not alive and not group.moderated() and not own:
+        forget_session(group, name)
         print("このグループは動いていません。")
         return 0
     if not yes:
         if not sys.stdin.isatty():
             raise ValueError("確認のため端末から実行するか、--yes を付けてください")
-        answer = input(f"グループ {group.name} のセッション（{', '.join(alive) or 'なし'}）と司会を止めて、tmux の {name or '（なし）'} を"
+        shown = name if own else "（なし）"
+        answer = input(f"グループ {group.name} のセッション（{', '.join(alive) or 'なし'}）と司会を止めて、tmux の {shown} を"
                        "閉じますか？ 会話は残り、agentrun group resume で続けられます [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             print("止めませんでした。")
@@ -577,7 +635,7 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
         if live(run) and not step_gone(run):
             try:
                 hold.cancel(run)
-            except ValueError as error:
+            except (ValueError, RuntimeError) as error:  # RuntimeError: squeue or scancel failed
                 print(f"止められませんでした: {error}")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline and any(live(run) and not step_gone(run) for run in targets):
@@ -587,9 +645,10 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
     left = [run.name for run in targets if live(run)]
     if left:
         print(f"後片付けが終わっていないセッションがあります: {', '.join(left)}（tmux の窓で確かめてください）")
-    if session_alive(name):
+    if owns_session(group, name):
         tmux("kill-session", "-t", f"={name}")
         print(f"tmux のセッション {name} を閉じました。")
+    forget_session(group, name)
     remove_environments(group)
     print("グループを止めました。続けるには agentrun group resume を実行します。")
     return 0

@@ -186,6 +186,12 @@ agentrun group show [GROUP]    # 記録を表示
 - 再開：窓を開く前に、`members/<agent>.run` の run を `members/<agent>.previous` に移して `.run` を空にする。各窓は `.run`（なければ `.previous`）の run を `agentrun overseer resume RUN --overlap JOB` で再開する。司会は、新しい run が `.run` に書かれるまで待ってから、`state.json` の続きから進める。進行中だった話し合い（`group stop`・時間切れ・Ctrl-C で止まったものを含む）は、代表にまとめを頼むところからやり直す。
 - v1.0.0 のグループ（`overseer/groups/<日時>/`）も一覧に出て、`show`・`stop`・`resume` が使える。`resume` のときに `groups/` へ移す：窓のスクリプト・step のファイル・`said/` の未処理の行は持ち込まず（件数を知らせる）、run は監督の `.agent-runs` 直下のもの（リンクを解決して比べる）だけを引き継ぎ、記録の行は検査してから写す。記録の中でまだ答えていないユーザーの行は答え済みにする（話し合いの途中だった場合は、まとめを頼む）。古いフォルダは `overseer/groups/.moved-<名前>` にする。v1.0.1 で作ったグループや移したグループは、v1.0.0 に戻すと一覧に出ない。
 - v1.0.0 の窓のスクリプト（`overseer/groups/*/windows/*.sh`、`.moved-*` も）には端末の環境変数が平文で書かれていたので、`say`・`moderate` 以外の `agentrun group` の最初に消し、消したときは注意（トークンを入れ替えること）を出す。フォルダはリンクをたどらずに開くので、`overseer/groups/` の外を消すことはない。
+- 一括で止める・再開する（v1.0.5）：`agentrun stop-all`・`resume-all` は、拡張の `lifecycle`（`bin/agentgroup lifecycle`。`agent_groupchat/lifecycle.py`）でグループを扱う。
+  - `running`：司会が動いている（`moderator.alive` が新しい）か、モデルのセッションが動いているグループ。tmux のセッションがあるだけでは数えない。
+  - `stranded`：いまは動いておらず、途中で切れたグループ。司会の `moderator.alive` が古いまま残っている（後片付けをせずに止まった）か、後片付けの前に止まったモデルの run がある（一時 home が残り、step が Slurm にない）。続きの run があるもの（もう再開したもの）と v1.0.0 のグループは除く。Slurm が答えないときは、決められないのでエラーにする。
+  - `stop`・`resume`：`group stop --yes`・`group resume --overlap JOB --no-attach` と同じ。ID はグループのフォルダの絶対パスで、`groups/`・`overseer/groups/` の下の本物のフォルダ（リンクではないもの）だけを受け付ける。移した v1.0.0 のグループは、名前から探し直す。
+  - 各項目の `runs` に、そのグループのモデルの run を入れる。本体はそれらを単独の監督セッションとしては再開しない（`hold resume` で単独の監督セッションとして再開されると、グループから外れ、あとの `group resume` が同じ会話をもう一度再開してしまうため）。
+- tmux のセッションの持ち主（v1.0.5）：`open_windows` は、作った tmux のセッションに `@agentrun_group`（グループのフォルダの実パスの SHA-256。tmux は値の文字を置き換えて見せることがあるので、パスそのものではなく要約にする）を付ける。`stop` は、その印が自分のフォルダのセッションだけを閉じ（印のない以前の版のセッションは、窓の起動コマンドで見分ける）、閉じたら `group.json` の `tmux` を消す。同じ名前を別のグループが使っていても、閉じない。
 
 ## 本体に足すもの
 

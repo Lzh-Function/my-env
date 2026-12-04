@@ -1334,6 +1334,86 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertIn("再開する対話セッションはありません", self.cli(repo, "hold", "resume", "--yes", "--no-attach",
                                                                "--from", old[0]).stdout)
 
+    def test_stop_all_records_and_stops_everything_then_resume_all_brings_the_session_back(self):
+        import re
+        repo = self.repo("stop-all")
+        records = Path.home() / ".agentrun/stop-all"
+        before = set(records.glob("*.json")) if records.is_dir() else set()
+
+        def release_all():
+            command(["tmux", "kill-server"])
+            for path in (repo / ".agent-runs").glob("*/live/slurm_job_id.txt"):
+                if path.read_text().strip().isdigit():
+                    command(["scancel", path.read_text().strip()])
+            for job in command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split():
+                command(["scancel", job])
+            self.wait(lambda: not command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.strip(), 60)
+
+        self.addCleanup(release_all)
+        # A session in a job of its own (it runs until it is stopped), and a hold job that waits for the
+        # node it uses (a hold job takes the whole node): stop-all releases a waiting hold job too.
+        # The session ends on SIGTERM, so stopping it does not wait for Slurm's KillWait.
+        self.options(repo, hold=True, ends_on_term=True)
+        first = self.assist(repo, limit="00:08:00")
+        cut = first.until(b"AGENT_READY:codex:")
+        job = (cut / "live/slurm_job_id.txt").read_text().strip()
+        self.assertIn(f"agentrun-{cut.name}"[:120], command(["squeue", "-h", "-j", job, "-o", "%j"]).stdout)
+        # stop-all takes only sessions the launcher registered as it started them (no container sees
+        # ~/.agentrun/active-runs).
+        registry = Path.home() / ".agentrun/active-runs"
+        self.assertIn(str(cut.resolve()), {os.path.realpath(link) for link in registry.iterdir()})
+        self.cli(repo, "hold", "start", "--no-wait", "--time", "00:08:00")
+        holds = command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split()
+        self.assertEqual(len(holds), 1, holds)
+        plan = self.cli(repo, "stop-all", "--dry-run").stdout
+        self.assertIn("確保ジョブ 1 件", plan)
+        self.assertIn("専用のジョブで動いている対話セッション 1 件", plan)
+        self.assertIn(f"job {job}  {cut.name}", plan)
+        self.assertEqual(set(records.glob("*.json")) if records.is_dir() else set(), before)
+        # stop-all writes its record, stops both and waits for the session's clean-up (its terminal
+        # is read meanwhile, as a person's would be).
+        with tempfile.TemporaryFile() as log:
+            stopping = subprocess.Popen([str(LAUNCHER), "stop-all", "--yes", "--wait", "300"], cwd=repo,
+                                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            self.assertNotEqual(first.finish(240), 0, first.output)
+            self.assertEqual(stopping.wait(timeout=300), 0)
+            log.seek(0)
+            output = log.read().decode("utf-8", errors="replace")
+        self.assertIn(f"{cut.name}（job {job}）を止めました", output)
+        self.assertIn(f"確保ジョブ {holds[0]} を解放しました", output)
+        self.assertIn("後片付けが終わりました", output)
+        self.assertIn("agentrun resume-all を実行すると再開します", output)
+        self.ended(first)
+        for ended in (job, holds[0]):
+            self.wait(lambda: not command(["squeue", "-h", "-j", ended, "-o", "%T"]).stdout.strip(), 60)
+        record_path, = set(records.glob("*.json")) - before
+        record = json.loads(record_path.read_text())
+        self.assertEqual([entry["job"] for entry in record["hold_jobs"]], [holds[0]])
+        self.assertEqual([(entry["run"], entry["kind"]) for entry in record["sessions"]], [(str(cut), "own")])
+        # After the shutdown: the session comes back in a window of agentrun's tmux session, in a
+        # job of its own with its saved settings (no hold job is made: no session was in one).
+        result = self.cli(repo, "resume-all", "--yes", "--no-attach")
+        window = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.name}-codex")[:40]
+        self.assertIn("専用のジョブで動いていた対話セッション 1 件", result.stdout)
+        self.assertIn(f"[{window}]", result.stdout)
+        self.assertIn("tmux のセッション agentrun に 1 個の窓を作りました", result.stdout)
+        self.assertEqual(command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.strip(), "")
+        windows = command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"]).stdout.split()
+        self.assertEqual(windows, ["shell", window])
+        pane = self.wait(lambda: (lambda text: text if "RESUME_OK:codex:" in text else None)(
+            command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", f"=agentrun:{window}"]).stdout), 120)
+        self.assertIn("再開: " + cut.name, pane)
+        resumed = (repo / ".agent-runs/latest").resolve()
+        self.assertNotEqual(resumed, cut)
+        new_job = (resumed / "live/slurm_job_id.txt").read_text().strip()
+        self.assertNotEqual(new_job, job)
+        self.assertIn(f"agentrun-{resumed.name}"[:120], command(["squeue", "-h", "-j", new_job, "-o", "%j"]).stdout)
+        self.assertIsNotNone(json.loads(record_path.read_text())["resumed_at"])
+        # The record was resumed: going over it again resumes nothing.
+        again = self.cli(repo, "resume-all", "--from", record_path, "--dry-run").stdout
+        self.assertIn("この記録で再開済みです", again)
+        self.assertIn("再開するものはありません", again)
+
     def test_an_interactive_session_starts_in_a_window_of_agentruns_tmux_session(self):
         import re
         import shlex
@@ -1525,6 +1605,8 @@ SECONDS = {
     "test_interactive_completion_history_preview_and_resume_every_agent": 12,
     "test_overseer_reads_other_projects_through_its_service_on_the_compute_node": 12,
     "test_sessions_cut_off_by_a_hold_job_resume_in_a_new_one_in_tmux": 11,
+    # Not measured on a CI runner yet: a session is stopped, cleans up and resumes in a tmux window.
+    "test_stop_all_records_and_stops_everything_then_resume_all_brings_the_session_back": 35,
     "test_an_interactive_session_starts_in_a_window_of_agentruns_tmux_session": 12,
     "test_interactive_helpers_leave_terminal_quiet_after_exit": 11,
 }

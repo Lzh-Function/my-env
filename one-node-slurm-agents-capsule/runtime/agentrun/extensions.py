@@ -11,8 +11,9 @@ An extension is a folder with an `agentrun-extension.json` that says what a sess
     "env_batch": {...}, "env_interactive": {...},  only for batch runs / interactive sessions
     "hooks": [{"event": "Stop", "command": "bin/tool hook stop", "matcher": "..."}],
     "rules": "RULES.md",                           appended to the agent's global rules file
-    "commands": [{"name": "group", "run": "bin/tool", "description": "..."}]
+    "commands": [{"name": "group", "run": "bin/tool", "description": "..."}],
                                                    `agentrun group ...` runs bin/tool on the login node
+    "lifecycle": "bin/tool lifecycle"              what agentrun stop-all / resume-all ask (see below)
   }
 
 agentrun mounts the folder read-only at /opt/agentrun-extensions/NAME; relative paths in the
@@ -28,6 +29,15 @@ Commands run outside any session, on the machine where agentrun is called, with 
 (this checkout) and AGENTRUN_LAUNCHER (the agentrun script) set; the wizard lists them too. A
 command may not take the name of one of agentrun's own commands.
 
+`lifecycle` is a command line (its first word inside the folder, executable) that agentrun
+stop-all and resume-all run on the login node, with the same environment as a command and one
+action appended; it never prompts or attaches:
+  running                   prints {"items": [{"id", "title", "job", "partition", "runs": [...]}]}:
+                            what the extension runs now (runs: the run folders it owns)
+  stranded                  the same, for items an unplanned end cut off and nothing resumed since
+  stop ID...                stops those items (exit 0 all stopped, 1 some not, 2 error)
+  resume --overlap JOB ID...  resumes them inside hold job JOB (exit 0 / 1 / 2 likewise)
+
 The list lives in ~/.agentrun/extensions.json (AGENTRUN_EXTENSIONS_FILE). Each run keeps what it
 used in RUN/extensions.json, so the launch script and a later resume see the same set.
 """
@@ -38,7 +48,9 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from common_util import replace_text
@@ -57,8 +69,10 @@ BUILTIN_COMMANDS = {
     "agents", "sync-claude", "sync-codex", "sync-antigravity", "validate", "doctor", "dry-run", "assist",
     "experiment", "campaign", "resume", "hold", "history", "extension", "shared", "overseer", "ps", "send",
     "reviews", "wizard", "template", "templates", "skill-install", "smoke-test", "init-goal", "status", "logs",
-    "tail", "list-runs", "open-run", "verify-run", "auth", "help", "attach", "tmux",
+    "tail", "list-runs", "open-run", "verify-run", "auth", "help", "attach", "tmux", "stop-all", "resume-all",
 }
+# Seconds a lifecycle action may take: the listings answer at once, stop and resume wait for sessions.
+LIFECYCLE_TIMEOUT = {"running": 60, "stranded": 60, "stop": 1800, "resume": 1800}
 
 
 def registry_path() -> Path:
@@ -146,6 +160,21 @@ def load_manifest(folder) -> dict:
             raise ValueError(f"{file} にコマンド {command['name']} が 2 つあります")
         checked_commands.append({"name": command["name"], "run": inside(root, command["run"], "command の run"),
                                  "description": str(command.get("description") or "")})
+    lifecycle = data.get("lifecycle")
+    words = []
+    if lifecycle is not None:
+        if not isinstance(lifecycle, str):
+            raise ValueError(f"{file} の lifecycle はコマンドの文字列にしてください")
+        try:
+            words = shlex.split(lifecycle)
+        except ValueError as error:
+            raise ValueError(f"{file} の lifecycle を読めません: {error}") from None
+        if not words:
+            raise ValueError(f"{file} の lifecycle が空です")
+        inside(root, words[0], "lifecycle のコマンド")
+        program = root / words[0]
+        if not program.is_file() or not os.access(program, os.X_OK):
+            raise ValueError(f"{file} の lifecycle のコマンドを実行できません（実行権限がありません）: {program}")
     return {
         "name": name,
         "description": str(data.get("description") or ""),
@@ -157,6 +186,7 @@ def load_manifest(folder) -> dict:
         "hooks": checked_hooks,
         "rules": inside(root, rules, "rules") if rules is not None else None,
         "commands": checked_commands,
+        "lifecycle": words,
     }
 
 
@@ -437,6 +467,66 @@ def run_command(name: str, args: list[str], root_dir: Path, launcher: Path) -> i
     os.environ["AGENTRUN_LAUNCHER"] = str(launcher)
     os.execv(str(program), [str(program), *args])
     return 1  # not reached
+
+
+def with_lifecycle() -> tuple[list[dict], list[str]]:
+    """The registered extensions that have a lifecycle command, and a message for each registered
+    one that cannot be used now (agentrun stop-all and resume-all say so)."""
+    found, errors = [], []
+    for folder in read_registry():
+        try:
+            extension = load_manifest(folder)
+        except ValueError as error:
+            errors.append(str(error))
+            continue
+        if extension.get("lifecycle"):
+            found.append(extension)
+    return found, errors
+
+
+def run_lifecycle(extension: dict, action: str, args, root_dir, launcher, echo=None, timeout=None):
+    """Run the extension's lifecycle command with ACTION and ARGS on this machine, as a child
+    (agentrun goes on afterwards), with AGENTRUN_ROOT and AGENTRUN_LAUNCHER set as for a command
+    and no input. Returns (exit code, what it printed on stdout). echo: called with each line of
+    its output as it comes (stop and resume tell the person what they do); its stderr goes to
+    ours. subprocess.TimeoutExpired when it takes longer than LIFECYCLE_TIMEOUT[ACTION]."""
+    words = list(extension.get("lifecycle") or [])
+    if not words:
+        raise ValueError(f"拡張 {extension.get('name')} には lifecycle がありません")
+    argv = [str(Path(extension["source"]) / words[0]), *words[1:], action, *map(str, args)]
+    env = dict(os.environ, AGENTRUN_ROOT=str(root_dir), AGENTRUN_LAUNCHER=str(launcher))
+    limit = timeout if timeout is not None else LIFECYCLE_TIMEOUT.get(action, 60)
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=env,
+                               cwd=str(extension["source"]), universal_newlines=True, encoding="utf-8",
+                               errors="replace")
+    expired = threading.Event()
+
+    def kill():
+        expired.set()
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(limit, kill)
+    timer.daemon = True
+    timer.start()
+    lines = []
+    try:
+        for line in process.stdout:
+            lines.append(line)
+            if echo is not None:
+                echo(line.rstrip("\n"))
+        process.wait()
+    finally:
+        timer.cancel()
+        process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if expired.is_set():
+        raise subprocess.TimeoutExpired(argv, limit, output="".join(lines))
+    return process.returncode, "".join(lines)
 
 
 def main(argv) -> int:

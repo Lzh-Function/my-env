@@ -103,6 +103,8 @@ tmux のセッション `agentrun-group` には、次の窓ができます。起
   2. 次に各セッションの step を止めます（`agentrun hold cancel` と同じ）。
   - 止めるのは、グループのジョブの step のうち、Slurm 上の名前が合うものだけです（司会は `agentrun-group-<グループ名>`、セッションは `agentrun-<run 名>`）。合わないものや、`squeue` が使えないときは止めずに、tmux の窓で確かめるよう表示します。
 - **再開**：`agentrun group resume` で 3 つのセッションを前の会話の続きから起動し直します。確保ジョブの時間切れ、`group stop`、Ctrl-C のどれで止まっても、話し合いの途中だったら、代表にまとめを頼むところから続けます。
+- **tmux のセッションを閉じるのは自分のものだけ**（v1.0.5）：`group stop` は、そのグループが作った tmux のセッションだけを閉じ、閉じたら `group.json` の名前を消します。以前は、ずっと前に止めたグループの `group stop` が、同じ名前を使っている別のグループの tmux を閉じることがありました。
+- **一括で止める・再開する**（v1.0.5）：`agentrun stop-all` は、動いているグループを記録してから `group stop` と同じ順で止め、`agentrun resume-all` は、それらを確保ジョブの中で `group resume` と同じように再開します（ほかのセッションより先に）。グループの 3 つのモデルは、グループとしてだけ再開し、ばらばらの監督セッションとしては再開しません。予定外の停止のあとは、司会が後片付けをせずに止まったグループや、後片付けの前に止まったモデルのあるグループを「途中で切れたもの」として再開の候補に出します。agentrun とのやり取りは、拡張の `lifecycle`（`bin/agentgroup lifecycle`）で行います（[拡張の lifecycle](../one-node-slurm-agents-capsule/docs/manual/extending.md#拡張agentrun-の外のツール)）。
 - **group.json の確かめ**：参加者は `claude`・`codex`・`antigravity` をそれぞれ 1 回までにしてください。外れるとエラーになります。
 
 ## 以前の版（v1.0.0）のグループ

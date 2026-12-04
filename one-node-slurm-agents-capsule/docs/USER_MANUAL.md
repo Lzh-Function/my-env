@@ -2,7 +2,7 @@
 
 `agentrun` は、Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Apptainer コンテナの中で動かすためのコマンドです。3 つのエージェントは同じ扱いで、どれでも同じ機能を使えます。エージェントを省略すると Claude Code を使います。
 
-この版は **v1.0.4** です（[リリースノート](RELEASE_v1.0.4.md)。一つ前は [v1.0.3](RELEASE_v1.0.3.md)）。de3ffe2 から入れ替える人は、先に[入れ替えの手順](UPGRADE_FROM_DE3FFE2.md)を読んでください。
+この版は **v1.0.5** です（[リリースノート](RELEASE_v1.0.5.md)。一つ前は [v1.0.4](RELEASE_v1.0.4.md)）。de3ffe2 から入れ替える人は、先に[入れ替えの手順](UPGRADE_FROM_DE3FFE2.md)を読んでください。
 
 このページは入口です。まず「[はじめての方へ](#はじめての方へ)」で最初のセッションまで進み、あとは「[やりたいことから探す](#やりたいことから探す)」から必要な章を開いてください。
 
@@ -34,6 +34,7 @@
 | 画面で指示しながら作業させる | `agentrun assist --agent codex` | [対話しながら作業する](manual/sessions.md#対話しながら作業する) |
 | 指示を渡して任せる | `agentrun assist --submit "…"` | [バッチで実行する](manual/sessions.md#バッチで実行する) |
 | ノードを押さえて、複数のセッションを並べる | `agentrun hold start` | [確保ジョブ](manual/sessions.md#hold) |
+| セッションを一括で止め、あとで一括で再開する | `agentrun stop-all`・`agentrun resume-all` | [全部止める・全部再開する](manual/sessions.md#stop-all) |
 | セッションをタブで並べる・ssh し直して戻る | `agentrun attach`・`agentrun tmux` | [tmux の窓で起動する](manual/sessions.md#tmux) |
 | 動いているジョブの中でもう 1 つ起動する | `agentrun assist --overlap JOBID` | [ジョブに重ねて起動する](manual/sessions.md#overlap) |
 | 前の会話の続きから始める | `agentrun resume` | [セッションの再開](manual/sessions.md#セッションの再開と入力補完) |
@@ -51,7 +52,7 @@
 | 新しく出たエラーの意味を知る | （「…は、準備したあとで書き換えられています」など） | [v1.0.1 から出るメッセージ](manual/troubleshooting.md#v101-から出るメッセージ) |
 | コンテナの中から見えるもの・変えられないものを知る | — | [コンテナの中から変えられないもの](manual/outputs.md#コンテナの中から変えられないもの) |
 | 古い版（de3ffe2）から入れ替える | `git pull --ff-only` | [de3ffe2 から v1.0.1 に入れ替える](UPGRADE_FROM_DE3FFE2.md) |
-| この版で変わったことを知る | — | [v1.0.4 のリリースノート](RELEASE_v1.0.4.md)・[v1.0.3](RELEASE_v1.0.3.md)・[v1.0.2](RELEASE_v1.0.2.md)・[v1.0.1](RELEASE_v1.0.1.md) |
+| この版で変わったことを知る | — | [v1.0.5 のリリースノート](RELEASE_v1.0.5.md)・[v1.0.4](RELEASE_v1.0.4.md)・[v1.0.3](RELEASE_v1.0.3.md)・[v1.0.2](RELEASE_v1.0.2.md)・[v1.0.1](RELEASE_v1.0.1.md) |
 | コマンドとオプションを一覧で見る | `agentrun --help` | [コマンド一覧](manual/commands.md) |
 
 ## 章の一覧

@@ -121,15 +121,17 @@ wizard_tools() {
     local check='環境の点検と設定（doctor・validate・smoke-test など）'
     local extend='スキル・拡張の追加と目標ファイルの作成'
     local tmux='tmux（セッションの窓に入る・tmux の窓で起動するかの設定）'
+    local all_sessions='全部止める・全部再開する（動いているセッションを記録して一括で止め、あとで一括で再開する）'
     local choice rc
     while :; do
         rc=0
-        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend" "$hold" "$tmux")" || rc=$?
+        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend" "$hold" "$tmux" "$all_sessions")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$ps") wizard_exec '実行中の agentrun' wizard_python active.py || rc=$? ;;
             "$hold") wizard_hold || rc=$? ;;
             "$tmux") wizard_tmux || rc=$?; [ "$WIZARD_DONE" -eq 0 ] || return "$rc" ;;
+            "$all_sessions") wizard_all_sessions || rc=$?; [ "$WIZARD_DONE" -eq 0 ] || return "$rc" ;;
             "$runs") wizard_runs || rc=$? ;;
             "$history") wizard_history || rc=$? ;;
             "$templates") wizard_template_manage || rc=$?; WIZARD_TEMPLATE_CACHE='' ;;
@@ -170,6 +172,37 @@ wizard_tmux() {
             "$status") wizard_exec 'tmux の設定と窓' wizard_cli tmux status || rc=$? ;;
             "$on") wizard_exec 'tmux の窓で起動する' wizard_cli tmux on || rc=$? ;;
             "$off") wizard_exec '起動した端末でそのまま動かす' wizard_cli tmux off || rc=$? ;;
+        esac
+        wizard_menu_rc "$rc" || return $?
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Stop every session at once with a record, and resume them all at once later
+# ---------------------------------------------------------------------------
+
+wizard_all_sessions() {
+    local stop='動いているセッションと確保ジョブを全部止めて記録する（agentrun stop-all）'
+    local again='止めたセッションを全部再開する（記録がなければ途中で切れたものを探す。agentrun resume-all）'
+    local choice rc
+    while :; do
+        rc=0
+        choice="$(wizard_select '全部止める・全部再開する — どうしますか？' "$stop" "$again")" || rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+        case "$choice" in
+            # The command shows what it will stop and asks on this terminal.
+            "$stop") wizard_exec 'セッションを全部止める' wizard_cli stop-all || rc=$? ;;
+            "$again")
+                wizard_exec '止めたセッションを全部再開する' wizard_cli resume-all --no-attach || rc=$?
+                if [ "$rc" -eq 0 ] && command -v tmux >/dev/null 2>&1 && tmux has-session -t '=agentrun' 2>/dev/null; then
+                    if wizard_confirm 'tmux のセッション agentrun に入りますか？（再開したセッションの窓があります）' 1; then
+                        # Entering tmux ends the wizard: the terminal becomes the tmux client.
+                        trap - INT TERM
+                        WIZARD_DONE=1
+                        wizard_cli attach || rc=$?
+                        return "$rc"
+                    else rc=$?; [ "$rc" -eq 1 ] && rc=0; fi
+                fi ;;
         esac
         wizard_menu_rc "$rc" || return $?
     done

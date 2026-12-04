@@ -28,6 +28,7 @@ every name there is also importable from here as hold.<name>.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -57,6 +58,7 @@ NAME = common_util.HOLD_JOB_NAME
 ALL_STATES = "RUNNING,PENDING,CONFIGURING,SUSPENDED"
 FIELDS = ("job", "state", "partition", "cpus", "tres", "limit", "left", "elapsed", "workdir")
 ROOT = Path(__file__).resolve().parents[2]
+WINDOW_STAGGER = 3  # seconds between the starts of resumed windows: each launch stages files and calls Slurm
 
 label = sessions.safe_label
 # Terminal-safe single line that keeps the column spacing (label() would collapse it).
@@ -951,16 +953,20 @@ def window_names(runs):
     return names
 
 
-def window_script(run, job, delay):
+def window_script(run, job, delay, words=None):
     """The script one tmux window runs: this terminal's environment, then agentrun resume in the
     run's launch folder (in the window itself), then a wait for Enter that closes the window. A
     running tmux server keeps the environment it started with (perhaps inside an old allocation),
     so its Slurm variables are dropped first (tmux_windows.script_text).
 
+    WORDS, when given, replace `resume RUN_NAME --overlap JOB` after the launcher (agentrun
+    resume-all resumes a session of its own job with `resume RUN --no-hold`).
+
     The script holds this terminal's environment, so it lives in a private folder (see
     open_windows) and removes itself as it starts; bash keeps reading it from the open file."""
     launcher = ROOT / "runtime/agentrun/agentrun"
-    argv = ["_AGENTRUN_RESUME_CONFIRMED=1", str(launcher), "resume", run.name, "--overlap", job]
+    words = list(words) if words is not None else ["resume", run.name, "--overlap", job]
+    argv = ["_AGENTRUN_RESUME_CONFIRMED=1", str(launcher), *words]
     return tmux_windows.script_text([f"sleep {delay}",
                                      *tmux_windows.session_body(run.parent.parent, argv, banner="再開: " + run.name)])
 
@@ -984,18 +990,25 @@ def remove_old_scripts(folder):
               "（端末の環境変数が書かれていました）。")
 
 
-def resume_all(choice="", yes=False, attach=True):
-    if not shutil.which("tmux"):
-        raise ValueError("tmux が見つかりません。ログインノードに tmux が必要です")
-    folder, record = last_ended(choice)
-    remove_old_scripts(folder)
+@contextlib.contextmanager
+def resume_lock(folder):
+    """Held while the sessions of an ended hold job are handed to windows: one hold resume (or
+    agentrun resume-all) at a time per ended job, so no session is resumed twice."""
     import fcntl
-    # One hold resume at a time per ended job, so no session is resumed twice.
     with (resume_state(folder) / "resume.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise ValueError("この確保ジョブのセッションは、別の agentrun hold resume が再開しているところです") from None
+        yield
+
+
+def resume_all(choice="", yes=False, attach=True):
+    if not shutil.which("tmux"):
+        raise ValueError("tmux が見つかりません。ログインノードに tmux が必要です")
+    folder, record = last_ended(choice)
+    remove_old_scripts(folder)
+    with resume_lock(folder):
         rc, name = open_windows(folder, record, yes)
     if not name:
         return rc
@@ -1038,40 +1051,74 @@ def open_windows(folder, record, yes):
         if answer.strip().lower() not in ("y", "yes"):
             print("再開しませんでした。")
             return 0, None
+    job = ensure_hold_job(partition, limit, base=folder.parent)
+    if not job:
+        return 1, None
+    created = open_resume_windows(interactive, job, folder=folder, names=names)
+    print(f"tmux のセッション {tmux_windows.SESSION} に {len(interactive)} 個の窓を作りました（窓の切り替えは "
+          f"Ctrl-b n / Ctrl-b w かタブのクリック、抜けるのは Ctrl-b d、戻るのは agentrun attach）。")
+    return 0, created[0] if created else None
+
+
+def ensure_hold_job(partition, limit, base=None, again="agentrun hold resume"):
+    """A running hold job to resume sessions in: a RUNNING or PENDING one of PARTITION ("" any) is
+    used (waiting until it runs), else one is started like the ended one (same partition and time,
+    its folder in BASE). Returns its job ID, or "" when waiting for it stopped."""
     current = [r for r in holders("RUNNING,PENDING") if not partition or r["partition"] == partition]
     if current:
         job = current[0]["job"]
         print(f"今ある確保ジョブ {job} を使います。")
         if current[0]["state"] != "RUNNING" and not wait_running(job):
-            return 1, None
-    else:
-        job = start(partition, limit, base=folder.parent)
-        if not job:
-            print("確保ジョブが動き始めてから、もう一度 agentrun hold resume を実行してください。")
-            return 1, None
-    scripts = resume_state(folder)
-    done = resumed_before(folder)
-    first = None
+            return ""
+        return job
+    job = start(partition, limit, base=base)
+    if not job:
+        print(f"確保ジョブが動き始めてから、もう一度 {again} を実行してください。")
+    return job
+
+
+def tmux_names():
+    """The window names taken in agentrun's tmux session, which is made first if it is not there."""
     try:
         tmux_windows.ensure_session(Path.cwd())
-        taken = tmux_windows.taken_names()
+        return tmux_windows.taken_names()
     except (tmux_windows.TmuxError, OSError, ValueError) as error:
         raise RuntimeError(f"tmux のセッション {tmux_windows.SESSION} を作れませんでした: {error}") from None
-    for index, (run, window) in enumerate(zip(interactive, names)):
-        # Staggered: each launch stages files and calls Slurm.
+
+
+def open_resume_windows(runs, job, folder=None, start=0, names=None, taken=None, scripts=None, words=None):
+    """One window per run in agentrun's tmux session, each resuming its run (window_script); returns
+    the new windows' IDs in the order of RUNS.
+
+    job: the hold job the runs resume in (`--overlap JOB`), unless WORDS (a function of the run)
+    gives the launcher's arguments. folder: the ended hold job the runs come from; each run is added
+    to its resumed.json as soon as its window exists, so a later failure leaves accurate state.
+    start: the number of windows opened before these (the starts are staggered by 3 s each, as
+    each launch stages files and calls Slurm). names: the window names (window_names(RUNS)).
+    taken: the names taken in the session (tmux_names()). scripts: the private folder for the
+    window scripts (resume_state(FOLDER) by default)."""
+    names = names if names is not None else window_names(runs)
+    if scripts is None:
+        if folder is None:
+            raise ValueError("窓のスクリプトを置くフォルダが決まっていません")
+        scripts = resume_state(folder)
+    done = resumed_before(folder) if folder is not None else set()
+    if taken is None:
+        taken = tmux_names()
+    created = []
+    for index, (run, window) in enumerate(zip(runs, names)):
         script = scripts / f"{window}-{secrets.token_hex(4)}.sh"
-        safe_files.write(script, window_script(run, job, index * 3), scripts, mode=0o700)
+        text_of_script = window_script(run, job, (start + index) * WINDOW_STAGGER, words(run) if words else None)
+        safe_files.write(script, text_of_script, scripts, mode=0o700)
         try:
-            created = tmux_windows.add_window(tmux_windows.unique_name(window, taken), run.parent.parent, script)
+            created.append(tmux_windows.add_window(tmux_windows.unique_name(window, taken), run.parent.parent, script))
         except tmux_windows.TmuxError as error:
             raise RuntimeError(f"tmux の窓を作れませんでした: {error}") from None
-        first = first or created
-        done.add(str(run.resolve()))
-        safe_files.write(folder / "resumed.json", json.dumps({"runs": sorted(done), "job": job}) + "\n", folder,
-                         mode=0o644)
-    print(f"tmux のセッション {tmux_windows.SESSION} に {len(interactive)} 個の窓を作りました（窓の切り替えは "
-          f"Ctrl-b n / Ctrl-b w かタブのクリック、抜けるのは Ctrl-b d、戻るのは agentrun attach）。")
-    return 0, first
+        if folder is not None:
+            done.add(str(run.resolve()))
+            safe_files.write(folder / "resumed.json", json.dumps({"runs": sorted(done), "job": job}) + "\n", folder,
+                             mode=0o644)
+    return created
 
 
 def main():

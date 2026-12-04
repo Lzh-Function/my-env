@@ -144,7 +144,7 @@ agentrun group start [--lead claude] [--rounds 5]            # 確保ジョブ�
 | 伝言 | グループのモデルは、実行中のセッションへ伝言を送れない（Claude Code の `SendMessage` も止めている） |
 | 守り | ほかのモデルの発言は、本文の行をすべて `│ ` で始めて渡すので、返答の中の「[時刻 ユーザー] …」はユーザーの発言に見えない。チャット窓と `group show` は制御文字と見えない文字を除いて表示する。結論になるのは代表の `【結論】` だけ |
 | 記録 | 共有フォルダの `groups/<日時>/chat.jsonl`。`agentrun group show [-f]` で表示。監督セッションの作業フォルダ（`overseer/`）の外にあり、どのセッションからも読み書きできない |
-| 閉じる・再開 | `agentrun group stop` で、司会を先に止め（最大 15 秒待つ）、次に 3 つのセッションを止め、後片付けを待ってから tmux を閉じる（tmux を直接閉じると後片付けが途中で終わることがある）。止めるのは Slurm 上の名前が合う step だけ（司会は `agentrun-group-<グループ名>`、セッションは `agentrun-<run 名>`）。`agentrun group resume` で 3 つのセッションを前の会話の続きから起動し直す。`group stop`・時間切れ・Ctrl-C で話し合いの途中に止まっていたら、代表にまとめを頼むところから続く |
+| 閉じる・再開 | `agentrun group stop` で、司会を先に止め（最大 15 秒待つ）、次に 3 つのセッションを止め、後片付けを待ってから tmux を閉じる（tmux を直接閉じると後片付けが途中で終わることがある）。止めるのは Slurm 上の名前が合う step だけ（司会は `agentrun-group-<グループ名>`、セッションは `agentrun-<run 名>`）。`agentrun group resume` で 3 つのセッションを前の会話の続きから起動し直す。`group stop`・時間切れ・Ctrl-C で話し合いの途中に止まっていたら、代表にまとめを頼むところから続く。`agentrun stop-all`・`agentrun resume-all` はグループも一緒に止め・再開する（[全部止める・全部再開する](sessions.md#stop-all)） |
 | 以前の版のグループ | v1.0.0 で作った `overseer/groups/<日時>/` のグループも一覧に出て、`show`・`stop`・`resume` が使える。`resume` のときに `groups/` へ移す。v1.0.0 の窓のスクリプトには端末の環境変数（`GH_TOKEN` など）が平文で書かれていたので、最初の `agentrun group` で消して注意を出す。そこにあったトークンは入れ替える |
 
 1 回の発言ごとに 1 つのモデルが 1 ターン動くので、3 社の枠を同時に使います（Codex には週の上限があります）。名指し、代表の指名、`/mute`、`/budget`、`/quota N` で、Codex の出番を絞れます。wizard では、最初のメニューの「拡張の機能」から使えます。詳しくは [agent-groupchat の README](../../../agent-groupchat/README.md) と [GROUP_CHAT_DESIGN.md](../GROUP_CHAT_DESIGN.md) を見てください。

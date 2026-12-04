@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -196,6 +197,20 @@ class WizardToolTests(unittest.TestCase):
         self.assertIn("確保ジョブ — どうしますか？", output)
         self.assertIn("== 確保ジョブの状態 ==", output)
         self.assertIn("確保ジョブはありません", output)
+
+    def test_stop_all_menu_stops_and_resumes_everything(self):
+        # Nothing runs; tools → stop-all/resume-all (the last item) → stop-all → Enter → resume-all → Enter → cancel.
+        (self.root / "bin/squeue").write_text("#!/bin/sh\nexit 0\n")
+        sockets = self.root / "tmux"
+        sockets.mkdir()
+        self.env["TMUX_TMPDIR"] = str(sockets)  # never the tmux server of the person running the tests
+        output = self.wizard(["2", "11", "1", "", "2", "", ":cancel"], expected=130)
+        self.assertIn("全部止める・全部再開する — どうしますか？", output)
+        self.assertIn("== セッションを全部止める ==", output)
+        self.assertIn("止めるものはありません", output)
+        self.assertIn("== 止めたセッションを全部再開する ==", output)
+        if shutil.which("tmux"):  # resume-all needs it on the login host
+            self.assertIn("再開するものはありません", output)
 
     def test_rename_a_conversation_from_the_history_menu(self):
         import history

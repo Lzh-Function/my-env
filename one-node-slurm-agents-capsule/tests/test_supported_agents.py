@@ -151,7 +151,9 @@ class SupportedAgentTests(unittest.TestCase):
         manifest = json.loads((folder / "agentrun-extension.json").read_text())
         for bad in ({"path": ["../outside"]}, {"env": {"PATH": "/x"}}, {"hooks": [{"event": "Nope", "command": "bin/tool"}]},
                     {"hooks": [{"event": "Stop", "command": "bin/missing"}]}, {"name": "Bad Name"},
-                    {"prompt": "GUIDE.md"}, {"env": {"TOOL_OPTS": "a,b"}}):
+                    {"prompt": "GUIDE.md"}, {"env": {"TOOL_OPTS": "a,b"}},
+                    # v1.0.5: one case through `extension add`; test_v105_all_sessions checks the rest in-process.
+                    {"lifecycle": "bin/tool lifecycle"}):  # not executable
             (folder / "agentrun-extension.json").write_text(json.dumps({**manifest, **bad}))
             result = self.run_cli("extension", "add", folder)
             self.assertEqual(result.returncode, 2, bad)

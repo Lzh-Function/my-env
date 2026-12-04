@@ -30,6 +30,8 @@ agentrun hold status
 agentrun hold cancel RUN_ID|RUN_DIR
 agentrun hold stop [JOBID] [--yes]
 agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
+agentrun stop-all [--dry-run] [--yes] [--wait SECONDS]            # 動いているセッションを記録して、全部止める
+agentrun resume-all [--dry-run] [--yes] [--no-attach] [--from RECORD] [--scan]   # stop-all で止めたものを、全部再開する
 agentrun attach [RUN_ID|RUN_DIR]     # agentrun の tmux に入る（RUN を付けると、そのセッションの窓へ）
 agentrun tmux [on|off|status]        # 対話セッションを tmux の窓で起動するか（既定は on）
 agentrun shared [set DIR | unset | scan | add FOLDER]

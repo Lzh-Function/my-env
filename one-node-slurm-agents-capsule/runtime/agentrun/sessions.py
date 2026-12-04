@@ -52,7 +52,7 @@ def read_json(path):
     try:
         raw = read_bytes(path, MAX_JSON)
         return json.loads(raw.decode("utf-8")) if len(raw) <= MAX_JSON else {}
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, RecursionError):  # RecursionError: deeply nested JSON
         return {}
 
 

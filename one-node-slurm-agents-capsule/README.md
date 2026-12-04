@@ -5,7 +5,7 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 - **使い方**：[利用マニュアル（docs/USER_MANUAL.md）](docs/USER_MANUAL.md) から始めてください。「やりたいことから探す」表で必要な章へ進めます。
 - **開発する人**：先に [docs/HANDOVER.md](docs/HANDOVER.md) を読んでください。
 
-**版：v1.0.4**（2026-12-03）。グループチャットに、話し合いの形を変える機能（互いを見ずに答える回、名前を伏せた案の比べ方、まとめ方、メモ・耳打ち・反対役・役割）を足した版です。[docs/RELEASE_v1.0.4.md](docs/RELEASE_v1.0.4.md) を見てください（一つ前の [v1.0.3](docs/RELEASE_v1.0.3.md) は、グループチャットの守りと返事のないターンの扱いを改めた版）。いま動いている de3ffe2 からの入れ替えは [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) を見てください。計算ノードの `python3` は 3.7 以上が必要です。
+**版：v1.0.5**（2026-12-04）。動いているセッションを記録して一括で止め（`agentrun stop-all`）、あとで一括で再開する（`agentrun resume-all`）機能を足した版です。[docs/RELEASE_v1.0.5.md](docs/RELEASE_v1.0.5.md) を見てください（一つ前の [v1.0.4](docs/RELEASE_v1.0.4.md) は、グループチャットに話し合いの形を変える機能を足した版）。いま動いている de3ffe2 からの入れ替えは [docs/UPGRADE_FROM_DE3FFE2.md](docs/UPGRADE_FROM_DE3FFE2.md) を見てください。計算ノードの `python3` は 3.7 以上が必要です。
 
 ## できること
 
@@ -15,6 +15,7 @@ Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Ap
 | バッチ実行 | 指示を渡して任せ、報告書などの成果物を残させる | [バッチで実行する](docs/manual/sessions.md#バッチで実行する) |
 | tmux の窓 | 対話セッションを tmux のタブに並べる。ssh が切れても止まらず、`agentrun attach` で戻れる | [tmux の窓で起動する](docs/manual/sessions.md#tmux) |
 | 確保ジョブ | ノードを押さえ、その中で複数のセッションを独立に動かす | [確保ジョブ](docs/manual/sessions.md#hold) |
+| 一括で止める・再開する | 動いているセッションを記録して全部止め（`agentrun stop-all`）、あとで全部再開する（`agentrun resume-all`） | [全部止める・全部再開する](docs/manual/sessions.md#stop-all) |
 | 再開 | 前の会話の続きから、同じ設定で起動し直す | [セッションを再開する](docs/manual/sessions.md#セッションを再開する) |
 | ウィザード | 質問に答えながら起動・操作する（`agentrun wizard`） | [ウィザードで操作する](docs/manual/wizard.md) |
 | 監督セッション | 全プロジェクトのセッションの記録を読んで、進み具合などに答える | [監督セッション](docs/manual/overseer.md#overseer) |
@@ -68,6 +69,7 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | --- | --- |
 | [docs/USER_MANUAL.md](docs/USER_MANUAL.md) | 利用マニュアルの入口（章は `docs/manual/`） |
 | [docs/HANDOVER.md](docs/HANDOVER.md) | 開発の引き継ぎ：作業のルール、テスト、実機で確かめること |
+| [docs/RELEASE_v1.0.5.md](docs/RELEASE_v1.0.5.md) | v1.0.5 のリリースノート：一括で止める・再開する（`stop-all`・`resume-all`）、拡張の `lifecycle` |
 | [docs/RELEASE_v1.0.4.md](docs/RELEASE_v1.0.4.md) | v1.0.4 のリリースノート：グループチャットの blind 回・/propose・/fuse・メモ・耳打ち・反対役・役割 |
 | [docs/RELEASE_v1.0.3.md](docs/RELEASE_v1.0.3.md) | v1.0.3 のリリースノート：グループチャットの守り、返事のないターン、Codex の枠、名指し |
 | [docs/RELEASE_v1.0.2.md](docs/RELEASE_v1.0.2.md) | v1.0.2 のリリースノート：tmux の窓で起動する、変わる動作、v1.0.1 からの入れ替え |

@@ -32,6 +32,12 @@ Usage:
   agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
                                                   # after a hold job ended: a new one like it, and its cut-off
                                                   # interactive sessions resumed with their settings, one tmux window each
+  agentrun stop-all [--yes] [--dry-run] [--wait SECONDS]
+                                                  # record every running session and hold job,
+                                                  # then stop them (batch runs are not stopped, but those in a hold job end with it)
+  agentrun resume-all [--yes] [--no-attach] [--dry-run] [--from RECORD] [--scan]
+                                                  # after it: resume what stop-all recorded (without a record, what an
+                                                  # outage cut off), one tmux window each
   agentrun experiment|campaign [options] PROMPT  # prepare, or batch with --submit
   agentrun resume [RUN_ID|RUN_DIR] [run options] [--no-binds] [--fresh-config] [--overlap JOBID]
   agentrun resume --list
@@ -2054,6 +2060,7 @@ command_validate() {
         runtime/agentrun/overlap.py \
         runtime/agentrun/hold.py \
         runtime/agentrun/hold_entries.py \
+        runtime/agentrun/all_sessions.py \
         runtime/agentrun/auth_sync.py \
         runtime/agentrun/agent-review \
         runtime/agentrun/agent_cli.py \
@@ -3379,6 +3386,8 @@ main() {
         assist|experiment|campaign) command_prepare "$command" "$@" ;;
         resume) command_resume "$@" ;;
         hold) command_hold "$@" ;;
+        stop-all) python3 "$ROOT_DIR/runtime/agentrun/all_sessions.py" stop "$@" ;;
+        resume-all) python3 "$ROOT_DIR/runtime/agentrun/all_sessions.py" resume "$@" ;;
         history) command_history "$@" ;;
         extension) extension_tool "$@" ;;
         shared) overseer_tool shared "$@" ;;

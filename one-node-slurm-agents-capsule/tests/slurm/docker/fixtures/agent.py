@@ -506,7 +506,8 @@ if options.get("hold"):
     if os.isatty(0):
         tty.setraw(0)
         os.write(1, b"\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[>17u")
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if not options.get("ends_on_term"):  # with it, scancel ends the session at once (no KillWait)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     while True:
         time.sleep(1)
 raise SystemExit(options.get("exit_code", 0))

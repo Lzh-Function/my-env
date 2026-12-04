@@ -4,6 +4,7 @@
 
 - v1.0.1 で直したことと、変わる動作は [RELEASE_v1.0.1.md](RELEASE_v1.0.1.md) にあります。
 - v1.0.2 に入れ替えるときも、手順は同じです（`git checkout v1.0.2`）。v1.0.2 では、加えて対話セッションが既定で tmux の窓で動きます。今までどおり打った端末で動かすなら、入れ替えたあとに `agentrun tmux off` を 1 回実行します（[RELEASE_v1.0.2.md](RELEASE_v1.0.2.md)）。
+- v1.0.5 も、手順は同じです（`git checkout v1.0.5`。[RELEASE_v1.0.5.md](RELEASE_v1.0.5.md)）。
 - v1.0.4 も、手順は同じです（`git checkout v1.0.4`。[RELEASE_v1.0.4.md](RELEASE_v1.0.4.md)）。
 - v1.0.3 も、手順は同じです（`git checkout v1.0.3`）。v1.0.3 で変わるのはグループチャットと監督セッションの Claude の設定だけです（[RELEASE_v1.0.3.md](RELEASE_v1.0.3.md)）。
 - de3ffe2 から v1.0.0 までに増えた機能（監督セッション、伝言、グループチャット、拡張、`hold resume` など）も一緒に入ります。一覧は [HANDOVER.md の「最近の大きな変更」](HANDOVER.md#最近の大きな変更) にあります。

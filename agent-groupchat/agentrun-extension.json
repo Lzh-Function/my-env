@@ -7,5 +7,6 @@
       "run": "bin/agentgroup",
       "description": "3 つのモデルのグループチャット（監督セッション）を始める・再開する・記録を見る"
     }
-  ]
+  ],
+  "lifecycle": "bin/agentgroup lifecycle"
 }

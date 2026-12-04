@@ -162,6 +162,21 @@ def parse_members(text: str) -> list[str]:
     return members
 
 
+def run_lifecycle(options) -> int:
+    """running / stranded print one JSON object on stdout (what else they say goes to stderr)."""
+    import json
+
+    from . import lifecycle
+
+    if options.step in ("running", "stranded"):
+        items = lifecycle.list_running() if options.step == "running" else lifecycle.list_stranded()
+        print(json.dumps({"items": items}, ensure_ascii=False))
+        return 0
+    if options.step == "stop":
+        return lifecycle.stop(options.ids)
+    return lifecycle.resume(options.overlap, options.ids)
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         return menu()
@@ -193,6 +208,16 @@ def main(argv: list[str]) -> int:
     p.add_argument("folder", type=Path)
     p = sub.add_parser("moderate", help=argparse.SUPPRESS)
     p.add_argument("folder", type=Path)
+    # For agentrun stop-all / resume-all (the manifest's "lifecycle"): see lifecycle.py.
+    p = sub.add_parser("lifecycle", help=argparse.SUPPRESS)
+    steps = p.add_subparsers(dest="step", required=True)
+    steps.add_parser("running")
+    steps.add_parser("stranded")
+    q = steps.add_parser("stop")
+    q.add_argument("ids", nargs="+", metavar="ID")
+    q = steps.add_parser("resume")
+    q.add_argument("--overlap", required=True, metavar="JOBID")
+    q.add_argument("ids", nargs="+", metavar="ID")
     options = parser.parse_args(argv)
 
     if options.action == "moderate":
@@ -204,6 +229,8 @@ def main(argv: list[str]) -> int:
     from . import launch
 
     launch.warn_legacy_scripts()
+    if options.action == "lifecycle":
+        return run_lifecycle(options)
     if options.action == "start":
         members = parse_members(options.members)
         if options.lead not in members:

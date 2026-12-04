@@ -221,6 +221,25 @@ agentrun extension remove agent-procwatch                   # 外す
 - wizard の最初のメニューに「拡張の機能」が現れ、そこから選べます（引数なしで実行します）。
 - agentrun 自身のコマンドと同じ名前や、ほかの拡張と重なる名前は、`add` で断ります。
 
+v1.0.5 から、拡張が動かしているもの（グループチャットなど）を `agentrun stop-all`・`agentrun resume-all`（[全部止める・全部再開する](sessions.md#stop-all)）で一緒に止め・再開できます（`lifecycle`）。
+
+```json
+"lifecycle": "bin/agentgroup lifecycle"
+```
+
+- 拡張のフォルダの中のコマンドを書きます（最初の語は、拡張のフォルダの中の、実行権限のあるファイルにします。そうでないと、拡張の登録そのものを断ります）。agentrun はこれに次の語を付けて、セッションの外で実行します。環境変数は `commands` と同じく `AGENTRUN_ROOT` と `AGENTRUN_LAUNCHER` が渡り、標準入力は空です。確認の質問をしたり、tmux に入ったりしないでください。
+
+| 付ける語 | すること | 答え方 |
+| --- | --- | --- |
+| `running` | いま動いているものを答える（60 秒まで） | 標準出力に JSON を 1 つ：`{"items": [{"id": "…", "title": "…", "job": "…", "partition": "…", "runs": ["/run の絶対パス", …]}]}`。終了コード 0 |
+| `stranded` | 予定外の停止で途中で切れたもの（いま動いておらず、まだ再開していないもの）を答える（60 秒まで） | `running` と同じ |
+| `stop ID…` | それらを止める（30 分まで） | 人が読む表示。終了コードは 0（全部止めた）・1（止まらないものがある）・2（エラー） |
+| `resume --overlap JOBID ID…` | それらを、確保ジョブ JOBID の中で再開する（30 分まで） | `stop` と同じ |
+
+- `runs` には、その項目が自分で再開する run を書きます。agentrun は、それらを単独のセッションとしては再開しません。
+- 答えが JSON でない、時間切れ、終了コードが 0 でないときは、「拡張 NAME の状態を確かめられませんでした」と表示し、その拡張の分を除いて続けます。
+- `lifecycle` を知らない以前の版の agentrun は、このキーを読み飛ばします。
+
 今ある拡張は次の 2 つです。
 
 - [agent-groupchat](../../../agent-groupchat/README.md)：[グループチャット](overseer.md#group-chat)（`agentrun group`）。
