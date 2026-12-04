@@ -277,7 +277,7 @@ agentrun が動いていない実行中ジョブ（--overlap の重ね先に使�
 - run は、起動時の登録簿（`~/.agentrun/active-runs`）、今いるディレクトリ、各ジョブの作業ディレクトリの `.agent-runs` から探します。ほかの場所の run は `--scan DIR`（複数可）で追加できます。
 - 表示するのは、ジョブが `squeue` で実行中で、セッションがまだ終わっていない run です。投入済みで開始待ちのバッチジョブは表示しません。
 - セッションが異常終了して後始末されなかった run は、ジョブが動いている間は残って見えることがあります。「最終更新」が古いものは確認してください。
-- [tmux の窓](sessions.md#tmux)で動いている対話セッションには、`tmux の窓: agentrun:2（sim-a-codex。agentrun attach RUN_ID で移れます）` の行を足します（窓の属性 `@agentrun_run` から調べます）。
+- [tmux の窓](sessions.md#tmux)で動いている対話セッションには、`tmux の窓: agentrun:2（sim-a·codex。agentrun attach RUN_ID で移れます）` の行と、その窓のリポジトリのフルパス（`窓の repo: /home/…/sim-a`）を足します（窓の属性 `@agentrun_run`・`@agentrun_repo` から調べます）。`--name` で名前を付けたセッションには `名前: …` の行も出します。
 - 何も変更しない、表示だけのコマンドです。
 
 ---

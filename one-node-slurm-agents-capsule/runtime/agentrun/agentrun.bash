@@ -32,6 +32,16 @@ _agentrun_unquote_path() {
 _agentrun_complete() {
     COMPREPLY=()
     local current="${COMP_WORDS[COMP_CWORD]}" previous="${COMP_WORDS[COMP_CWORD-1]:-}" REPLY candidate
+    # agentrun quick-start: its options, and the overseer's agent.
+    if [ "${COMP_WORDS[1]:-}" = quick-start ] && [ "$COMP_CWORD" -ge 2 ]; then
+        case "$previous" in
+            --overseer) mapfile -t COMPREPLY < <(compgen -W 'claude codex antigravity' -- "$current") ;;
+            --partition|--time) ;;
+            *) [[ "$current" != -* ]] || mapfile -t COMPREPLY < <(compgen -W '--partition --time --overseer --no-overseer
+                --group --no-group --new --continue --save --save-only --yes --no-attach --help' -- "$current") ;;
+        esac
+        return 0
+    fi
     case "$previous" in
         --bind|--repo|--goal) ;;
         *) return 0 ;;

@@ -24,11 +24,14 @@ agentrun group list             # グループの一覧
 agentrun group show [GROUP] -f  # 記録を表示（-f で新しい発言を待ち続ける）
 agentrun group stop [GROUP]     # 3 つのセッションと司会を止めて tmux を閉じる（会話は残る）
 agentrun group resume [GROUP]   # 続きから再開する
+agentrun group resume --link    # 続きから再開し、チャットの窓を agentrun の tmux にもつなぐ（v1.0.6）
 ```
+
+`agentrun quick-start`（agentrun v1.0.6）は、確保ジョブと監督セッションと一緒に、このグループチャットも前回の続きから用意し、チャットの窓を `agentrun` の tmux につなぎます（[まとめて準備する](../one-node-slurm-agents-capsule/docs/manual/sessions.md#quick-start)）。
 
 wizard では、最初のメニューの「拡張の機能」→「agentrun group」から同じことができます。
 
-tmux のセッション `agentrun-group` には、次の窓ができます。起動した直後は、`chat` の窓の入力欄にいます。下の図は、1 回話し合ったあとの `chat` の窓です（会話は例です）。
+tmux のセッション `agentrun-group`（ほかのグループが動いていれば `agentrun-group-2` など）には、次の窓ができます。起動した直後は、`chat` の窓の入力欄にいます（`--link` や quick-start でつないだあとは、この窓の名前は `group·chat` です。下の「agentrun の tmux につなぐ」）。下の図は、1 回話し合ったあとの `chat` の窓です（会話は例です）。
 
 ![グループチャットの tmux の窓 chat。上が司会の表示、下があなたの入力欄、いちばん下の緑の行が窓のタブ](docs/images/group-chat.svg)
 
@@ -38,10 +41,17 @@ tmux のセッション `agentrun-group` には、次の窓ができます。起
 
 | 窓 | 中身 |
 | --- | --- |
-| `chat` | 上：チャットの流れ（司会）。下：あなたの入力欄 |
+| `chat`（つないだあとは `group·chat`） | 上：チャットの流れ（司会）。下：あなたの入力欄 |
 | `claude`・`codex`・`antigravity` | 各モデルの監督セッションの画面 |
 
-窓は `Ctrl-b n` / `Ctrl-b w` で切り替え、`Ctrl-b d` で tmux から抜けます（会話は続きます）。戻るのは `tmux attach -t agentrun-group` です。
+窓は `Ctrl-b n` / `Ctrl-b w` で切り替え、`Ctrl-b d` で tmux から抜けます（会話は続きます）。戻るのは `tmux attach -t agentrun-group` です。tmux のキーの説明は [tmux の操作](../one-node-slurm-agents-capsule/docs/manual/sessions.md#tmux-keys) にあります。
+
+**agentrun の tmux につなぐ（`--link`、v1.0.6）**：`--link` を付けると、`chat` の窓を agentrun のセッションの tmux（`agentrun`）にもつなぎます。`agentrun` に水色のタブ `group·chat` が増え、作業中のセッションのタブと `Ctrl-b n` で行き来できます。
+
+- tmux の `link-window` で、**同じ 1 つの窓**を `agentrun-group` と `agentrun` の 2 つのセッションに並べます。新しい窓を作るのでもコピーでもないので、どちらのタブで打っても同じ入力欄に入り、司会も 1 つだけです。同じ窓なので、`agentrun-group` の側でもタブの名前は `group·chat`（水色）になります。
+- 各モデルの窓はつなぎません。見るときは `Ctrl-b s` で `agentrun-group` に切り替えます。
+- 一度つないだグループは、`resume`（`agentrun resume-all` も）でまたつなぎます。動いているグループに `resume --link` を実行すると、つなぐだけです。同じタブが 2 つになることはありません。
+- 閉じるときは `agentrun group stop` です。つないだタブも閉じます。`group·chat` のタブを `Ctrl-b &` で閉じると、窓そのものが両方のセッションから消え、司会と入力欄が止まります（モデルは残るので、`agentrun group stop` で止めます）。
 
 入力欄では、ふつうの文が発言になります。行末に `\` を付けると次の行に続けて書けます。
 
@@ -103,6 +113,7 @@ tmux のセッション `agentrun-group` には、次の窓ができます。起
   2. 次に各セッションの step を止めます（`agentrun hold cancel` と同じ）。
   - 止めるのは、グループのジョブの step のうち、Slurm 上の名前が合うものだけです（司会は `agentrun-group-<グループ名>`、セッションは `agentrun-<run 名>`）。合わないものや、`squeue` が使えないときは止めずに、tmux の窓で確かめるよう表示します。
 - **再開**：`agentrun group resume` で 3 つのセッションを前の会話の続きから起動し直します。確保ジョブの時間切れ、`group stop`、Ctrl-C のどれで止まっても、話し合いの途中だったら、代表にまとめを頼むところから続けます。
+- **agentrun の tmux につなぐ**（v1.0.6）：`agentrun group start --link`・`agentrun group resume --link` は、チャットの窓を agentrun の tmux のセッション `agentrun` にもつなぎます（`tmux link-window`。同じ窓を 2 つのセッションに並べるので、コピーではありません。タブは `group·chat`、水色）。一度つないだグループは、`resume`（`resume-all` も）でまたつなぎます。動いているグループに `resume --link` を実行すると、つなぐだけです。`resume --or-start` は、グループがまだなければ新しく始めます（`agentrun quick-start` が使います）。`group stop` は、つないだ窓も閉じます（`tmux kill-session` だけでは、別のセッションにつないだ窓が残り、司会と入力欄がそこで動き続けるため）。
 - **tmux のセッションを閉じるのは自分のものだけ**（v1.0.5）：`group stop` は、そのグループが作った tmux のセッションだけを閉じ、閉じたら `group.json` の名前を消します。以前は、ずっと前に止めたグループの `group stop` が、同じ名前を使っている別のグループの tmux を閉じることがありました。
 - **一括で止める・再開する**（v1.0.5）：`agentrun stop-all` は、動いているグループを記録してから `group stop` と同じ順で止め、`agentrun resume-all` は、それらを確保ジョブの中で `group resume` と同じように再開します（ほかのセッションより先に）。グループの 3 つのモデルは、グループとしてだけ再開し、ばらばらの監督セッションとしては再開しません。予定外の停止のあとは、司会が後片付けをせずに止まったグループや、後片付けの前に止まったモデルのあるグループを「途中で切れたもの」として再開の候補に出します。agentrun とのやり取りは、拡張の `lifecycle`（`bin/agentgroup lifecycle`）で行います（[拡張の lifecycle](../one-node-slurm-agents-capsule/docs/manual/extending.md#拡張agentrun-の外のツール)）。
 - **group.json の確かめ**：参加者は `claude`・`codex`・`antigravity` をそれぞれ 1 回までにしてください。外れるとエラーになります。

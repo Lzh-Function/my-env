@@ -7,8 +7,9 @@
 Nothing of yours is touched: a tmux server of its own (TMUX_TMPDIR and HOME in a temporary folder)
 and no Slurm, no container, no agent. The windows are opened by the real code:
 
-- agentrun's session `agentrun`: tmux_windows.py `session` (the window names are those the
-  launcher gives: `<repository>-<agent>`, `overseer-<agent>`);
+- agentrun's session `agentrun`: tmux_windows.py `session` (the window names and colours are those
+  the launcher gives, by window_label and the window's kind: `<repository>·<agent>`, and
+  `監督·<agent>` with the overseer's yellow tab);
 - the group chat: agent_groupchat.launch.open_windows (the chat window split with the input pane,
   one window per model); the input pane runs the real `agentgroup say`, and the chat pane prints a
   sample record with the moderator's own printing (render.new_lines, Moderator.status).
@@ -147,15 +148,21 @@ def agentrun_screen(screens):
         "あとで戻るとき:  agentrun attach        （run を指定すると、その窓へ）",
         "窓の一覧:        agentrun ps / agentrun tmux status",
     ]
-    for name in ("overseer-claude", "myproj-codex", "myproj-claude"):
-        run = runs / name
+    workspace = screens.home / "shared/overseer"
+    workspace.mkdir(parents=True)
+    for kind, agent, where in (("overseer", "claude", workspace), ("session", "codex", repo),
+                               ("session", "claude", repo)):
+        name = tmux_windows.window_label(where, agent, kind)
+        run = runs / tmux_windows.file_stem(f"{kind}-{agent}")
         run.mkdir(parents=True)
-        lines = agent_screen if name == "myproj-claude" else [f"（{name} の画面）"]
-        script = placeholder(screens.root, name, lines)
-        rc = tmux_windows.open_session(str(run), str(repo), name, ["bash", str(script)])
+        lines = agent_screen if name == "myproj·claude" else [f"（{name} の画面）"]
+        script = placeholder(screens.root, tmux_windows.file_stem(f"{kind}-{agent}"), lines)
+        # No name given: the window is named by window_label, as the launcher's windows are.
+        rc = tmux_windows.open_session(str(run), str(where), "", ["bash", str(script)], kind=kind,
+                                       repo=str(where), agent=agent)
         if rc:
             raise RuntimeError(f"tmux_windows.open_session {name}: exit {rc}")
-    screens.wait_for("=agentrun:myproj-claude", "Ctrl-b d")
+    screens.wait_for("=agentrun:myproj·claude", "Ctrl-b d")
     return screens.screen("agentrun")
 
 
@@ -449,7 +456,7 @@ def main():
                 rows = cells(agentrun_screen(screens))
             finally:
                 screens.close()
-            badges = [(1, *find(rows, "0:shell")), (2, *find(rows, "myproj-claude*"))]
+            badges = [(1, *find(rows, "0:shell")), (2, *find(rows, "myproj·claude*"))]
             badges = [(n, r - 1, c + 2) for n, r, c in badges]  # just above the tab
             outputs[HERE / "tmux-windows.svg"] = svg(rows, "tmux attach -t agentrun", badges,
                                                      "agentrun の tmux のセッション。下の緑の行が窓のタブ")

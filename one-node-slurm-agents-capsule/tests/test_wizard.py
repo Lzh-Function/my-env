@@ -124,7 +124,7 @@ class WizardTests(unittest.TestCase):
         extra = self.root / "extra mount"
         extra.mkdir()
         # mode=resume, run=1, preview=yes, defaults, add a bind, launch=yes
-        answers = f"4\n1\ny\n\n\n\n\ny\n{extra}\n/extra:ro\n1\ny\n"
+        answers = f"4\n1\ny\n\n\n\n\ny\n{extra}\n/extra:ro\n1\n\ny\n"
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         self.assertIn("wizard-run  codex", output)
@@ -142,7 +142,7 @@ class WizardTests(unittest.TestCase):
     def test_bind_source_tab_completion_keeps_spaces_in_path(self):
         extra = self.root / "extra mount"
         extra.mkdir()
-        answers = "4\n1\nn\n\n\n\n\ny\nextr\t\n/extra:ro\n1\ny\n"
+        answers = "4\n1\nn\n\n\n\n\ny\nextr\t\n/extra:ro\n1\n\ny\n"
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         self.assertIn("Tab=パス補完", output)
@@ -154,7 +154,7 @@ class WizardTests(unittest.TestCase):
         first.mkdir()
         second.mkdir()
         # add first, add second, remove one (first), remove all, decline adding, launch
-        answers = f"4\n1\nn\n\n\n\n\ny\n{first}\n/first:ro\n2\n{second}\n/second:ro\n3\n1\n4\nn\ny\n"
+        answers = f"4\n1\nn\n\n\n\n\ny\n{first}\n/first:ro\n2\n{second}\n/second:ro\n3\n1\n4\nn\n\ny\n"
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         self.assertIn("bind を1つ除く（一覧から選択）", output)
@@ -218,7 +218,7 @@ class WizardTests(unittest.TestCase):
 
     def test_declining_resume_creates_nothing(self):
         before = (self.original / "session.json").read_text()
-        rc, output = self.execute(self.args, "4\n1\nn\n\n\n\n\nn\nn\n")
+        rc, output = self.execute(self.args, "4\n1\nn\n\n\n\n\nn\n\nn\n")
         self.assertEqual(rc, 0, output)
         self.assertIn("起動を取りやめました", output)
         self.assertFalse((self.parent / "latest").exists())
@@ -237,11 +237,34 @@ class WizardTests(unittest.TestCase):
     def test_new_assist_flow_still_dispatches_normally(self):
         # 最後の起動処理だけを stub にして既存の新規 run 導線を検証する。
         script = 'source "$1"; command_prepare() { printf "PREPARE_MODE=%s\\n" "$1"; }; command_wizard'
-        rc, output = self.execute([], "1\n1\n1\n1\n\n\n\n\n\n\n\nn\nn\nn\n\n\ny\n",
+        rc, output = self.execute([], "1\n1\n1\n1\n\n\n\n\n\n\n\nn\nn\nn\n\n\n\ny\n",
                                   command=["bash", "-c", script, "bash", str(LAUNCHER)])
         self.assertEqual(rc, 0, output)
         self.assertIn("PREPARE_MODE=assist", output)
         self.assertNotIn("再開対象", output)
+
+    def test_the_name_question_names_new_and_resumed_sessions(self):
+        # v1.0.6: a new interactive session asks for a name (empty: none) ...
+        script = 'source "$1"; command_prepare() { printf "PREPARE_ARGS=%s\\n" "$*"; }; command_wizard'
+        rc, output = self.execute([], "1\n1\n1\n1\n\n\n\n\n\n\n\nn\nn\nn\n\n\n実験 A\ny\n",
+                                  command=["bash", "-c", script, "bash", str(LAUNCHER)])
+        self.assertEqual(rc, 0, output)
+        self.assertIn("セッションの名前: 実験 A", output)
+        self.assertIn("--name '実験 A'", output)  # the command shown to repeat it
+        self.assertIn("--name 実験 A", next(l for l in output.splitlines() if l.startswith("PREPARE_ARGS=")))
+        # ... and a resume starts from the run's name: Enter keeps it, and the new run has it too.
+        sys_path = str(LAUNCHER.parent)
+        subprocess.run(["python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import run_names; "
+                        "run_names.assign(sys.argv[2], '前の名前')", sys_path, str(self.original)],
+                       env=self.env, check=True)
+        rc, output = self.execute(self.args, "4\n1\nn\n\n\n\n\nn\n\ny\n")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("> 前の名前", output)
+        self.assertIn("セッションの名前: 前の名前", output)
+        resumed = (self.parent / "latest").resolve()
+        name = subprocess.run(["python3", str(LAUNCHER.parent / "run_names.py"), "get", str(resumed)], env=self.env,
+                              capture_output=True, text=True).stdout.strip()
+        self.assertEqual(name, "前の名前")
 
     def test_gum_backend_uses_same_ready_choices(self):
         gum = self.bin / "gum"
@@ -260,7 +283,7 @@ class WizardTests(unittest.TestCase):
         self.assertFalse((self.parent / "latest/home").exists())
 
     def test_back_from_resource_keeps_editable_values(self):
-        answers = "4\n1\nn\n\n16000M\n:back\n12000M\n\n\nn\ny\n"
+        answers = "4\n1\nn\n\n16000M\n:back\n12000M\n\n\nn\n\ny\n"
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         self.assertIn("> 16000M", output)
@@ -268,7 +291,7 @@ class WizardTests(unittest.TestCase):
 
     def test_back_from_agent_keeps_selected_default(self):
         script = 'source "$1"; command_prepare() { printf "PREPARE_AGENT=%s\\n" "$AGENT"; }; command_wizard --agent codex'
-        answers = "1\n:back\n1\n\n1\n\n\n\n\n\n\n\nn\nn\nn\n\n\ny\n"
+        answers = "1\n:back\n1\n\n1\n\n\n\n\n\n\n\nn\nn\nn\n\n\n\ny\n"
         rc, output = self.execute([], answers, command=["bash", "-c", script, "bash", str(LAUNCHER)])
         self.assertEqual(rc, 0, output)
         self.assertIn("PREPARE_AGENT=codex", output)
@@ -279,7 +302,7 @@ class WizardTests(unittest.TestCase):
         state_file.write_text(json.dumps({"cwd": str(self.root), "agent": "unsupported",
                                           "agents": "claude,unsupported", "reviewers": "unsupported"}))
         script = 'source "$1"; command_prepare() { printf "SELECTED=%s ARGS=%s\\n" "$AGENT" "$*"; }; command_wizard'
-        answers = "1\n1\n1\n1\n\n\n\n\n\n\n\nn\nn\nn\n\n\ny\n"
+        answers = "1\n1\n1\n1\n\n\n\n\n\n\n\nn\nn\nn\n\n\n\ny\n"
         rc, output = self.execute([], answers, command=["bash", "-c", script, "bash", str(LAUNCHER)])
         self.assertEqual(rc, 0, output)
         self.assertIn("SELECTED=claude ARGS=assist", output)
@@ -306,7 +329,7 @@ class WizardTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         values = [call[call.index("--value") + 1] for call in calls if call[0] == "input"]
-        self.assertEqual(values, ["12000M", "2", "02:00:00"])
+        self.assertEqual(values, ["12000M", "2", "02:00:00", ""])  # the last: the session's name
 
     def test_cancel_at_menu_or_input_creates_no_run_or_defaults(self):
         for answers in (":cancel\n", "4\n1\nn\n:cancel\n", "4\n1\nn\n\x04\n", "4\n1\nn\n\x1b\n", "4\n1\nn\n\x03\n"):
@@ -328,7 +351,7 @@ class WizardTests(unittest.TestCase):
     def test_previous_defaults_and_bind_paths_are_restored(self):
         extra = self.root / "extra mount"
         extra.mkdir()
-        answers = f"4\n1\nn\n\n\n\n\ny\n{extra}\n/extra:ro\n1\ny\n"
+        answers = f"4\n1\nn\n\n\n\n\ny\n{extra}\n/extra:ro\n1\n\ny\n"
         rc, output = self.execute(self.args, answers)
         self.assertEqual(rc, 0, output)
         state_file = Path(self.env["HOME"]) / ".agentrun/wizard-last"
@@ -386,7 +409,7 @@ command_wizard "$@"
         bind = self.root / "template data"
         bind.mkdir()
         script = 'source "$1"; shift; command_prepare() { printf "PREPARE %s\\n" "$*"; }; command_wizard "$@"'
-        answers = "1\n1\n1\n\n\n\n\n\n\n\n1\nn\nn\n\ny\ngpu-a\ny\n"
+        answers = "1\n1\n1\n\n\n\n\n\n\n\n1\nn\nn\n\ny\ngpu-a\n\ny\n"
         rc, output = self.execute([], answers, command=["bash", "-c", script, "bash", str(LAUNCHER),
                                                         "--agent", "codex", "--bind", f"{bind}:/data:ro"])
         self.assertEqual(rc, 0, output)
@@ -395,7 +418,7 @@ command_wizard "$@"
         self.assertIn(f"{bind}:/data:ro", saved["args"])
         (Path(self.env["HOME"]) / ".agentrun/wizard-last").unlink()
         # First menu (launch) → mode → template (2 = gpu-a after "do not use") → keep it unchanged → launch.
-        rc, output = self.execute([], "1\n1\n2\n\n\ny\n", command=["bash", "-c", script, "bash", str(LAUNCHER)])
+        rc, output = self.execute([], "1\n1\n2\n\n\n\ny\n", command=["bash", "-c", script, "bash", str(LAUNCHER)])
         self.assertEqual(rc, 0, output)
         self.assertIn("を変更しますか？", output)
         self.assertIn("テンプレート: gpu-a（変更なし）", output)

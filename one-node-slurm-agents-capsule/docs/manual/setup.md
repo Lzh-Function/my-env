@@ -10,6 +10,7 @@ agentrun を使い始めるまでの準備です。コマンドの登録、コ�
   - [コマンドの登録](#コマンドの登録)
   - [コンテナイメージのビルド（初回必須）](#コンテナイメージのビルド初回必須)
   - [認証情報の登録と最初の実行](#認証情報の登録と最初の実行)
+  - [使う機能に応じた設定](#使う機能に応じた設定)
 - [実行前の確認](#実行前の確認)
   - [エージェントの一覧](#エージェントの一覧)
   - [設定ファイルの検証](#設定ファイルの検証)
@@ -154,6 +155,22 @@ smoke-test    00:10:00
 ```bash
 agentrun assist --agent codex --partition <partition> --time 02:00:00
 ```
+
+### 使う機能に応じた設定
+
+ふつうのセッション（`assist`・`resume`・一括実行・確保ジョブ）は、ここまでで使えます。次の機能は、設定するまで使えません。使うものだけ設定します。
+
+| 使いたいもの | 必要な設定 | コマンド |
+| --- | --- | --- |
+| 監督セッション（`agentrun overseer`） | 共有フォルダ | `agentrun shared set DIR` |
+| グループチャット（`agentrun group`） | 共有フォルダと、拡張 agent-groupchat の登録 | `agentrun shared set DIR` と `agentrun extension add ~/workspace/my-env/agent-groupchat` |
+| procwatch（長時間のプロセスの起動と見守り） | 拡張 agent-procwatch の登録 | `agentrun extension add ~/workspace/my-env/agent-procwatch` |
+| まとめて準備する（`agentrun quick-start`） | なし。監督セッションも用意するなら共有フォルダ、グループチャットも用意するなら加えて agent-groupchat の登録 | `agentrun quick-start --partition <partition> --save`（初回。次からは `agentrun quick-start` だけ） |
+
+- 共有フォルダ（`DIR`）は、ログインノードと計算ノードから同じパスで見える、作業領域の中のフォルダにします。セッションがマウントするリポジトリの中には置きません。詳しくは [監督セッション](overseer.md#overseer) にあります。
+- 拡張は 1 回登録すれば、次に起動するセッションから使われます。詳しくは [スキル・拡張](extending.md) にあります。
+- 対話セッションは、既定で tmux の窓で開きます（[tmux の窓で起動する](sessions.md#tmux)）。打った端末で動かしたいときは `agentrun tmux off` を 1 回実行します。tmux を使ったことがなければ、[tmux の操作](sessions.md#tmux-keys) を見てください。
+- 設定が済んだら、次からはログインのたびに `agentrun quick-start` で、確保ジョブ・tmux・監督セッション・グループチャットをまとめて用意できます（[まとめて準備する](sessions.md#quick-start)）。共有フォルダや拡張がなければ、その分だけを飛ばします。
 
 ## 実行前の確認
 
@@ -307,7 +324,7 @@ agentrun dry-run assist --agent codex --partition <partition> --show-mounts
 
 `install.sh --apply` は、コマンドと Bash 補完のシンボリックリンクを登録し、未作成の秘密情報ファイルをテンプレートから用意します。`uninstall.sh --apply` は、コマンドと補完の登録を削除します。リポジトリ内の設定、秘密情報ファイル、`.agent-runs/` は削除しません。`~/.agentrun`（認証ストア、会話履歴、テンプレート、起動設定の記録 `launch-digests`、run の置き場所の記録 `runs-folders`、認証の受け渡しの記録 `auth-delivered/`、確保ジョブの鍵 `hold-keys/` など）も残ります。要らなければ手で消してください。
 
-古い版（de3ffe2 など）から入れ替えるときは、[de3ffe2 から v1.0.5 に入れ替える](../UPGRADE_FROM_DE3FFE2.md) を見てください。同じフォルダで入れ替えるなら、`install.sh` の実行は要りません。
+古い版（de3ffe2 など）から入れ替えるときは、[de3ffe2 から v1.0.6 に入れ替える](../UPGRADE_FROM_DE3FFE2.md) を見てください。同じフォルダで入れ替えるなら、`install.sh` の実行は要りません。
 
 ---
 

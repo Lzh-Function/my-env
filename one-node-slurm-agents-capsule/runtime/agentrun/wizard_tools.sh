@@ -5,6 +5,7 @@ WIZARD_TOP_LAUNCH='agentrun を起動する（新規・会話の再開）'
 WIZARD_TOP_TOOLS='その他の機能（実行中の一覧、ログ、会話履歴、テンプレート、認証、点検など）'
 WIZARD_TOP_OVERSEER='監督セッションを起動・再開する（全プロジェクトのセッションを読んで、進捗などの質問に答える）'
 WIZARD_TOP_EXTENSIONS='拡張の機能（登録した拡張が足したコマンド）'
+WIZARD_TOP_QUICK='作業を始める（quick-start：確保ジョブ・tmux・監督セッション・グループチャットをまとめて用意する）'
 WIZARD_DRY_RUN=0 WIZARD_FROM_MENU=0 WIZARD_DONE=0
 WIZARD_EXPORT_DIR_FILE="$HOME/.agentrun/wizard-export-dir"
 
@@ -62,6 +63,7 @@ command_wizard() {
         local -a top=("$WIZARD_TOP_LAUNCH" "$WIZARD_TOP_TOOLS" "$WIZARD_TOP_OVERSEER")
         # Shown only when a registered extension adds commands (agentrun-extension.json "commands").
         [ -z "$(wizard_python extensions.py commands 2>/dev/null)" ] || top+=("$WIZARD_TOP_EXTENSIONS")
+        top+=("$WIZARD_TOP_QUICK")
         choice="$(wizard_select 'agentrun wizard — 何をしますか？' "${top[@]}")" || rc=$?
         case "$rc" in
             0) ;;
@@ -73,6 +75,7 @@ command_wizard() {
             "$WIZARD_TOP_LAUNCH") wizard_launch || rc=$? ;;
             "$WIZARD_TOP_OVERSEER") wizard_overseer || rc=$? ;;
             "$WIZARD_TOP_EXTENSIONS") wizard_extension_commands || rc=$? ;;
+            "$WIZARD_TOP_QUICK") wizard_quick_start || rc=$? ;;
             *) wizard_tools || rc=$? ;;
         esac
         case "$rc" in
@@ -324,7 +327,7 @@ wizard_run_actions() {
             "$export") wizard_exec '会話履歴の保存' wizard_cli history "$run" || rc=$? ;;
             "$watch") wizard_exec '会話履歴の回収（ジョブの終了まで待ちます。Ctrl+C で戻る）' wizard_cli history --watch "$run" || rc=$? ;;
             "$template") wizard_run_template "$run" || rc=$? ;;
-            "$resume") wizard_exec '会話の再開' wizard_cli resume "$run" || rc=$? ;;
+            "$resume") _AGENTRUN_ASK_NAME=1 wizard_exec '会話の再開' wizard_cli resume "$run" || rc=$? ;;
             "$message") wizard_run_message "$run" || rc=$? ;;
         esac
         wizard_menu_rc "$rc" || return $?
@@ -697,16 +700,99 @@ wizard_overseer() {
     [ "$rc" -eq 0 ] || return "$rc"
     if [ "$choice" = "$new" ]; then
         agent="$(wizard_select 'エージェントを選んでください' claude codex antigravity)" || return $?
-        wizard_confirm "$agent で監督セッションを起動しますか？（対話セッションです。作業フォルダ: $shared/overseer）" 1 || {
+        local name='' line item
+        wizard_ask name "$WIZARD_NAME_PROMPT" '' wizard_valid_name || return $?
+        local -a args=(--agent "$agent")
+        [ -z "$name" ] || args+=(--name "$name")
+        wizard_confirm "$agent で監督セッションを起動しますか？（対話セッションです。作業フォルダ: $shared/overseer${name:+。名前: $name}）" 1 || {
             rc=$?; [ "$rc" -eq 1 ] && return 10; return "$rc"; }
         trap - INT TERM
         WIZARD_DONE=1
-        printf '\nwizard を使わずに同じ起動をするコマンド:\n  agentrun overseer --agent %s\n\n' "$agent"
-        command_overseer --agent "$agent"
+        line="agentrun overseer"
+        for item in "${args[@]}"; do line+=" $(wizard_shell_quote "$item")"; done
+        printf '\nwizard を使わずに同じ起動をするコマンド:\n  %s\n\n' "$line"
+        command_overseer "${args[@]}"
     else
         trap - INT TERM
         WIZARD_DONE=1
         printf '\nwizard を使わずに同じ再開をするコマンド:\n  agentrun overseer resume\n\n'
-        command_overseer resume
+        _AGENTRUN_ASK_NAME=1 command_overseer resume
     fi
+}
+
+# ---------------------------------------------------------------------------
+# quick-start: the hold job, agentrun's tmux session, the overseer and the group chat at once
+# ---------------------------------------------------------------------------
+
+# Put the default (the saved choice) first, so Enter takes it.
+wizard_default_first() {
+    local default="$1" item
+    shift
+    WIZARD_ORDERED=("$default")
+    for item in "$@"; do [ "$item" = "$default" ] || WIZARD_ORDERED+=("$item"); done
+}
+
+wizard_quick_start() {
+    local shared fields choice line item rc=0
+    local -a info=() args=() WIZARD_ORDERED=()
+    local PARTITION="${PARTITION:-}"  # wizard_new_hold's fallback default (set when launching)
+    shared="$(wizard_python overseer.py shared get 2>/dev/null || true)"
+    if [ -z "$shared" ]; then
+        if wizard_confirm '監督セッションとグループチャットには共有フォルダが必要です。今設定しますか？（いいえなら、確保ジョブと tmux だけを用意します）' 1; then
+            wizard_shared || return $?
+            shared="$(wizard_python overseer.py shared get 2>/dev/null || true)"
+        else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; rc=0; fi
+    fi
+    # The saved defaults: partition, time, overseer agent or none, group on/off, continue/new,
+    # whether the group chat extension is registered.
+    fields="$(wizard_python quick_start.py --show-defaults 2>&1)" || { wizard_banner "quick-start の既定を読めません: $fields"; return 0; }
+    mapfile -t info <<< "$fields"
+    if [ -z "$(hold_tool list 2>/dev/null)" ]; then
+        wizard_banner '確保ジョブがないので、新しく作ります。' || return $?
+        WIZARD_NEW_HOLD_PARTITION="${info[0]}" WIZARD_NEW_HOLD_TIME="${info[1]}"
+        wizard_new_hold || rc=$?
+        case "$rc" in 0) ;; 11) return 0 ;; *) return "$rc" ;; esac
+        args+=(--partition "$WIZARD_NEW_HOLD_PARTITION")
+        [ -z "$WIZARD_NEW_HOLD_TIME" ] || args+=(--time "$WIZARD_NEW_HOLD_TIME")
+    fi
+    local overseer=none group=off
+    if [ -n "$shared" ]; then
+        local none='なし（監督セッションを起動しない）'
+        local default="${info[2]}"
+        [ "$default" != none ] || default="$none"
+        wizard_default_first "$default" claude codex antigravity "$none"
+        choice="$(wizard_select '監督セッションのエージェント（先頭が前回保存した設定）' "${WIZARD_ORDERED[@]}")" || return $?
+        if [ "$choice" = "$none" ]; then args+=(--no-overseer); else overseer="$choice"; args+=(--overseer "$choice"); fi
+        if [ "${info[5]}" = 1 ]; then
+            local yes='グループチャットも起動する' no='グループチャットは起動しない'
+            if [ "${info[3]}" = on ]; then wizard_default_first "$yes" "$no"; else wizard_default_first "$no" "$yes"; fi
+            choice="$(wizard_select 'グループチャット（チャットの窓を tmux のセッション agentrun につなぎます）' "${WIZARD_ORDERED[@]}")" || return $?
+            if [ "$choice" = "$yes" ]; then group=on; args+=(--group); else args+=(--no-group); fi
+        fi
+        if [ "$overseer" != none ] || [ "$group" = on ]; then
+            local again='前回の続きにする' fresh='新しく始める'
+            if [ "${info[4]}" = new ]; then wizard_default_first "$fresh" "$again"; else wizard_default_first "$again" "$fresh"; fi
+            choice="$(wizard_select '監督セッションとグループチャットを、前回の続きにしますか？（なければ新しく始めます）' "${WIZARD_ORDERED[@]}")" || return $?
+            if [ "$choice" = "$fresh" ]; then args+=(--new); else args+=(--continue); fi
+        fi
+    fi
+    line="agentrun quick-start"
+    for item in "${args[@]}"; do line+=" $(wizard_shell_quote "$item")"; done
+    printf '\nwizard を使わずに同じ準備をするコマンド:\n  %s\n' "$line"
+    # Asked above already (the hold job's partition and time): no question in the command itself.
+    wizard_exec '作業を始める（quick-start）' wizard_cli quick-start "${args[@]}" --yes --no-attach || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    if wizard_confirm 'この選び方を、次回の quick-start の既定として保存しますか？' 0; then
+        wizard_cli quick-start "${args[@]}" --save-only || true
+    else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; rc=0; fi
+    if command -v tmux >/dev/null 2>&1 && tmux has-session -t '=agentrun' 2>/dev/null; then
+        if wizard_confirm 'tmux のセッション agentrun に入りますか？（窓 0 の shell で agentrun assist などを始められます）' 1; then
+            # Entering tmux ends the wizard: the terminal becomes the tmux client.
+            trap - INT TERM
+            WIZARD_DONE=1
+            wizard_cli attach || rc=$?
+            return "$rc"
+        else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; rc=0; fi
+    fi
+    return 0
 }

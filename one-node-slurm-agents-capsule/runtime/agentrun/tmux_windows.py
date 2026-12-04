@@ -18,7 +18,10 @@ another window. agentrun's own shell window is told apart by the window option @
 
 Each window learns which run it shows from the window option @agentrun_run (set by the launcher on
 the host), never from the run folder, which the session's container can write: `agentrun attach
-RUN` and `agentrun ps` read it.
+RUN` and `agentrun ps` read it. Window names are only for people (window_label): "<folder>·<agent>",
+"<name>·<agent>" for a session given --name (run_names.py), "監督·<agent>" for an overseer. The
+host also sets @agentrun_kind (session, overseer or group), which colours overseer and group tabs,
+and @agentrun_repo (the repository's full path, for agentrun ps and agentrun tmux status).
 
 Whether to use windows: --no-tmux (one launch) > AGENTRUN_TMUX=on|off > `agentrun tmux on|off`
 (saved in ~/.agentrun/tmux.json) > on. Without tmux or a terminal, sessions start in place.
@@ -37,14 +40,27 @@ import shlex
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
+import run_names
 import safe_files
 
 SESSION = "agentrun"
 TARGET = f"={SESSION}"  # exact: `agentrun` would also match a session named agentrun-group
 RUN_OPTION = "@agentrun_run"
 SHELL_OPTION = "@agentrun_shell"
+KIND_OPTION = "@agentrun_kind"
+REPO_OPTION = "@agentrun_repo"
+KINDS = ("session", "overseer", "group")
+# Tab colours of the kinds (only on those windows: ~/.tmux.conf and the other tabs stay as they are).
+COLOURS = {"overseer": "yellow", "group": "cyan"}
+DEFAULT_FORMATS = {"window-status-format": "#I:#W#{?window_flags,#{window_flags}, }",
+                   "window-status-current-format": "#I:#W#{?window_flags,#{window_flags}, }"}
+SEPARATOR = "\u00b7"
+OVERSEER_LABEL = "監督"
+GROUP_WINDOW = "group" + SEPARATOR + "chat"
+WIDTH = 40  # columns of a window name (a wide character counts 2)
 SHELLS = {"bash", "sh", "zsh", "fish", "tcsh", "csh", "ksh", "dash", "mksh", "yash"}
 ON = {"on", "1", "yes", "true"}
 OFF = {"off", "0", "no", "false"}
@@ -236,13 +252,89 @@ def remove(path):
         pass
 
 
-def clean_name(name):
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:40] or "session"
+def char_width(char):
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def display_width(text):
+    return sum(char_width(char) for char in text)
+
+
+def clip(text, width):
+    """TEXT cut to WIDTH columns, ending with … when it was cut."""
+    if display_width(text) <= width:
+        return text
+    kept, used = [], 0
+    for char in text:
+        if used + char_width(char) > width - 1:
+            break
+        kept.append(char)
+        used += char_width(char)
+    return "".join(kept) + "…"
+
+
+def clean_name(name, width=WIDTH):
+    """A window name: printable characters (Unicode included), whitespace as single spaces, no
+    control characters and no '#' (tmux formats), at most WIDTH columns."""
+    kept = []
+    for char in str(name):
+        if char.isspace():
+            kept.append(" ")
+        elif char != "#" and not unicodedata.category(char).startswith("C"):
+            kept.append(char)
+    return clip(" ".join("".join(kept).split()), width) or "session"
+
+
+def printable(text):
+    """TEXT on one line without control characters: what agentrun prints of a window's options and
+    name (tmux -F output passes them through raw, and @agentrun_repo may come from an older run's
+    session.json, which its container could write)."""
+    return "".join(" " if char.isspace() else char for char in str(text)
+                   if char.isspace() or not unicodedata.category(char).startswith("C"))
+
+
+def file_stem(name):
+    """NAME as a file name part (window scripts are named after their window)."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")[:40] or "window"
+
+
+def window_label(repo, agent, kind="session", name="", others=()):
+    """The name of a session's window: "<folder>·<agent>" ("<parent>/<folder>·<agent>" when OTHERS,
+    the repositories of the other session windows, hold another folder of the same name),
+    "<name>·<agent>" for a named session, "監督·<agent>" or "監督·<name>" for an overseer."""
+    agent = clean_name(agent or "agent", 16)
+    if kind == "group":
+        return GROUP_WINDOW
+    if kind == "overseer":
+        head = OVERSEER_LABEL + SEPARATOR
+        return head + clean_name(name or agent, WIDTH - display_width(head))
+    if not name:
+        path = os.path.realpath(str(repo)) if repo else ""
+        name = os.path.basename(path) or path or "session"
+        if any(os.path.basename(other) == name and other != path for other in others):
+            parent = os.path.basename(os.path.dirname(path))
+            name = f"{parent}/{name}" if parent else name
+    tail = SEPARATOR + agent
+    return clean_name(name, max(8, WIDTH - display_width(tail))) + tail
+
+
+def window_repos():
+    """The repositories (full paths) of the session windows of agentrun's tmux session."""
+    try:
+        output = tmux("list-windows", "-t", TARGET, "-F", f"#{{{KIND_OPTION}}}\t#{{{REPO_OPTION}}}")
+    except TmuxError:
+        return []
+    found = []
+    for line in output.splitlines():
+        kind, _, repo = line.partition("\t")
+        if kind == "session" and repo:
+            found.append(repo)
+    return found
 
 
 def taken_names():
     try:
-        return set(tmux("list-windows", "-t", TARGET, "-F", "#{window_name}").split())
+        return set(tmux("list-windows", "-t", TARGET, "-F", "#{window_name}").splitlines())
     except TmuxError:
         return set()
 
@@ -257,8 +349,9 @@ def unique_name(base, taken):
     return name
 
 
-def add_window(name, cwd, script, run=None):
-    """A new window (in the background) running SCRIPT; returns its window id."""
+def add_window(name, cwd, script, run=None, kind=None, repo=None):
+    """A new window (in the background) running SCRIPT; returns its window id. KIND and REPO go to
+    the window's options (set_kind)."""
     try:
         window = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"{TARGET}:", "-n", name,
                       "-c", str(cwd), "bash " + shlex.quote(str(script))).strip()
@@ -267,7 +360,44 @@ def add_window(name, cwd, script, run=None):
         raise
     if run is not None:
         mark(window, run)
+    if kind:
+        set_kind(window, kind, repo)
     return window
+
+
+def global_format(option):
+    """The window-status format the person's tmux uses (its global value), or tmux's default."""
+    for args in (("show-options", "-gwv", option), ("show-options", "-gv", option)):
+        try:
+            value = tmux(*args).rstrip("\n")
+        except TmuxError:
+            continue
+        if value:
+            return value
+    return DEFAULT_FORMATS[option]
+
+
+def set_kind(window, kind, repo=None):
+    """Mark WINDOW (an id) as a session, overseer or group window (@agentrun_kind), with its
+    repository (@agentrun_repo); overseer and group tabs get their colour. Only these windows'
+    own options change; a tmux too old for one of them just shows the tab as before."""
+    if kind not in KINDS:
+        raise ValueError(f"unknown window kind: {kind}")
+    try:
+        tmux("set-option", "-w", "-t", window, KIND_OPTION, kind)
+        if repo:
+            tmux("set-option", "-w", "-t", window, REPO_OPTION, printable(os.path.realpath(str(repo))))
+    except TmuxError:
+        return
+    colour = COLOURS.get(kind)
+    if not colour:
+        return
+    for option, style in (("window-status-format", f"#[fg=black,bg={colour}]"),
+                          ("window-status-current-format", f"#[fg=black,bg={colour},bold]")):
+        try:
+            tmux("set-option", "-w", "-t", window, option, style + global_format(option) + "#[default]")
+        except TmuxError:
+            pass
 
 
 def mark(window, run):
@@ -315,13 +445,16 @@ def session_body(cwd, argv, banner=""):
                     "read -r _ || true"]
 
 
-def open_session(run, cwd, name, argv):
+def open_session(run, cwd, name, argv, kind="session", repo=None, agent=""):
     """Open a window running ARGV for RUN and bring it to the front. Exit code 3: no window was made
-    (the caller starts the session in place)."""
+    (the caller starts the session in place). Without NAME the window is named by window_label
+    (with the name the run was given, if any)."""
     try:
         ensure_session(cwd)
+        if not name:
+            name = window_label(repo or cwd, agent, kind, run_names.get(run), window_repos())
         name = unique_name(name, taken_names())
-        window = add_window(name, cwd, write_script(session_body(cwd, argv), name="session"), run)
+        window = add_window(name, cwd, write_script(session_body(cwd, argv), name="session"), run, kind, repo)
     except (TmuxError, OSError, ValueError) as error:  # ValueError: safe_files.UnsafePath (a link in ~/.agentrun)
         print(f"tmux の窓を作れませんでした: {error}", file=sys.stderr)
         return 3
@@ -339,19 +472,21 @@ def open_session(run, cwd, name, argv):
 # ---------------------------------------------------------------------------
 
 def windows():
-    """{run folder (resolved): (window id, "session:index", window name)} for every marked window."""
+    """{run folder (resolved): (window id, "session:index", window name, repository or "")} for
+    every marked window."""
     if not available():
         return {}
     try:
         output = tmux("list-windows", "-a", "-F",
-                      f"#{{window_id}}\t#{{session_name}}:#{{window_index}}\t#{{window_name}}\t#{{{RUN_OPTION}}}")
+                      f"#{{window_id}}\t#{{session_name}}:#{{window_index}}\t#{{{RUN_OPTION}}}\t"
+                      f"#{{{REPO_OPTION}}}\t#{{window_name}}")
     except TmuxError:
         return {}
     found = {}
     for line in output.splitlines():
-        parts = line.split("\t", 3)
-        if len(parts) == 4 and parts[3]:
-            found[parts[3]] = (parts[0], parts[1], parts[2])
+        parts = line.split("\t", 4)
+        if len(parts) == 5 and parts[2]:
+            found[parts[2]] = (parts[0], parts[1], parts[4], parts[3])
     return found
 
 
@@ -376,7 +511,7 @@ def attach(target=""):
             print(f"{target} の tmux の窓が見つかりません（tmux の外で起動したか、窓が閉じています。"
                   "agentrun ps で窓のあるセッションを確かめられます）", file=sys.stderr)
             return 1
-        window, place, _ = found
+        window, place = found[0], found[1]
         if not place.startswith(SESSION + ":"):
             # A session that runs in another tmux session (a window of yours, or the group chat).
             tmux("select-window", "-t", window)
@@ -399,11 +534,16 @@ def status():
         return 0
     if has_session():
         try:
-            listing = tmux("list-windows", "-t", TARGET, "-F", "  #{window_index}: #{window_name}")
+            listing = tmux("list-windows", "-t", TARGET, "-F",
+                           f"#{{window_index}}\t#{{{REPO_OPTION}}}\t#{{window_name}}")
         except TmuxError:
             listing = ""
         print(f"tmux のセッション {SESSION}: あり（agentrun attach で入れます）")
-        sys.stdout.write(listing)
+        for line in listing.splitlines():
+            index, _, rest = line.partition("\t")
+            repo, _, name = rest.partition("\t")
+            name, repo = printable(name), printable(repo)
+            print(f"  {printable(index)}: {name}" + (f"  （{repo}）" if repo else ""))
     else:
         print(f"tmux のセッション {SESSION}: なし")
     return 0
@@ -417,7 +557,10 @@ def main(argv=None):
     p = sub.add_parser("session")
     p.add_argument("--run", required=True)
     p.add_argument("--cwd", required=True)
-    p.add_argument("--name", required=True)
+    p.add_argument("--name", default="", help="the window's name (default: window_label)")
+    p.add_argument("--kind", default="session", choices=("session", "overseer"))
+    p.add_argument("--repo", default="")
+    p.add_argument("--agent", default="")
     p.add_argument("argv", nargs=argparse.REMAINDER)
     p = sub.add_parser("attach")
     p.add_argument("run", nargs="?", default="")
@@ -431,7 +574,8 @@ def main(argv=None):
         command = options.argv[1:] if options.argv[:1] == ["--"] else options.argv
         if not command:
             parser.error("session needs a command after --")
-        return open_session(options.run, options.cwd, options.name, command)
+        return open_session(options.run, options.cwd, options.name, command, options.kind, options.repo or None,
+                            options.agent)
     if options.action == "attach":
         try:
             return attach(options.run)

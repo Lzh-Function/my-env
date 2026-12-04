@@ -32,6 +32,13 @@ Usage:
   agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
                                                   # after a hold job ended: a new one like it, and its cut-off
                                                   # interactive sessions resumed with their settings, one tmux window each
+  agentrun quick-start [--partition P] [--time T] [--overseer AGENT|--no-overseer] [--group|--no-group]
+                       [--new|--continue] [--save] [--save-only] [--yes] [--no-attach]
+                                                  # get ready to work: a hold job (made and waited for if none),
+                                                  # agentrun's tmux session, an overseer window (default claude,
+                                                  # continuing its last conversation) and the group chat linked in;
+                                                  # running it again leaves what is there. --save keeps the choices
+                                                  # in ~/.agentrun/quick-start.json
   agentrun stop-all [--yes] [--dry-run] [--wait SECONDS]
                                                   # record every running session and hold job,
                                                   # then stop them (batch runs are not stopped, but those in a hold job end with it)
@@ -98,6 +105,10 @@ Options:
   --no-hold           start a separate Slurm job even when a hold job exists
   --no-tmux           start this interactive session in this terminal, not in a window of
                       agentrun's tmux session (also AGENTRUN_TMUX=off or agentrun tmux off)
+  --name TEXT         name this session (assist, overseer, resume; up to 60 characters):
+                      its tmux tab shows it instead of the folder, and it becomes the
+                      conversation's history title. A resume keeps the earlier name unless
+                      --name is given (--name '' removes it). Not saved in templates
   --bind SRC:DST[:OPTIONS]  extra bind mount (repeatable); OPTIONS: ro|rw
   --no-binds          clear inherited extra bind mounts
   --fresh-config      resume using repository CLI settings instead of saved preferences
@@ -994,6 +1005,7 @@ command_template() {
             parse_run_args "${rest[@]+"${rest[@]}"}"
             [ -z "$OVERLAP_JOB" ] || printf '注意: --overlap はテンプレートに保存しません（起動時に選びます）\n' >&2
             [ -z "$PROMPT" ] || printf '注意: prompt はテンプレートに保存しません\n' >&2
+            [ "$SESSION_NAME_GIVEN" -eq 0 ] || printf '注意: --name はテンプレートに保存しません\n' >&2
             template_state_args || return $?
             template_tool save "$name" --mode "${mode:-${TEMPLATE_MODE:-assist}}" --agent "$AGENT" --submit "$SUBMIT" \
                 "${force[@]+"${force[@]}"}" -- "${TEMPLATE_STATE[@]}" ;;
@@ -2061,6 +2073,9 @@ command_validate() {
         runtime/agentrun/hold.py \
         runtime/agentrun/hold_entries.py \
         runtime/agentrun/all_sessions.py \
+        runtime/agentrun/tmux_windows.py \
+        runtime/agentrun/run_names.py \
+        runtime/agentrun/quick_start.py \
         runtime/agentrun/auth_sync.py \
         runtime/agentrun/agent-review \
         runtime/agentrun/agent_cli.py \
@@ -2287,6 +2302,7 @@ parse_run_args() {
     HOLD_JOB="" HOLD_FIELDS=""
     NO_HOLD=0
     NO_TMUX=0
+    SESSION_NAME="" SESSION_NAME_GIVEN=0
     TEMPLATE_NAME=""
     TEMPLATE_MODE=""
     EXTRA_BINDS=()
@@ -2318,6 +2334,8 @@ parse_run_args() {
                 OVERLAP_JOB="$2"; shift 2 ;;
             --no-hold) NO_HOLD=1; shift ;;
             --no-tmux) NO_TMUX=1; shift ;;
+            --name) [ "$#" -ge 2 ] || { printf -- '--name には値が必要です\n' >&2; exit 2; }
+                session_name_arg "$2"; shift 2 ;;
             --bind) EXTRA_BINDS+=("$2"); shift 2 ;;
             --no-binds) EXTRA_BINDS=(); shift ;;
             --allow-fuse) ALLOW_FUSE=1; shift ;;
@@ -2559,12 +2577,35 @@ session_window_wanted() {
     tmux_tool "${args[@]}"
 }
 
-# The window's name: the repository's folder (or overseer) and the agent, like hold resume's windows.
-session_window_name() {
-    local run_dir="$1" repo_abs="$2" agent
+# What tmux_windows.py names the window by (window_label, like hold resume's windows): the kind
+# (overseer or session), the repository and the agent. The run folder was written by this launch
+# just now, before any container could write in it.
+session_window_args() {
+    local run_dir="$1" repo_abs="$2" agent kind=session
     agent="$(sed -n 's/^agent: //p' "$run_dir/capsule.yaml" 2>/dev/null | head -n 1)"
-    if [ -f "$run_dir/overseer.json" ]; then printf 'overseer-%s' "${agent:-agent}"
-    else printf '%s-%s' "$(basename "$repo_abs")" "${agent:-agent}"; fi
+    if [ "${OVERSEER:-0}" -eq 1 ] || [ -f "$run_dir/overseer.json" ]; then kind=overseer; fi
+    SESSION_WINDOW_ARGS=(--kind "$kind" --repo "$repo_abs" --agent "${agent:-agent}")
+}
+
+name_tool() {
+    python3 "$ROOT_DIR/runtime/agentrun/run_names.py" "$@"
+}
+
+# --name TEXT of assist, overseer and resume: the name as run_names.py keeps it (exit 2 when too long).
+session_name_arg() {
+    SESSION_NAME="$(name_tool clean -- "$1")" || exit 2
+    SESSION_NAME_GIVEN=1
+}
+
+# Give RUN_DIR its name (SESSION_NAME when --name was given, else the name of the run it resumes).
+# A name that cannot be saved does not stop the launch.
+assign_session_name() {
+    local run_dir="$1" source="${2:-}"
+    local -a args=(set "$run_dir")
+    [ "${SESSION_NAME_GIVEN:-0}" -eq 0 ] || args+=("--name=$SESSION_NAME")
+    [ -z "$source" ] || args+=(--from "$source")
+    [ "${SESSION_NAME_GIVEN:-0}" -eq 1 ] || [ -n "$source" ] || return 0
+    name_tool "${args[@]}" || printf '警告: セッションの名前を保存できませんでした（起動はこのまま続けます）\n' >&2
 }
 
 # In a tmux window: agentrun attach and agentrun ps find the run from the window's option (set
@@ -2593,7 +2634,9 @@ run_interactive_session() {
     local run_dir="$1" repo_abs="$2"; shift 2
     if session_window_wanted "$run_dir" "$repo_abs"; then
         local window_rc=0
-        tmux_tool session --run "$run_dir" --cwd "$PWD" --name "$(session_window_name "$run_dir" "$repo_abs")" -- \
+        local -a SESSION_WINDOW_ARGS
+        session_window_args "$run_dir" "$repo_abs"
+        tmux_tool session --run "$run_dir" --cwd "$PWD" "${SESSION_WINDOW_ARGS[@]}" -- \
             "$ROOT_DIR/runtime/agentrun/agentrun" __window-session "$run_dir" "$repo_abs" "$EXEC_SHA256" "$@" || window_rc=$?
         [ "$window_rc" -eq 3 ] || return "$window_rc"
         printf 'この端末でそのまま起動します\n' >&2
@@ -2764,6 +2807,7 @@ command_prepare() {
     run_dir="$(allocate_run_dir "$mode" "$AGENT")" || return $?
     write_plan "$mode" "$AGENT" "$REPO" "$GOAL" "$GPUS" "$TIME_LIMIT" "$PROMPT" "$run_dir" "$PARTITION" "$launch" || return $?
     report_run_dir "$run_dir" || return $?
+    assign_session_name "$run_dir"
     printf '起動の準備をしました: %s\n' "$run_dir"
     if [ "$launch" = interactive ]; then
         local repo_abs
@@ -3046,10 +3090,15 @@ command_resume() {
     local -a RESUME_SAVED_ARGS=()
     remember_review_environment
     local -a overrides=()
+    local resume_name="" resume_name_given=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -h|--help) usage; return 0 ;;
             --list) list=1; shift ;;
+            --name)
+                [ "$#" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; return 2; }
+                resume_name="$(name_tool clean -- "$2")" || return 2
+                resume_name_given=1; shift 2 ;;
             --preview) preview=1; shift ;;
             --fresh-config) RESUME_FRESH_CONFIG=1; shift ;;
             --time|--mem|--cpus|--bind|--partition|--gpus|--repo|--goal|--secrets-file|--overlap)
@@ -3107,6 +3156,17 @@ command_resume() {
         printf '\n警告: この run の起動設定（launch.json、無ければ apptainer_exec.sh）は、agentrun が保存したときのままだと確かめられません（以前の版で作った run か、保存のあとで書き換えられたものです）。\n上の作業リポジトリ・目標ファイル・bind mount・秘密情報ファイル%sを確かめてから答えてください。\n' \
             "$([ "$overseer_from_run" -eq 1 ] && printf '・監督セッションとしての再開')" >&2
     fi
+    # From the wizard (overseer resume, the run menu): the name, Enter keeping the current one.
+    if [ "${_AGENTRUN_ASK_NAME:-0}" = 1 ] && [ "$resume_name_given" -eq 0 ]; then
+        local current_name asked_name
+        current_name="$(name_tool get "$source" 2>/dev/null || true)"
+        WIZARD_UI=plain wizard_ask asked_name "$WIZARD_NAME_PROMPT" "$current_name" wizard_valid_name || status=$?
+        case "$status" in
+            0) [ "$asked_name" = "$current_name" ] || { resume_name="$asked_name"; resume_name_given=1; } ;;
+            10) printf '再開を中止しました。新しい実行は作成していません。\n'; return 0 ;;
+            *) return "$status" ;;
+        esac
+    fi
     if [ "${_AGENTRUN_RESUME_CONFIRMED:-0}" -ne 1 ] || [ "$confirm_anyway" -eq 1 ]; then
         # Confirmation precedes run allocation, auth staging, and all scheduler calls.
         WIZARD_UI=plain wizard_confirm 'この設定を引き継いで再開しますか？' 0 || status=$?
@@ -3124,6 +3184,9 @@ command_resume() {
     # terminal relay (and an inbox message's reply check) may count from now.
     printf '%s\n' "$(date +%s)" > "$run_dir/live/.agent_stopped_at"
     printf 'resume: %s → %s\n' "$(basename "$source")" "$(basename "$run_dir")"
+    # The name given now, else the resumed run's (hold resume and resume-all windows keep theirs).
+    SESSION_NAME="$resume_name" SESSION_NAME_GIVEN="$resume_name_given"
+    assign_session_name "$run_dir" "$source"
     local -a SRUN_ARGS
     interactive_srun_args "$mode" "$(basename "$run_dir")"
     note_hold_member "$run_dir"
@@ -3386,6 +3449,7 @@ main() {
         assist|experiment|campaign) command_prepare "$command" "$@" ;;
         resume) command_resume "$@" ;;
         hold) command_hold "$@" ;;
+        quick-start) python3 "$ROOT_DIR/runtime/agentrun/quick_start.py" "$@" ;;
         stop-all) python3 "$ROOT_DIR/runtime/agentrun/all_sessions.py" stop "$@" ;;
         resume-all) python3 "$ROOT_DIR/runtime/agentrun/all_sessions.py" resume "$@" ;;
         history) command_history "$@" ;;

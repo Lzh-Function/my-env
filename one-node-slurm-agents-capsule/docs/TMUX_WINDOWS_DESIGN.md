@@ -67,6 +67,7 @@ agentrun assist …
 - 対象は `=agentrun`（完全一致。`agentrun-group` などに前方一致しないように）。tmux の中から呼ばれたときは、その tmux サーバー（`TMUX` が指すソケット）を使います。
 - セッションがなければ `new-session -d -s agentrun -n shell` で作ります。窓 0 は、端末の環境変数を書いたスクリプトで、打ったディレクトリに移ってから `exec "$SHELL" -l` します。窓に `@agentrun_shell 1` を付けます。セッションの `mouse` を `on` にします（作ったときだけ。あとで利用者が変えたら、そのまま）。
 - セッションの窓は `new-window -d` で作り、名前は「リポジトリのフォルダ名-エージェント」（監督セッションは `overseer-エージェント`）を英数字と `._-` にして 40 文字までに切り、重なれば `-2` などを付けます。`-n` で名前を付けるので、tmux の自動の名前付けは働きません。
+  - v1.0.6 から、名前は `tmux_windows.window_label` が付けます：「フォルダ名·エージェント」（`·` は U+00B7）、同じフォルダ名の別のリポジトリの窓があれば「親/フォルダ名·エージェント」、`--name` があれば「名前·エージェント」、監督セッションは「監督·エージェント」（名前があれば「監督·名前」）、つないだグループチャットの窓は `group·chat`。`clean_name` は表示できる文字（日本語を含む）を残し、制御文字と `#` だけを除いて、40 桁（全角は 2 桁）までに切ります。窓には `@agentrun_kind`（`session`・`overseer`・`group`）と `@agentrun_repo` を付け、`overseer` と `group` の窓だけ、`window-status-format`・`window-status-current-format` を窓の設定として、利用者の全体の書式を黄色・水色の地で包んだものにします。窓の見分け（`attach`・`ps`・`stop-all`）は今までどおり `@agentrun_run` だけで、名前は使いません。
 - 移り方：`select-window` のあと、tmux の中なら `switch-client -t =agentrun`、外なら `attach-session -t =agentrun`（打った端末の agentrun はここで待ち、`Ctrl-b d` で抜けると「tmux から抜けました」を出して終わる）。画面を映すクライアントがない tmux の中（スクリプトから）では切り替えられないので、「agentrun attach で開けます」と出して終わります。
 
 ### 窓のスクリプトと環境変数

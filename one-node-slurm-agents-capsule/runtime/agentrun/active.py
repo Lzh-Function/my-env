@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+import run_names
 import run_settings
 import sessions
 import tmux_windows
@@ -79,6 +80,7 @@ def describe(run, now):
         "batch": bool(read(run / "live/hold_job.txt")), "step": read(run / "live/slurm_step_id.txt"),
         "queued": not read(run / "live/slurm_job_id.txt"),
         "task": "" if task in ("", "initialized") else task,
+        "name": run_names.get(run),
     }
 
 
@@ -87,7 +89,8 @@ text = sessions.safe_line
 
 
 def show(jobs, runs, others, places=None):
-    """places: {run folder (resolved): (window id, "session:index", name)} of the tmux windows."""
+    """places: {run folder (resolved): (window id, "session:index", window name[, repository])} of
+    the tmux windows (tmux_windows.windows)."""
     places = places or {}
     if not runs:
         print("実行中の agentrun はありません。")
@@ -113,11 +116,14 @@ def show(jobs, runs, others, places=None):
                 kind = "overlap" if item["overlap"] else "ジョブ本体"
             print(text(f"{'└─' if last else '├─'} {item['run'].name}  {item['agent']} {item['mode']}  {kind}  "
                         f"repo={short_path(item['repo'])}" + (f"  最終更新 {item['updated']}" if item["updated"] else "")))
-            details = [f"作業: {item['task']}"] if item["task"] else []
+            details = [f"名前: {item['name']}"] if item.get("name") else []
+            if item["task"]:
+                details.append(f"作業: {item['task']}")
             details.append(short_path(str(item["run"])))
             place = places.get(str(item["run"].resolve()))
             if place:
                 details.append(f"tmux の窓: {place[1]}（{place[2]}。agentrun attach {item['run'].name} で移れます）")
+                details.append(f"  窓の repo: {place[3] if len(place) > 3 and place[3] else item['repo']}")
             for detail in details:
                 print(("   " if last else "│  ") + "  " + text(detail))
     idle_holds = [job_id for job_id in others if jobs[job_id]["name"] == HOLD_NAME]

@@ -1,6 +1,6 @@
-# de3ffe2 から v1.0.5 に入れ替える
+# de3ffe2 から v1.0.6 に入れ替える
 
-ログインノードで動いている agentrun（コミット `de3ffe2`）を、最新の v1.0.5 に入れ替える手順です。チェックアウトのフォルダはそのままで、中身だけを入れ替えます。途中の版を順に入れる必要はなく、`git pull` 1 回で入れ替わります。
+ログインノードで動いている agentrun（コミット `de3ffe2`）を、最新の v1.0.6 に入れ替える手順です。チェックアウトのフォルダはそのままで、中身だけを入れ替えます。途中の版を順に入れる必要はなく、`git pull` 1 回で入れ替わります。
 
 - 入れ替えで入る変更は、各版のリリースノートにあります。
 
@@ -10,9 +10,10 @@
   | [v1.0.2](RELEASE_v1.0.2.md) | 対話セッションが、既定で tmux の窓で動く（[3 の冒頭](#3-入れ替えた後の確認)） |
   | [v1.0.3](RELEASE_v1.0.3.md)・[v1.0.4](RELEASE_v1.0.4.md) | グループチャットと監督セッションの改良 |
   | [v1.0.5](RELEASE_v1.0.5.md) | 動いているセッションを一括で止め（`agentrun stop-all`）、あとで一括で再開する（`agentrun resume-all`） |
+  | [v1.0.6](RELEASE_v1.0.6.md) | ログインしたら作業の準備をまとめて済ませる `agentrun quick-start`（[3-11](#3-11-新しい機能を使えるようにする)）。tmux のタブの名前が `sim-a·codex`・`監督·claude` の形になり、監督セッションとグループチャットのタブに色が付く。`--name` でセッションに名前を付けられる |
 
 - de3ffe2 から v1.0.0 までに増えた機能（監督セッション、伝言、グループチャット、拡張、`hold resume` など）も一緒に入ります。一覧は [HANDOVER.md の「最近の大きな変更」](HANDOVER.md#最近の大きな変更) にあります。
-- 途中の版（v1.0.1〜v1.0.4）にしたいときも、手順は同じです。2 で `git checkout v1.0.N` にします。
+- 途中の版（v1.0.1〜v1.0.5）にしたいときも、手順は同じです。2 で `git checkout v1.0.N` にします。
 - 下の例では、チェックアウトを `~/workspace/my-env`、agentrun のフォルダを `~/workspace/my-env/one-node-slurm-agents-capsule` としています。自分の場所に読み替えてください。
 
 ## 目次
@@ -28,7 +29,7 @@
 
 1. 動いているものをすべて止め、自動の書き出しを止め、控えを取る。
 2. `git pull --ff-only` で入れ替える。
-3. 点検し、短いセッションで新しい守りが効いていることを確かめてから、自動の書き出しと確保ジョブを戻す。
+3. 点検し、短いセッションで新しい守りが効いていることを確かめてから、自動の書き出しと確保ジョブを戻す。最後に、使いたい新しい機能の設定をする（[3-11](#3-11-新しい機能を使えるようにする)）。
 
 いちばん大事なのは、**入れ替えるときに agentrun のジョブとプロセスが 1 つも動いていないこと**です。フォルダ名が同じなので、`git pull` した瞬間に、動いているセッションのフック・スキル・`/opt/agentrun` と、終わるときに呼ぶ後片付けが、新しい版に替わります。古い版と新しい版を混ぜた動きは試していません。
 
@@ -52,7 +53,7 @@ squeue -u $USER -t PENDING,RUNNING,SUSPENDED,CONFIGURING,COMPLETING -o '%i %j %T
 squeue --steps -u $USER                                                              # 自分の step（--overlap で重ねたものも）
 ```
 
-- de3ffe2 には `agentrun stop-all` がないので、ここは手で確かめて止めます。v1.0.5 にしたあとは、次の入れ替えやクラスタの停止の前に `agentrun stop-all` で一括で止め、`agentrun resume-all` で一括で再開できます。
+- de3ffe2 には `agentrun stop-all` がないので、ここは手で確かめて止めます。新しい版にしたあとは、次の入れ替えやクラスタの停止の前に `agentrun stop-all` で一括で止め、`agentrun resume-all` で一括で再開できます。
 - 名前で絞らずに、出たジョブと step をすべて見ます。agentrun で起動したものが 1 つもなければ次へ進みます。
 - 名前で見分けられるのは、確保ジョブ（`agentrun-hold`）と一括実行（`agentrun-assist-claude` など）だけです。de3ffe2 の対話セッションのジョブには名前を付けていないので、名前は `bash` になります。コマンドの欄（`%o`）も手がかりにして、agentrun の対話セッションが残っていないか確かめます。
 - agentrun のものが残っていれば、終わるのを待つか止めます。
@@ -128,14 +129,14 @@ ls -1 <リポジトリ>/.agent-runs | grep -vc '^\.'
 
 ```bash
 cd ~/workspace/my-env
-git pull --ff-only                           # main（= v1.0.5）にする
-git describe --tags                          # v1.0.5 で始まることを確かめる（v1.0.5-2-g… のように後ろが付くのは、v1.0.5 のあとの文書の直し）
+git pull --ff-only                           # main（= v1.0.6）にする
+git describe --tags                          # v1.0.6 で始まることを確かめる（v1.0.6-2-g… のように後ろが付くのは、v1.0.6 のあとの文書の直し）
 ```
 
-タグで指定したいときは `git fetch --tags && git checkout v1.0.5` でもかまいません（ブランチから外れた状態になるので、あとで `git checkout main` に戻します）。
+タグで指定したいときは `git fetch --tags && git checkout v1.0.6` でもかまいません（ブランチから外れた状態になるので、あとで `git checkout main` に戻します）。
 
-- **`install.sh` は要りません**。フォルダ名が同じなので、`~/.local/bin/agentrun` と Bash 補完のリンクはそのまま使えます。`install.sh` 自体も de3ffe2 から v1.0.5 まで変わっていません（実行しても、同じリンクを張り直すだけです）。
-- **イメージの作り直しも要りません**。イメージの定義（`base-system.def`）も de3ffe2 から v1.0.5 まで変わっていません。
+- **`install.sh` は要りません**。フォルダ名が同じなので、`~/.local/bin/agentrun` と Bash 補完のリンクはそのまま使えます。`install.sh` 自体も de3ffe2 から v1.0.6 まで変わっていません（実行しても、同じリンクを張り直すだけです）。
+- **イメージの作り直しも要りません**。イメージの定義（`base-system.def`）も de3ffe2 から v1.0.6 まで変わっていません。
 - このあとの作業は、新しく開いた端末で行います（古い版を読み込んだ端末を使わないため）。
 
 ## 3. 入れ替えた後の確認
@@ -281,6 +282,57 @@ ls -d <リポジトリ>/.agent-runs/*/home 2>/dev/null
 - 終わった run に `home/` が残っていたら、`agentrun history RUN_ID` で会話を保存し直してから、その `home/` を消します。
 - 理由：de3ffe2 では、後片付けの前に止まった一括実行の `home/`（認証ファイルの写し）が残ることがありました。新しい版はこれから止まるものの `home/` は消しますが、前から残っているものは消しません。
 
+### 3-11. 新しい機能を使えるようにする
+
+de3ffe2 のあとに増えた機能のうち、次のものは設定するまで使えません。設定しなくても、ふつうのセッション（`assist`・`resume`・一括実行・確保ジョブ）は今までどおり動きます。使うものだけ設定してください。
+
+| 使いたいもの | 必要な設定 |
+| --- | --- |
+| 監督セッション（`agentrun overseer`） | 共有フォルダ |
+| グループチャット（`agentrun group`） | 共有フォルダと、拡張 agent-groupchat の登録 |
+| procwatch（長時間のプロセスの起動と見守り） | 拡張 agent-procwatch の登録 |
+| まとめて準備する（`agentrun quick-start`） | なし（確保ジョブと tmux だけなら設定は要らない）。監督セッションも用意するなら共有フォルダ、グループチャットも用意するなら、加えて拡張 agent-groupchat の登録 |
+
+**共有フォルダを設定する**
+
+```bash
+agentrun shared set /work/USER/agentrun-shared   # 例。ログインノードと計算ノードから同じパスで見える、作業領域の中のフォルダ
+agentrun shared                                  # 設定を確かめる
+```
+
+- セッションが `/workspace` にマウントするリポジトリの中には置かないでください（グループチャットの記録がセッションから見えてしまうため）。
+- 設定すると、このログインノードでこれまでに使ったプロジェクトが一覧に入り、以後は `agentrun` で起動するたびに足されます。漏れたものは `agentrun shared scan` で集め直すか、`agentrun shared add FOLDER` で足します。
+- wizard では「その他の機能」→「環境の点検と設定」→「共有フォルダを設定する」です。
+- 詳しくは [監督セッション](manual/overseer.md#overseer) にあります。
+
+**拡張を登録する**
+
+```bash
+agentrun extension add ~/workspace/my-env/agent-groupchat   # agentrun group が使えるようになる
+agentrun extension add ~/workspace/my-env/agent-procwatch   # 次に起動するセッションから procwatch が入る
+agentrun extension list                                     # 登録を確かめる
+```
+
+- 登録は `~/.agentrun/extensions.json` に入り、1 回だけで済みます。外すときは `agentrun extension remove 名前` です。
+- 登録した拡張は、次に起動するセッションから使われます。動いているセッションは変わりません。
+- 拡張のフォルダは、計算ノードからも同じパスで読める必要があります。このチェックアウトの中にあるものなら、agentrun 自体が計算ノードで動いている時点で満たしています。
+- agent-procwatch の `./install.sh` は、agentrun の外で `procwatch` を使うためのものです。agentrun で使うだけなら要りません。
+- wizard では「その他の機能」→「スキル・拡張の追加と目標ファイル」→「拡張」です。
+- それぞれが何をするかは [スキル・拡張](manual/extending.md)、[agent-groupchat の README](../../agent-groupchat/README.md)、[agent-procwatch の README](../../agent-procwatch/README.md#agentrun-で使う) にあります。
+
+**ログインしたら quick-start で始める**（v1.0.6）
+
+上の設定が済んだら、次からはログインするたびに次の 1 行で作業を始められます。
+
+```bash
+agentrun quick-start            # 確保ジョブ（なければ作って待つ）・tmux の agentrun・監督セッション（claude、前回の続き）・グループチャット（拡張があれば）
+```
+
+- はじめての実行で確保ジョブがなければ、パーティションのノードの資源を表示して、作るかを尋ねます。パーティションと時間は `--partition`・`--time` で指定し、`--save` を付けると次回からの既定になります（`agentrun quick-start --partition <partition> --time 1-00:00:00 --save`）。
+- 最後に tmux の窓 0（`shell`）に入ります。ふつうのセッションは、そこで `agentrun assist` か `agentrun wizard` を実行して始めます。
+- tmux を使ったことがなければ、[tmux の操作](manual/sessions.md#tmux-keys) を先に読んでください（タブの切り替え、抜ける・戻る、画面をさかのぼる）。
+- wizard では、最初のメニューの「作業を始める（quick-start）」です。詳しくは [まとめて準備する](manual/sessions.md#quick-start) にあります。
+
 ## 4. 実機で確かめてほしいこと
 
 疑似クラスタ（Docker）では確かめましたが、実際のクラスタでは確かめていないものです。結果がおかしければ、開発担当に知らせてください。
@@ -304,7 +356,7 @@ ls -d <リポジトリ>/.agent-runs/*/home 2>/dev/null
 
 新しい版で困ったときは、de3ffe2 に戻せます。
 
-1. **動いているものを止める**：`agentrun stop-all` で、対話セッション・確保ジョブ・グループチャットをまとめて止められます。一括実行は止めないので、終わるのを待つか `scancel` します。そのあと 1-2・1-3 と同じことを確かめ、tmux のセッション `agentrun` と `agentrun-group`（2 つ目からは `agentrun-group-2` など）も閉じます。待ち行列の確保ジョブと一括実行も残さないでください。
+1. **動いているものを止める**：`agentrun stop-all` で、対話セッション・確保ジョブ・グループチャットをまとめて止められます。一括実行は止めないので、終わるのを待つか `scancel` します。そのあと 1-2・1-3 と同じことを確かめ、tmux のセッション `agentrun` と `agentrun-group`（2 つ目からは `agentrun-group-2` など）も閉じます（`agentrun` につないだグループチャットの窓は、`agentrun group stop` か `stop-all` で閉じます）。待ち行列の確保ジョブと一括実行も残さないでください。
    - 理由：新しい版の確保ジョブのスクリプトは `hold.py dispatch … --signed` を呼びますが、de3ffe2 の `hold.py` はこれを知らないので、待っていた確保ジョブは始まった瞬間に終わります。de3ffe2 からの投入は署名がないので、動いている新しい版の確保ジョブは受け付けません。新しい版で投入した一括実行は `run_checked.sh` を呼びますが、de3ffe2 にはこのファイルがありません。
    - de3ffe2 には `agentrun resume-all` がないので、`stop-all` で止めたセッションは、戻したあとは 1 つずつ `agentrun resume RUN_ID` で再開します。
 2. **自動の書き出しを止める**：`agentrun history schedule --off`。
@@ -329,6 +381,7 @@ ls -d <リポジトリ>/.agent-runs/*/home 2>/dev/null
 | `~/.agentrun/shared.json`、`extensions.json` | 共有フォルダと拡張の登録（v1.0.0 から） |
 | `~/.agentrun/tmux.json`、`tmux-windows/` | tmux の窓で起動するかの設定と、窓の記録（v1.0.2 から） |
 | `~/.agentrun/stop-all/` | `stop-all` で止めたものの記録（v1.0.5 から） |
+| `~/.agentrun/quick-start.json`、`run-names.json` | `quick-start` の既定と、`--name` で付けたセッションの名前（v1.0.6 から） |
 
 新しい版で作った run も、ふつうの run なら de3ffe2 で再開できます（`launch.json` の形は同じです）。監督セッション、拡張、グループチャットは de3ffe2 にない機能なので、それを使った run は同じようには続けられません。
 

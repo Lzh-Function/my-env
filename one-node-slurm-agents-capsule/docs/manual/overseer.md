@@ -22,6 +22,8 @@ agentrun overseer --agent claude                 # 監督セッションを起�
 agentrun overseer resume                         # 前の会話を再開（run を選ぶ）
 ```
 
+ログインのたびに起動するなら、`agentrun quick-start` が確保ジョブの中で前回の監督セッション（既定は claude）の続きを、`agentrun` の tmux の黄色いタブ `監督·claude` で開きます（もう動いていれば、もう 1 つは起動しません。[まとめて準備する](sessions.md#quick-start)）。`--name` で名前を付けると、タブは `監督·名前` になります。
+
 起動したら、「今週の進捗は？何をしたっけ」「プロジェクト X の昨日の作業は？」「昨夜のバッチは終わった？」のように尋ねます。
 
 **共有フォルダ**
@@ -126,6 +128,7 @@ agentrun send RUN --wait 300 "テストは通った？"                         
 agentrun extension add ~/workspace/my-env/agent-groupchat   # 最初に 1 回
 agentrun group                                               # メニュー（始める・再開する・記録を見る・閉じる）
 agentrun group start [--lead claude] [--rounds 5]            # 確保ジョブの中で起動して tmux に入る
+agentrun group resume --link --no-attach                     # 前回の続きを、agentrun の tmux のタブとしても開く（v1.0.6）
 ```
 
 1. あなたが下の入力欄で発言すると、代表のモデル（既定は claude）が最初に答えます。
@@ -136,7 +139,8 @@ agentrun group start [--lead claude] [--rounds 5]            # 確保ジョブ�
 
 | 項目 | 内容 |
 | --- | --- |
-| 画面 | tmux のセッション `agentrun-group`。窓 `chat` の上がチャットの流れ、下があなたの入力欄。窓 `claude`・`codex`・`antigravity` で各モデルの画面を眺められる |
+| 画面 | tmux のセッション `agentrun-group`。窓 `chat`（quick-start や `--link` で `agentrun` につないだあとは、どちらのセッションでも `group·chat`）の上がチャットの流れ、下があなたの入力欄。窓 `claude`・`codex`・`antigravity` で各モデルの画面を眺められる |
+| `agentrun` の tmux につなぐ（v1.0.6） | `agentrun group start --link`・`group resume --link`（`agentrun quick-start` も）は、チャットの窓を `agentrun` の tmux にもつなぐ。水色のタブ `group·chat` が増え、セッションの窓と `Ctrl-b n` で行き来できる。新しい窓ではなく、同じ 1 つの窓を 2 つの tmux のセッションに並べる（tmux の `link-window`）ので、どちらで打っても同じ入力欄に入る。モデルの窓は `Ctrl-b s` で `agentrun-group` に切り替えて見る。一度つないだグループは `resume`・`resume-all` でもつなぎ直し、`group stop` はつないだタブも閉じる。`group·chat` のタブを `Ctrl-b &` で閉じないこと（[グループチャットのタブ](sessions.md#linked-window)） |
 | 入力欄のコマンド | `/lead MODEL`（代表を替える）、`/rounds N`（周回の上限）、`/stop`（今の話し合いを止める）、`/skip`（答えているモデルを待たずに次へ）、`/mute MODEL`・`/unmute MODEL`（名指しか代表の指名のときだけ話す）、`/rejoin MODEL`（休ませたモデルを戻す）、`/budget MODEL N`（1 回の話し合いで話す回数の上限）、`/quota [N\|off]`（Codex の利用枠を表示、N% で休ませる）、`/help` |
 | 話し合いの形（v1.0.4） | `/blind on`（最初の回は、全員が互いを見ずに同時に答える）、`/propose 質問`（全員が案を出し、名前を伏せて A・B・C で並べる。`/pick A` で選ぶと名前を明かす）、`/fuse compare\|checklist [now]`（代表のまとめ方。`now` で直前の話し合いを締め直す）、`/whisper MODEL 文`（そのモデルにだけ渡す）、`/devil MODEL`（反対役）、`/role MODEL 役割`。各モデルは返答の最後の `【メモ】` に、ユーザーだけへの本音を書ける（ほかのモデルには渡さない） |
 | 返事がないとき | 本文がない、CLI のエラー（返答の先頭が CLI 自身のエラーの行。利用枠の上限、ログイン切れ）、時間切れ（30 分）、`/skip` は「返事なし」として記録し、パスとは数えない。Claude のターンがエラーで終わったときは、すぐ分かる。利用枠の上限とログイン切れはすぐ、ほかも 2 回続けばそのモデルを休ませる（`/rejoin` で戻す）。あとから届いた返事は「遅れて届いた返事」として残す。記録が 5 分動かないときと、送った発言が入力欄に残っていそうなときは、チャット窓に知らせる |

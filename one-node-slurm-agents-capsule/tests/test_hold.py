@@ -345,7 +345,7 @@ class HoldResumeTests(HoldBase):
         self.assertEqual(sorted(r.name for r in interactive), [cut.name, late.name])
         self.assertEqual([r.name for r in batched], [batch.name])
         self.assertEqual(hold.window_names([cut, late, cut]),
-                         ["second_repo-codex", "other_repo-claude", "second_repo-codex-2"])
+                         ["second repo·codex", "other repo·claude", "second repo·codex-2"])
         # Once resumed by `hold resume`, never again.
         (folder / "resumed.json").write_text(json.dumps({"runs": [str(cut.resolve())]}))
         self.assertEqual([r.name for r in hold.stranded(folder)[0]], [late.name])
@@ -420,8 +420,8 @@ class HoldResumeTests(HoldBase):
         self.assertIn(str(new_folder.resolve()), (Path(self.env["HOME"]) / ".agentrun/hold-folders.txt").read_text())
         # v1.0.2: in agentrun's tmux session, after its shell window (where commands typed open windows).
         windows = subprocess.run(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"],
-                                 env=env, capture_output=True, text=True).stdout.split()
-        self.assertEqual(windows, ["shell", "second_repo-codex", "other_repo-claude"])
+                                 env=env, capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(windows, ["shell", "second repo·codex", "other repo·claude"])
         deadline = time.time() + 15
         while time.time() < deadline and len(record.read_text().splitlines() if record.exists() else []) < 2:
             time.sleep(0.2)
@@ -430,16 +430,16 @@ class HoldResumeTests(HoldBase):
         self.assertEqual(lines, sorted([f"{self.root}|resume {cut.name} --overlap 7777|1|kept|none|1",
                                         f"{self.root}|resume {late.name} --overlap 7777|1|kept|none|1"]))
         # When the session ends, the window waits for Enter and closes.
-        pane = subprocess.run(["tmux", "capture-pane", "-p", "-t", "=agentrun:second_repo-codex"], env=env,
+        pane = subprocess.run(["tmux", "capture-pane", "-p", "-t", "=agentrun:second repo·codex"], env=env,
                               capture_output=True, text=True).stdout
         self.assertIn("この窓のセッションは終わりました（exit=0）。Enter で窓を閉じます。", pane)
-        subprocess.run(["tmux", "send-keys", "-t", "=agentrun:second_repo-codex", "Enter"], env=env, check=True)
+        subprocess.run(["tmux", "send-keys", "-t", "=agentrun:second repo·codex", "Enter"], env=env, check=True)
         deadline = time.time() + 10
-        while time.time() < deadline and "second_repo-codex" in subprocess.run(
+        while time.time() < deadline and "second repo·codex" in subprocess.run(
                 ["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"], env=env, capture_output=True,
                 text=True).stdout:
             time.sleep(0.2)
-        self.assertNotIn("second_repo-codex", subprocess.run(
+        self.assertNotIn("second repo·codex", subprocess.run(
             ["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"], env=env, capture_output=True,
             text=True).stdout)
 
@@ -452,8 +452,8 @@ class HoldWizardTests(HoldBase):
 
     def test_a_hold_job_is_the_default_place(self):
         self.hold_job()
-        # mode, agent, interactive, where=Enter (the hold job), repo, binds, fuse, secrets, goal, save, launch
-        rc, output = self.wizard(["1", "1", "1", "", str(self.second), "n", "n", "n", "", "", "y"])
+        # mode, agent, interactive, where=Enter (the hold job), repo, binds, fuse, secrets, goal, save, name, launch
+        rc, output = self.wizard(["1", "1", "1", "", str(self.second), "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn(f"確保ジョブに載せる: job {HOLD}", output)
         line = next(l for l in output.replace("\r", "").splitlines() if l.startswith("PREPARE_ARGS="))
@@ -462,8 +462,8 @@ class HoldWizardTests(HoldBase):
 
     def test_a_new_hold_job_is_made_at_launch(self):
         # mode, agent, interactive, where=new hold job, partition (default), time (partition limit),
-        # repo, binds, fuse, secrets, goal, save, launch
-        rc, output = self.wizard(["1", "1", "1", "2", "", "", str(self.second), "n", "n", "n", "", "", "y"])
+        # repo, binds, fuse, secrets, goal, save, name, launch
+        rc, output = self.wizard(["1", "1", "1", "2", "", "", str(self.second), "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn("partition gpu のノード node01 を確保します: CPU 64 / メモリ 512000MB（全部）/ GPU 4", output)
         self.assertIn("agentrun hold start --partition gpu", output)

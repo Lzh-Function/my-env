@@ -796,6 +796,46 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("新規 0 件", self.history_cli("export-md", str(vault)))
         self.assertEqual(sorted(p.name for p in vault.glob("*.md")), ["2026-11-20 1100 表の作成.md", "図のメモ.md"])
 
+    def test_a_name_given_on_resume_titles_the_conversation_after_clear_that_it_continues(self):
+        # v1.0.6: `agentrun resume RUN --name X` names the part of the conversation the resume
+        # continues (the one after /clear), not the run's first conversation.
+        import run_names
+        home = self.root / "home"
+        home.mkdir()
+        environment = patch.dict(os.environ, HOME=str(home))
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.initialize("claude")
+        project = self.store / ".claude/projects/-workspace"
+
+        def turn(session, kind, text, stamp):
+            content = text if kind == "user" else [{"type": "text", "text": text}]
+            return {"sessionId": session, "cwd": "/workspace", "type": kind, "uuid": f"{session}-{stamp}",
+                    "timestamp": f"2026-11-20T{stamp}Z", "message": {"role": kind, "content": content}}
+
+        write_jsonl(project / "aaaa1111.jsonl", [turn("aaaa1111", "user", "図を直して", "01:00:00"),
+                                                 turn("aaaa1111", "assistant", "図を直した", "01:01:00")])
+        write_jsonl(project / "bbbb2222.jsonl", [
+            turn("bbbb2222", "user", "<command-name>/clear</command-name>\n<command-message>clear</command-message>",
+                 "02:00:00"),
+            turn("bbbb2222", "user", "表を作って", "02:00:10"), turn("bbbb2222", "assistant", "表を作った", "02:05:00")])
+        collector.archive(self.run)
+        resumed = self.parent / "second-run"
+        resumed.mkdir()
+        sessions.init(resumed, "claude", str(self.root), "assist")
+        data = sessions.manifest(resumed)
+        data.update(session_key=self.run.name, parent_run_id=self.run.name)
+        sessions.save(resumed, data)
+        run_names.assign(resumed, "表の作成", self.run)
+        key = history_export.archive_key(self.parent, self.run.name)
+        titles = json.loads((self.history_root / "titles.json").read_text())
+        self.assertEqual(list(titles), [f"{key}~bbbb2222"])
+        self.assertEqual(titles[f"{key}~bbbb2222"]["run_id"], f"{self.run.name}~2")
+        listing = self.history_cli("list")
+        self.assertIn("表の作成", listing)
+        # Without a split, the conversation's own key as before.
+        self.assertEqual(run_names.conversation_of(self.run), (key, self.run.name))
+
     def test_session_log_goes_into_list_search_and_notes_by_conversation(self):
         self.initialize("claude")
         project = self.store / ".claude/projects/-workspace"

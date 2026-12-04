@@ -229,6 +229,20 @@ wizard_valid_prompt() {
     printf '%s\n' "$1"
 }
 
+# The question for a session's name (one line: the tests find questions line by line).
+WIZARD_NAME_PROMPT='セッションの名前（空なら付けない）'
+
+wizard_valid_name() {
+    local out
+    out="$(name_tool clean -- "$1" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+    printf '%s\n' "$out"
+}
+
+# Interactive launches (a new assist session, a resume) ask for a name; dry-run does not.
+wizard_name_wanted() {
+    [ "$WIZARD_DRY_RUN" -eq 0 ] && [ "$(wizard_place_kind 2>/dev/null)" = interactive ]
+}
+
 wizard_shell_quote() {
     if [[ "$1" =~ ^[A-Za-z0-9_./:=@%+,-]+$ ]]; then printf '%s' "$1"
     else printf "'%s'" "${1//\'/\'\\\'\'}"; fi
@@ -650,6 +664,15 @@ wizard_step() {
         prompt)
             if [ "$mode" = assist ] && [ "$SUBMIT" -eq 0 ]; then PROMPT=''
             else wizard_ask PROMPT '作業の指示（プロンプト）' "$PROMPT" wizard_valid_prompt; fi ;;
+        name)
+            # A resume starts from the name the run has (Enter keeps it; emptied, it is removed).
+            if [ "$mode" = resume ] && [ "$WIZARD_NAME_FOR" != "$source" ]; then
+                WIZARD_NAME_CURRENT="$(name_tool get "$source" 2>/dev/null || true)"
+                WIZARD_SESSION_NAME="$WIZARD_NAME_CURRENT" WIZARD_NAME_FOR="$source"
+            elif [ "$mode" != resume ] && [ -n "$WIZARD_NAME_FOR" ]; then
+                WIZARD_SESSION_NAME='' WIZARD_NAME_CURRENT='' WIZARD_NAME_FOR=''
+            fi
+            wizard_ask WIZARD_SESSION_NAME "$WIZARD_NAME_PROMPT" "$WIZARD_SESSION_NAME" wizard_valid_name ;;
         confirm) wizard_finish ;;
     esac
 }
@@ -675,6 +698,15 @@ wizard_finish() {
     if [ "$ALLOW_FUSE" -eq 1 ]; then args+=(--allow-fuse); else args+=(--no-allow-fuse); fi
     if secrets_enabled; then args+=(--secrets-file "$SECRETS_FILE"); else args+=(--no-secrets); fi
     [ -z "$GOAL" ] || args+=(--goal "$GOAL")
+    local session_name_line=''
+    if wizard_name_wanted; then
+        if [ "$mode" = resume ]; then
+            [ "$WIZARD_SESSION_NAME" = "$WIZARD_NAME_CURRENT" ] || args+=(--name "$WIZARD_SESSION_NAME")
+        else
+            [ -z "$WIZARD_SESSION_NAME" ] || args+=(--name "$WIZARD_SESSION_NAME")
+        fi
+        session_name_line="セッションの名前: ${WIZARD_SESSION_NAME:-（付けない）}"$'\n'
+    fi
     if [ "$mode" != resume ]; then
         [ "$SUBMIT" -eq 0 ] || args+=(--submit)
         [ -z "$PROMPT" ] || args+=(-- "$PROMPT")
@@ -693,7 +725,7 @@ wizard_finish() {
         for item in "${hold_args[@]}"; do hold_line+=" $(wizard_shell_quote "$item")"; done
         command_line="$hold_line"$'\n'"$command_line"
     fi
-    summary="モード: $mode / エージェント: $AGENT / プロファイル: $profile"$'\n'"作業リポジトリ: $REPO"$'\n'
+    summary="モード: $mode / エージェント: $AGENT / プロファイル: $profile"$'\n'"作業リポジトリ: $REPO"$'\n'"$session_name_line"
     [ -z "$TEMPLATE_NAME" ] || [ "$mode" = resume ] || summary+="テンプレート: $TEMPLATE_NAME$([ "$WIZARD_TEMPLATE_KEEP" -eq 1 ] && printf '（変更なし）' || printf '（変更あり）')"$'\n'
     case "$WIZARD_PLACE" in
         hold:*)
@@ -796,6 +828,7 @@ wizard_launch() {
     fi
     wizard_banner 'agentrun の起動 — Enter で決定、:back で戻る、Ctrl+C・Esc・:cancel でキャンセル' || wizard_abort
     local mode='' profile='' source='' selected='' loaded_source='' step=0 rc=0 finished=0
+    local WIZARD_SESSION_NAME='' WIZARD_NAME_CURRENT='' WIZARD_NAME_FOR=''
     [ "$same_dir" -eq 0 ] || selected="${WIZARD_LAST[resume_id]:-}"
     local -a steps
     while [ "$finished" -eq 0 ]; do
@@ -812,6 +845,7 @@ wizard_launch() {
         elif [ -n "$mode" ]; then OVERLAP_JOB='' WIZARD_OVERLAP_INFO='' WIZARD_PLACE=''; fi
         if [ "$WIZARD_TEMPLATE_KEEP" -eq 1 ]; then
             if [ "$mode" != assist ] || [ "$SUBMIT" -eq 1 ]; then steps+=(prompt); else PROMPT=''; fi
+            if wizard_name_wanted; then steps+=(name); fi
             steps+=(confirm)
         else
         [ "$mode" = resume ] || steps+=(repo)
@@ -828,6 +862,7 @@ wizard_launch() {
             if [ "$mode" != assist ] || [ "$SUBMIT" -eq 1 ]; then steps+=(prompt); else PROMPT=''; fi
             steps+=(save)
         fi
+        if wizard_name_wanted; then steps+=(name); fi
         steps+=(confirm)
         fi
         rc=0

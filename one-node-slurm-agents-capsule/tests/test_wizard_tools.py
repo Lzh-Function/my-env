@@ -79,8 +79,9 @@ class WizardToolTests(unittest.TestCase):
         run = self.make_run()
         codex_history(sessions.state_dir(run, sessions.manifest(run)), text="前回の最後の発言")
         (run / "live/session_finished.txt").write_text("done\n")  # the session has ended
-        # tools → runs → the run → resume → decline at the CLI's own confirmation → Enter → cancel.
-        output = self.wizard(["2", "2", "1", "1", "n", "", ":cancel"], expected=130)
+        # tools → runs → the run → resume → name as is → decline at the CLI's own confirmation → Enter → cancel.
+        output = self.wizard(["2", "2", "1", "1", "", "n", "", ":cancel"], expected=130)
+        self.assertIn("セッションの名前（空なら付けない）", output)
         self.assertIn("この run の会話を再開する", output)
         self.assertIn("この設定を引き継いで再開しますか？", output)
         self.assertIn("再開を中止しました。新しい実行は作成していません。", output)
@@ -286,13 +287,14 @@ class WizardToolTests(unittest.TestCase):
     def test_shared_folder_is_set_from_the_wizard_and_the_overseer_needs_it(self):
         shared = self.root / "shared area"
         # overseer without the folder → asked for it → back; tools → checks → shared folder → path → Enter
-        # → back → back; overseer → new → claude → decline → cancel.
+        # → back → back; overseer → new → claude → no name → decline → cancel.
         output = self.wizard(["3", ":back", "2", "7", "6", str(shared), "", ":back", ":back",
-                              "3", "1", "1", "n", ":cancel"], expected=130)
+                              "3", "1", "1", "", "n", ":cancel"], expected=130)
         self.assertIn("監督セッションには共有フォルダが必要です。先に設定します。", output)
         self.assertIn("共有フォルダを設定しました: " + str(shared), output)
         self.assertIn("監督セッション — 全プロジェクトのセッションの記録を読んで答えます（共有フォルダ: " + str(shared), output)
         self.assertIn("claude で監督セッションを起動しますか？", output)
+        self.assertIn("セッションの名前（空なら付けない）", output.split("エージェントを選んでください")[-1])
         self.assertEqual(json.loads((self.root / "host-home/.agentrun/shared.json").read_text()), {"dir": str(shared)})
         self.assertFalse((shared / "overseer").exists())  # nothing was launched
 

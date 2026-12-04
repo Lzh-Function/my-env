@@ -159,5 +159,27 @@ class CompletionInstallTests(unittest.TestCase):
             self.assertTrue(secret.exists())
 
 
+class QuickStartCompletionTests(unittest.TestCase):
+    """v1.0.6: agentrun quick-start's options, by calling the completion function directly."""
+
+    def complete(self, *words):
+        script = ('source "$1"; shift; COMP_WORDS=(agentrun "$@"); COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); '
+                  '_agentrun_complete; printf "%s\\n" "${COMPREPLY[@]}"')
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script, "bash",
+                                 str(ROOT / "runtime/agentrun/agentrun.bash"), *words],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [line for line in result.stdout.splitlines() if line]
+
+    def test_quick_start_options_and_the_overseers_agent(self):
+        options = self.complete("quick-start", "--")
+        for option in ("--no-overseer", "--new", "--continue", "--group", "--no-group", "--save", "--yes",
+                       "--no-attach", "--partition", "--time"):
+            self.assertIn(option, options)
+        self.assertEqual(self.complete("quick-start", "--no-o"), ["--no-overseer"])
+        self.assertEqual(self.complete("quick-start", "--overseer", "c"), ["claude", "codex"])
+        self.assertEqual(self.complete("quick-start", "--time", ""), [])
+
+
 if __name__ == "__main__":
     unittest.main()

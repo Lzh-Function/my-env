@@ -330,7 +330,8 @@ class PythonVersionTests(Base):
         self.assertFalse((self.root / "container-args.json").exists())
 
     def test_the_host_side_helpers_parse_as_python_3_7(self):
-        for name in ("safe_files.py", "run_views.py", "all_sessions.py", "hold.py", "hold_entries.py"):
+        for name in ("safe_files.py", "run_views.py", "all_sessions.py", "hold.py", "hold_entries.py",
+                     "tmux_windows.py", "run_names.py", "quick_start.py"):
             with self.subTest(name=name):
                 ast.parse((CORE / name).read_text(), feature_version=(3, 7))
 

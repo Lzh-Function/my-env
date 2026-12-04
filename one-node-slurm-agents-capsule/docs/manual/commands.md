@@ -8,6 +8,7 @@
 
 - [コマンド一覧](#コマンド一覧)
   - [主なオプション](#主なオプション)
+  - [quick-start のオプション](#quick-start-のオプション)
 
 <a id="command-reference"></a>
 
@@ -30,6 +31,8 @@ agentrun hold status
 agentrun hold cancel RUN_ID|RUN_DIR
 agentrun hold stop [JOBID] [--yes]
 agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
+agentrun quick-start [--partition P] [--time T] [--overseer AGENT|--no-overseer] [--group|--no-group] [--new|--continue] [--save] [--save-only] [--yes] [--no-attach]
+                                     # 確保ジョブ・tmux・監督セッション・グループチャットをまとめて用意する
 agentrun stop-all [--dry-run] [--yes] [--wait SECONDS]            # 動いているセッションを記録して、全部止める
 agentrun resume-all [--dry-run] [--yes] [--no-attach] [--from RECORD] [--scan]   # stop-all で止めたものを、全部再開する
 agentrun attach [RUN_ID|RUN_DIR]     # agentrun の tmux に入る（RUN を付けると、そのセッションの窓へ）
@@ -42,6 +45,7 @@ agentrun send --list | --status [RUN]
 agentrun send RUN... "TEXT" --wait SECONDS
 agentrun extension list | add FOLDER | remove NAME
 agentrun NAME ...                    # 登録した拡張のコマンド（例: agentrun group）
+agentrun group start|resume ... --link   # グループチャットの窓を agentrun の tmux にもつなぐ（v1.0.6。resume --or-start は、なければ新しく始める）
 agentrun experiment|campaign [options] PROMPT
 agentrun wizard [options] [PROMPT]
 agentrun resume [RUN_ID|RUN_DIR] [起動オプション] [--no-binds] [--fresh-config] [--overlap JOBID]
@@ -77,6 +81,7 @@ agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]
 | `--overlap JOBID` | 新しいジョブを作らず、実行中の自分のジョブ内で起動（`srun --jobid --overlap`）。資源は共有し、リポジトリ・マウントなどは別に指定。対話式の `assist` と `resume`。`--submit` では確保ジョブだけ指定可能 |
 | `--no-hold` | [確保ジョブ](sessions.md#hold)があっても、専用の Slurm ジョブで起動 |
 | `--no-tmux` | 対話セッションを tmux の窓ではなく、打った端末でそのまま起動（[tmux の窓で起動する](sessions.md#tmux)） |
+| `--name TEXT` | セッションに名前を付ける（`assist`・`overseer`・`resume`。60 文字まで）。tmux のタブと会話履歴の名前になる。再開では前の名前を引き継ぎ、`--name ''` で外す。テンプレートには保存しない（[tmux の窓で起動する](sessions.md#tmux)） |
 | `--bind SRC:DST[:OPTIONS]` | 追加マウント。複数回指定可能。権限は `ro` または `rw` |
 | `--no-binds` | 保存済みの指定を含む追加マウントをすべて解除 |
 | `--fresh-config` | `resume` 時、保存したエージェント設定を使わずリポジトリから生成 |
@@ -88,6 +93,25 @@ agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]
 | `--gh-broker` | 保存済みの無効設定を上書きし、認証設定がある場合に仲介サービスを有効化 |
 | `--show-mounts` | `dry-run` でエージェント固有のマウントも表示 |
 | `--submit` | 準備後に `sbatch` でジョブを投入 |
+
+<a id="quick-start-options"></a>
+
+### quick-start のオプション
+
+`agentrun quick-start`（[まとめて準備する](sessions.md#quick-start)）のオプションです。どれも省略すると、`~/.agentrun/quick-start.json` に保存した既定（なければ表の既定）を使います。
+
+| オプション | 内容 |
+| --- | --- |
+| `--partition NAME` | 確保ジョブのパーティション。今ある確保ジョブも、このパーティションのものだけを使う |
+| `--time TIME` | 新しく作る確保ジョブの時間。省略時はパーティションの上限 |
+| `--overseer AGENT` | 監督セッションのエージェント（`claude`・`codex`・`antigravity`）。既定は `claude` |
+| `--no-overseer` | 監督セッションを起動しない |
+| `--group`・`--no-group` | グループチャットを起動するか。既定は、拡張 agent-groupchat を登録していれば起動する |
+| `--continue`・`--new` | 監督セッションとグループチャットを、前回の続きから始めるか（既定）、新しく始めるか |
+| `--save` | この回の選び方を、次回からの既定として保存してから実行する |
+| `--save-only` | 保存だけして、何も起動しない |
+| `--yes` | 確保ジョブを作るときの確認を省く（端末がないときは必要） |
+| `--no-attach` | 最後に tmux に入らない（あとで `agentrun attach`） |
 
 ---
 

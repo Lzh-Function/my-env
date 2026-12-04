@@ -27,6 +27,13 @@ os.environ.pop("TMUX_PANE", None)
 
 CAPSULE = Path("/shared/capsule")
 LAUNCHER = CAPSULE / "runtime/agentrun/agentrun"
+
+
+def window_name(repo, agent):
+    """The name agentrun gives a session's tmux window (v1.0.6: "<folder>·<agent>", cut to fit)."""
+    sys.path.insert(0, str(CAPSULE / "runtime/agentrun"))
+    import tmux_windows
+    return tmux_windows.window_label(str(repo), agent)
 AGENTS = ("codex", "claude", "antigravity")
 # The reviewer each worker gets when a review names none (agent_cli.DEFAULT_REVIEWER).
 PEER = {"codex": "claude", "claude": "codex", "antigravity": "codex"}
@@ -1056,8 +1063,9 @@ class ClusterTests(unittest.TestCase):
             ],
             env,
         )
-        # mode 4 = resume, run 1, preview, where = a job of its own (Enter), mem, cpus, time, no binds, launch
-        replies = ["4", "1", "y", "", "", "", "", "n", "y"]
+        # mode 4 = resume, run 1, preview, where = a job of its own (Enter), mem, cpus, time, no binds,
+        # name (as it is), launch
+        replies = ["4", "1", "y", "", "", "", "", "n", "", "y"]
         prompts = re.compile(
             "番号を入力 \\(Enter=1, :back=戻る, :cancel=キャンセル\\) |(?:\x1b\\[\\?2004h)?> |\\(:back=戻る, :cancel=キャンセル\\): ".encode()
         )
@@ -1311,15 +1319,14 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.wait(lambda: not command(["squeue", "-h", "-j", old[0], "-o", "%T"]).stdout.strip(), 60)
         result = self.cli(repo, "hold", "resume", "--yes", "--no-attach")
         self.assertIn("途中で切れた対話セッション 1 件", result.stdout)
-        import re
-        window = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.name}-codex")[:40]  # the repo name, made tmux-safe
+        window = window_name(repo, "codex")
         self.assertIn(f"[{window}]", result.stdout)
         holds = command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split()
         self.assertEqual(len(holds), 1, holds)
         self.assertNotEqual(holds[0], old[0])
         self.assertIn("TimeLimit=00:08:00", command(["scontrol", "show", "job", holds[0]]).stdout)
         # v1.0.2: the windows join agentrun's tmux session, after its shell window.
-        windows = command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"]).stdout.split()
+        windows = command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"]).stdout.splitlines()
         self.assertEqual(windows, ["shell", window])
         pane = self.wait(lambda: (lambda text: text if "RESUME_OK:codex:" in text else None)(
             command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", f"=agentrun:{window}"]).stdout), 120)
@@ -1335,7 +1342,6 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
                                                                "--from", old[0]).stdout)
 
     def test_stop_all_records_and_stops_everything_then_resume_all_brings_the_session_back(self):
-        import re
         repo = self.repo("stop-all")
         records = Path.home() / ".agentrun/stop-all"
         before = set(records.glob("*.json")) if records.is_dir() else set()
@@ -1393,12 +1399,12 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         # After the shutdown: the session comes back in a window of agentrun's tmux session, in a
         # job of its own with its saved settings (no hold job is made: no session was in one).
         result = self.cli(repo, "resume-all", "--yes", "--no-attach")
-        window = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.name}-codex")[:40]
+        window = window_name(repo, "codex")
         self.assertIn("専用のジョブで動いていた対話セッション 1 件", result.stdout)
         self.assertIn(f"[{window}]", result.stdout)
         self.assertIn("tmux のセッション agentrun に 1 個の窓を作りました", result.stdout)
         self.assertEqual(command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.strip(), "")
-        windows = command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"]).stdout.split()
+        windows = command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"]).stdout.splitlines()
         self.assertEqual(windows, ["shell", window])
         pane = self.wait(lambda: (lambda text: text if "RESUME_OK:codex:" in text else None)(
             command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", f"=agentrun:{window}"]).stdout), 120)
@@ -1415,7 +1421,6 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertIn("再開するものはありません", again)
 
     def test_an_interactive_session_starts_in_a_window_of_agentruns_tmux_session(self):
-        import re
         import shlex
         repo = self.repo("tmux-window")
         self.options(repo, hold=True)  # the session runs until it is stopped
@@ -1433,7 +1438,7 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
 
         listed = self.wait(lambda: (lambda lines: lines if len([l for l in lines if l]) == 2 else None)(windows()), 60)
         window, name = listed[1].split(" ", 1)
-        self.assertEqual(name, re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.name}-codex")[:40])
+        self.assertEqual(name, window_name(repo, "codex"))
         self.wait(lambda: "AGENT_READY:codex:" in command(
             ["tmux", "capture-pane", "-p", "-J", "-S", "-200", "-t", window]).stdout, 120)
         run = (repo / ".agent-runs/latest").resolve()

@@ -228,7 +228,7 @@ class WindowTests(Base):
         self.addCleanup(lambda: proc.poll() is not None or proc.kill())
         found = self.wait(lambda: len(self.windows()) == 2 and self.windows(), "two windows", pump=pump)
         (shell_id, shell_name), (window, name) = found
-        self.assertEqual((shell_name, name), ("shell", "my_repo-codex"))
+        self.assertEqual((shell_name, name), ("shell", "my repo·codex"))
         [run] = self.wait(self.runs, "the run folder", pump=pump)
         self.assertEqual(self.tmux("show-options", "-wv", "-t", window, "@agentrun_run").strip(),
                          os.path.realpath(run))
@@ -243,7 +243,7 @@ class WindowTests(Base):
         self.assertFalse((run / "home").exists())
         self.assertEqual(list((self.home / ".agentrun/tmux-windows").iterdir()), [])  # scripts removed as they ran
         # attach RUN knows the window from its option.
-        self.assertIn("my_repo-codex", self.tmux("list-windows", "-t", "=agentrun"))
+        self.assertIn("my repo·codex", self.tmux("list-windows", "-t", "=agentrun"))
         self.tmux("send-keys", "-t", window, "Enter")
         self.wait(lambda: len(self.windows()) == 1, "the window to close", pump=pump)
         self.assertIsNone(proc.poll())  # the terminal is a tmux client now
@@ -259,7 +259,7 @@ class WindowTests(Base):
         self.tmux("send-keys", "-t", "=mine:0", launch, "Enter")
         found = self.wait(lambda: len(self.windows()) == 2 and self.windows(), "the session's window")
         window = found[1][0]
-        self.assertEqual(found[1][1], "my_repo-codex")
+        self.assertEqual(found[1][1], "my repo·codex")
         self.wait(lambda: SESSION_END in self.pane(window), "the session's end")
         # The pane it was typed in is a shell again; nobody looked at tmux, so nothing could switch.
         self.assertIn("agentrun attach で開けます", self.pane("=mine:0"))
@@ -281,6 +281,24 @@ class WindowTests(Base):
         self.assertIn("対話セッション終了（exit=0）", self.pane("=mine:scripted"))
         self.assertEqual(len(self.windows()), 1)  # only agentrun's shell window
         self.assertEqual(len(self.runs()), 2)
+
+    def test_a_named_session_shows_its_name_on_the_tab_and_in_the_history(self):
+        # v1.0.6: --name replaces the folder on the tab, is kept on the host and titles the conversation.
+        self.tmux("new-session", "-d", "-s", "mine", "-x", "200", "-y", "50", "-c", str(self.repo))
+        launch = f"{shlex.quote(str(LAUNCHER))} assist --agent codex --no-hold --name '損失の調査  第2回'"
+        self.tmux("send-keys", "-t", "=mine:0", launch, "Enter")
+        found = self.wait(lambda: len(self.windows()) == 2 and self.windows(), "the session's window")
+        window, name = found[1]
+        self.assertEqual(name, "損失の調査 第2回·codex")
+        self.assertEqual(self.tmux("show-options", "-wv", "-t", window, "@agentrun_kind").strip(), "session")
+        self.assertEqual(self.tmux("show-options", "-wv", "-t", window, "@agentrun_repo").strip(),
+                         os.path.realpath(self.repo))
+        self.wait(lambda: SESSION_END in self.pane(window), "the session's end")
+        [run] = self.runs()
+        store = json.loads((self.home / ".agentrun/run-names.json").read_text())
+        self.assertEqual(store["runs"][os.path.realpath(run)]["name"], "損失の調査 第2回")
+        titles = json.loads((self.root / "central-history/titles.json").read_text())
+        self.assertEqual([entry["title"] for entry in titles.values()], ["損失の調査 第2回"])
 
     def test_no_tmux_and_the_saved_choice_keep_the_session_in_the_terminal(self):
         self.tmux("new-session", "-d", "-s", "mine", "-x", "200", "-y", "50", "-c", str(self.repo))

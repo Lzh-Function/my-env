@@ -192,6 +192,11 @@ agentrun group show [GROUP]    # 記録を表示
   - `stop`・`resume`：`group stop --yes`・`group resume --overlap JOB --no-attach` と同じ。ID はグループのフォルダの絶対パスで、`groups/`・`overseer/groups/` の下の本物のフォルダ（リンクではないもの）だけを受け付ける。移した v1.0.0 のグループは、名前から探し直す。
   - 各項目の `runs` に、そのグループのモデルの run を入れる。本体はそれらを単独の監督セッションとしては再開しない（`hold resume` で単独の監督セッションとして再開されると、グループから外れ、あとの `group resume` が同じ会話をもう一度再開してしまうため）。
 - tmux のセッションの持ち主（v1.0.5）：`open_windows` は、作った tmux のセッションに `@agentrun_group`（グループのフォルダの実パスの SHA-256。tmux は値の文字を置き換えて見せることがあるので、パスそのものではなく要約にする）を付ける。`stop` は、その印が自分のフォルダのセッションだけを閉じ（印のない以前の版のセッションは、窓の起動コマンドで見分ける）、閉じたら `group.json` の `tmux` を消す。同じ名前を別のグループが使っていても、閉じない。
+- agentrun の tmux につなぐ（v1.0.6）：`group start --link`・`group resume --link`（`agentrun quick-start` が使う）は、チャットの窓を agentrun の tmux のセッション `agentrun` にもつなぐ（`launch.link_chat`）。
+  - `open_windows` は、チャットの窓に窓の印 `@agentrun_group_window`（`@agentrun_group` と同じ要約）を付け、`new-session -P` で窓の ID を受け取る。同じグループの古いチャットの窓が残っていれば、先に閉じる。
+  - `link_chat` は、グループの tmux のセッション（`group.json` の `tmux`。名前は `agentrun-group`・`agentrun-group-2` などで決まっていない）の中から、その印の窓を探し（印のない以前の版のセッションは、名前 `chat` の窓）、`agentrun` にまだなければ `link-window -d -s <窓の ID> -t =agentrun:` でつなぐ。名前ではなく窓の ID で扱う。つないだら名前を `group·chat` にし、agentrun の `tmux_windows.set_kind(窓, "group")` で印 `@agentrun_kind=group` と水色を付ける（同じ窓なので、グループのセッションの側でも同じ名前と色になる）。`group.json` に `link: true` を書く。
+  - `resume` は、`link: true` のグループを `--link` なしでもつなぎ直す（`resume-all` の `lifecycle resume` も）。動いているグループへの `resume --link` は、つなぐだけで終了コード 0。`--link` なしは、`link: true` のグループでも今までどおり 1 で、つながない（つなぎ直すのは、実際に再開したときだけ）。`resume --or-start` は、グループがなければ新しく始める（3 つのモデル、代表は claude、5 周）。
+  - 止めるとき：tmux の `kill-session` は、ほかのセッションにもつないだ窓を消さない。そのままでは司会と入力欄が `agentrun` の中で動き続けるので、`stop` は `kill-session` の前に、印の付いた窓を全部 `kill-window`（窓の ID で。つないだすべてのセッションから消える）で閉じる。`forget_session`（グループの tmux のセッションを手で閉じたあとなど）も、残ったチャットの窓を閉じる。`owns_session` と `@agentrun_group` の見分けは変えていない。
 
 ## 本体に足すもの
 
@@ -232,6 +237,7 @@ agentrun group show [GROUP]    # 記録を表示
 ## 試験
 
 - 単体：司会の進め方（偽のモデルで、順番・PASS・結論・上限・途中の発言・時間切れ・終わったセッション）、`wait_reply`、`send --wait`、拡張のコマンドの登録と呼び出し、wizard の項目、監督セッションの `send` の拒否。
+- v1.0.6（`agent-groupchat/tests/test_v106_link.py`、自前の tmux サーバー。本体の `tests/test_v106_quick_start.py`）：1 回だけつながり、タブの名前と印が合うこと、`stop` がつないだ窓も閉じること、グループのセッションを手で閉じたあとの `lifecycle stop`、`resume` でつなぎ直しても 2 つにならないこと、`--or-start`。quick-start の 2 回目で何も増えず（`--new` でも、動いているグループがあれば `group start` を呼ばない。グループが動いているかは、`agentrun` のタブの `@agentrun_group_window` と、グループの tmux のセッションの `@agentrun_group` が合うかで見る）、`agentrun group stop` でつないだ窓が消えること。`agentrun group` が失敗したら、`agentrun` に残った古いタブがあっても失敗と出すこと。
 - v1.0.4（`agent-groupchat/tests/test_v104_features.py`）：blind 回で誰もほかの答えを見ないこと、送ってから待つ順（全員に送ってから待つ）、blind の答えは結論にならないこと、`/propose` の案が名前を伏せて出て `/pick` で明かされ `votes.jsonl` に残ること（`group show` でも）、`/fuse` の指示と `now`、メモがほかのモデルに渡らないこと、耳打ちが 1 つのモデルにだけ渡り話し合いを始めないこと、反対役と役割、古い・おかしな `state.json`、`send`・`receive` の期限。
 - v1.0.3（`agent-groupchat/tests/test_v103_moderator.py`、本体の `test_overseer`・`test_inbox`・`test_terminal_relay`・`test_run_settings`）：偽のユーザー行が枠の中に入ること、ESC と見えない文字が表示されないこと、代表以外の【結論】、ユーザーの発言が省かれないこと、空の返答・エラーの文言・`Failed`・2 回続けての失敗・休ませると `/rejoin`、`/skip` と遅れて届いた返事、記録が動かないときと入力欄に残ったときの知らせ、名指し・相づち・代表の指名・`/mute`・`/budget`・`/quota`、結論の見出し、古い `state.json` の読み込み、`StopFailure` の印と `wait_reply`、Codex の rollout からの利用枠、監督セッションの Claude の deny と再開。
 - 疑似クラスタ：確保ジョブの中で、偽のエージェント 3 つと司会を起動し、ユーザーの発言から結論までが記録に残ること。

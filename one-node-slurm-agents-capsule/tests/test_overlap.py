@@ -276,9 +276,9 @@ class OverlapResumeTests(OverlapBase):
         self.assertEqual(json.loads((run / "srun-args.json").read_text())[:2], [f"--jobid={JOB}", "--overlap"])
 
     def test_wizard_resume_offers_running_job(self):
-        # mode=resume, run=1, preview=no, where=the running job (after own job and new hold job), binds=no, launch=yes,
+        # mode=resume, run=1, preview=no, where=the running job (after own job and new hold job), binds=no, name=as is, launch=yes,
         # and yes again (v1.0.1): the run has no recorded launch.json and its repository is not where its run folder lies
-        rc, output = self.execute(["wizard"], ["1", "4", "1", "n", "3", "n", "y", "y"])
+        rc, output = self.execute(["wizard"], ["1", "4", "1", "n", "3", "n", "", "y", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn("実行中のジョブに overlap する: " + JOB, output)
         self.assertIn(f"--overlap {JOB}", output)
@@ -294,8 +294,8 @@ class OverlapWizardTests(OverlapBase):
         return self.execute([], ["1", *answers], command=["bash", "-c", self.STUB, "bash", str(LAUNCHER)])
 
     def test_assist_asks_to_overlap_and_skips_resource_questions(self):
-        # mode, agent, interactive, overlap=job, repo, binds, fuse, secrets, goal, save template, launch
-        rc, output = self.wizard(["1", "1", "1", "3", str(self.second), "n", "n", "n", "", "", "y"])
+        # mode, agent, interactive, overlap=job, repo, binds, fuse, secrets, goal, save template, name, launch
+        rc, output = self.wizard(["1", "1", "1", "3", str(self.second), "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn("どこで起動しますか？", output)
         self.assertIn(f"overlap 先: job {JOB}（agentrun-assist-codex） / ノード: node01", output)
@@ -305,7 +305,7 @@ class OverlapWizardTests(OverlapBase):
         self.assertNotIn("メモリ（例", output)
 
     def test_declining_overlap_keeps_normal_resource_flow(self):
-        rc, output = self.wizard(["1", "1", "1", "1", "", "", "", "", "", "", "n", "n", "n", "", "", "y"])
+        rc, output = self.wizard(["1", "1", "1", "1", "", "", "", "", "", "", "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         line = next(l for l in output.replace("\r", "").splitlines() if l.startswith("PREPARE_ARGS="))
         self.assertNotIn("--overlap", line)
@@ -320,14 +320,14 @@ class OverlapWizardTests(OverlapBase):
         self.assertIn("--no-hold", line)
         self.set_jobs({})
         (Path(self.env["HOME"]) / ".agentrun/wizard-last").unlink()
-        rc, output = self.wizard(["1", "1", "1", "", "", "", "", "", "", "", "n", "n", "n", "", "", "y"])
+        rc, output = self.wizard(["1", "1", "1", "", "", "", "", "", "", "", "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         self.assertNotIn("実行中のジョブに overlap する", output)
 
     def test_overlap_repo_in_use_is_rejected_in_wizard(self):
         with (self.second / ".agentrun.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            rc, output = self.wizard(["1", "1", "1", "3", str(self.second), str(self.root), "n", "n", "n", "", "", "y"])
+            rc, output = self.wizard(["1", "1", "1", "3", str(self.second), str(self.root), "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn("別のリポジトリか git worktree を選んでください", output)
         line = next(l for l in output.replace("\r", "").splitlines() if l.startswith("PREPARE_ARGS="))
@@ -337,8 +337,8 @@ class OverlapWizardTests(OverlapBase):
         subprocess.run([str(LAUNCHER), "template", "save", "side", "--agent", "codex", "--repo", str(self.second),
                         "--bind", f"{self.root}:/data:ro", "--no-secrets"],
                        cwd=self.root, env=self.env, check=True, capture_output=True)
-        # mode, template=side, keep unchanged, overlap=job, launch
-        rc, output = self.wizard(["1", "2", "", "3", "y"])
+        # mode, template=side, keep unchanged, overlap=job, name, launch
+        rc, output = self.wizard(["1", "2", "", "3", "", "y"])
         self.assertEqual(rc, 0, output)
         line = next(l for l in output.replace("\r", "").splitlines() if l.startswith("PREPARE_ARGS="))
         self.assertIn(f"--overlap {JOB}", line)

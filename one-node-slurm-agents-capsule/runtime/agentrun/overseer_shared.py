@@ -194,6 +194,12 @@ def prepare() -> int:
     if not shared.is_dir():
         print(f"共有フォルダがありません: {shared}", file=sys.stderr)
         return 2
+    print(prepare_folder(shared))
+    return 0
+
+
+def prepare_folder(shared: Path) -> Path:
+    """The overseer's workspace in SHARED (an existing folder), made with its notes/ and README if needed."""
     folder = workspace(shared)
     folder.mkdir(exist_ok=True, mode=0o700)
     notes = folder / "notes"
@@ -204,8 +210,7 @@ def prepare() -> int:
                           "agentrun overseer で起動する監督セッションの作業場所です。"
                           "notes/ には監督セッションが自分用のメモ（週ごとのまとめなど）を書きます。\n",
                           encoding="utf-8")
-    print(folder)
-    return 0
+    return folder
 
 
 def write_marker(run_dir: Path) -> int:

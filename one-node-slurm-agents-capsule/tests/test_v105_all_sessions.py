@@ -470,7 +470,7 @@ class ResumeAllTests(AllSessionsBase):
 
     def windows(self, env):
         return subprocess.run(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"], env=env,
-                              capture_output=True, text=True).stdout.split()
+                              capture_output=True, text=True).stdout.splitlines()
 
     def logged(self, count, seconds=25):
         deadline = time.time() + seconds
@@ -511,9 +511,9 @@ class ResumeAllTests(AllSessionsBase):
         self.assertIn("  tmux のセッション agentrun-group を作りました。", text)
         self.assertIn("tmux のセッション agentrun に 4 個の窓を作りました", text)
         self.assertIn("agentrun attach（または tmux attach -t agentrun）で開きます。", text)
-        # Named as hold resume names them, one each, staggered across all of them.
-        self.assertEqual(self.windows(env), ["shell", "second_repo-codex", "second_repo-codex-2", "second_repo-claude",
-                                             "second_repo-codex-3"])
+        # Named as hold resume names them, one each, staggered across all of them (the overseer as one).
+        self.assertEqual(self.windows(env), ["shell", "second repo·codex", "second repo·codex-2", "監督·claude",
+                                             "second repo·codex-3"])
         lines = self.logged(5)
         self.assertEqual(lines[0], f"lifecycle resume --overlap 7777 {runs['group']['id']}")
         self.assertEqual(sorted(lines[1:]), sorted([

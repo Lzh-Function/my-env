@@ -372,11 +372,96 @@ def owns_session(group: Group, name: str) -> bool:
     return any(f"{folder}/" in result.stdout for folder in folders)
 
 
+WINDOW_MARK = "@agentrun_group_window"  # the window option on a group's chat window: which group (session_mark)
+LINK_INTO = "agentrun"  # the tmux session of agentrun's own windows, where --link shows the chat window too
+
+
+def chat_windows(group: Group) -> list[str]:
+    """The IDs of the chat windows of this group on the tmux server, in any session (a window linked
+    into agentrun's session as well appears once). Known by the window option open_windows sets."""
+    if not shutil.which("tmux"):
+        return []
+    result = subprocess.run(["tmux", "list-windows", "-a", "-F", f"#{{window_id}}\t#{{{WINDOW_MARK}}}"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        return []
+    mark, found = session_mark(group), []
+    for line in result.stdout.splitlines():
+        window, _, value = line.partition("\t")
+        if value == mark and window not in found:
+            found.append(window)
+    return found
+
+
+def close_chat_windows(group: Group) -> int:
+    """Kill this group's chat windows, wherever they are. tmux kill-session leaves a window that is
+    linked into another session (agentrun's, by --link) running there, with the moderator's window
+    and the input pane: kill-window removes it from every session. Returns how many were closed."""
+    closed = 0
+    for window in chat_windows(group):
+        if subprocess.run(["tmux", "kill-window", "-t", window], capture_output=True).returncode == 0:
+            closed += 1
+    return closed
+
+
+def window_ids(name: str) -> list[tuple[str, str, str]]:
+    """(window id, WINDOW_MARK value, window name) of each window of the tmux session NAME."""
+    result = subprocess.run(["tmux", "list-windows", "-t", f"={name}", "-F",
+                             f"#{{window_id}}\t#{{{WINDOW_MARK}}}\t#{{window_name}}"], capture_output=True, text=True)
+    if result.returncode:
+        return []
+    return [tuple(line.split("\t", 2)) for line in result.stdout.splitlines() if line.count("\t") >= 2]
+
+
+def link_chat(group: Group) -> str:
+    """Show the group's chat window in agentrun's tmux session too (tmux link-window: the same window,
+    not a copy; it stays in the group's own session), as the tab "group·chat" with agentrun's colour
+    for it. Nothing is linked twice. Returns the window's ID."""
+    tmux_windows = agentrun_module("tmux_windows")
+    name = group.settings().get("tmux", "")
+    if not owns_session(group, name):
+        raise RuntimeError("このグループの tmux のセッションが見つかりません")
+    mark = session_mark(group)
+    windows = window_ids(name)
+    found = [window for window, value, _ in windows if value == mark]
+    if not found:
+        # Opened by an earlier version (no mark): its first window, named chat.
+        found = [window for window, _, title in windows if title == "chat"]
+        if not found:
+            raise RuntimeError(f"tmux のセッション {name} にチャットの窓がありません")
+        tmux("set-option", "-w", "-t", found[0], WINDOW_MARK, mark)
+    window = found[0]
+    tmux_windows.ensure_session(Path.cwd())
+    present = subprocess.run(["tmux", "list-windows", "-t", f"={LINK_INTO}", "-F", "#{window_id}"],
+                             capture_output=True, text=True).stdout.split()
+    if window not in present:
+        tmux("link-window", "-d", "-s", window, "-t", f"={LINK_INTO}:")
+    # The window's own name and options: the group's session shows the same tab.
+    tmux("rename-window", "-t", window, tmux_windows.GROUP_WINDOW)
+    tmux_windows.set_kind(window, "group")
+    group.update_settings(link=True)
+    return window
+
+
+def link_quietly(group: Group) -> None:
+    """link_chat for start and resume: a link that cannot be made does not stop the group."""
+    try:
+        link_chat(group)
+        print(f"チャットの窓を tmux のセッション {LINK_INTO} にもつなぎました（タブ「group·chat」）。")
+    except (RuntimeError, ValueError, OSError, ImportError, SystemExit) as error:
+        print(f"チャットの窓を tmux のセッション {LINK_INTO} につなげませんでした: {error}")
+
+
 def open_windows(group: Group, job: str, resume: bool) -> str:
+    # A chat window of this group left from before (linked into agentrun's session, whose own
+    # session was closed by hand) would show a group that no longer runs there.
+    close_chat_windows(group)
     name = session_name()
     chat = moderator_script(group, job)
-    tmux("new-session", "-d", "-s", name, "-n", "chat", "bash " + shlex.quote(str(chat)))
+    window = tmux("new-session", "-d", "-P", "-F", "#{window_id}", "-s", name, "-n", "chat",
+                  "bash " + shlex.quote(str(chat))).strip()
     tmux("set-option", "-t", f"={name}:", SESSION_MARK, session_mark(group))
+    tmux("set-option", "-w", "-t", window, WINDOW_MARK, session_mark(group))
     pane = tmux("split-window", "-v", "-P", "-F", "#{pane_id}", "-t", f"{name}:chat", "-l", str(INPUT_LINES),
                 "bash " + shlex.quote(str(input_script(group)))).strip()
     for index, agent in enumerate(group.members):
@@ -411,13 +496,16 @@ def require_tmux() -> None:
 # start / resume / stop
 # ---------------------------------------------------------------------------
 
-def start(members: list[str], lead: str, rounds: int, overlap: str, partition: str, yes: bool, attach_now: bool) -> int:
+def start(members: list[str], lead: str, rounds: int, overlap: str, partition: str, yes: bool, attach_now: bool,
+          link: bool = False) -> int:
     require_tmux()
     parent = groups_parent()
     job = choose_job(overlap, partition, yes)
     group = Group.create(parent, members, lead, rounds)
     print(f"グループのフォルダ: {group.folder}")
     name = open_windows(group, job, resume=False)
+    if link:
+        link_quietly(group)
     return attach(name, attach_now)
 
 
@@ -500,12 +588,20 @@ def running_members(group: Group) -> list[str]:
             if (run := group.member_run(agent)) is not None and live(run) and not step_gone(run)]
 
 
-def resume(group: Group, overlap: str, partition: str, yes: bool, attach_now: bool) -> int:
+def resume(group: Group, overlap: str, partition: str, yes: bool, attach_now: bool, link: bool = False) -> int:
+    """LINK: link the chat window into agentrun's tmux session (link_chat); a group linked before is
+    linked again when it is resumed (group.json "link"). A group still running is only linked, and
+    only when --link was given (exit 0); without it, the answer stays as before: exit 1."""
     require_tmux()
     settings = group.settings()
+    asked = link
+    link = link or settings.get("link") is True
     # The tmux session alone does not say the group runs (its name may be another group's by now).
     if owns_session(group, settings.get("tmux", "")) and (group.moderated() or running_members(group)):
         print(f"このグループはまだ動いています。tmux attach -t {settings['tmux']} で開きます。")
+        if asked:
+            link_quietly(group)
+            return 0
         return 1
     if group.moderated():
         raise ValueError("このグループの司会がまだ動いています（別の端末の tmux かもしれません）。止めてから再開してください")
@@ -524,6 +620,8 @@ def resume(group: Group, overlap: str, partition: str, yes: bool, attach_now: bo
     group.save_state(state)
     group.retire_runs()
     name = open_windows(group, job, resume=True)
+    if link:
+        link_quietly(group)
     return attach(name, attach_now)
 
 
@@ -562,6 +660,8 @@ def forget_session(group: Group, name: str) -> None:
     """Clear the tmux name in group.json once the group's session is closed (or was never this
     group's any more), so a later stop of this group cannot close a session another group has under
     that name. A session of that name still there runs no window of this group: say so."""
+    if close_chat_windows(group):
+        print(f"このグループのチャットの窓（tmux のセッション {LINK_INTO} につないだもの）を閉じました。")
     if not name:
         return
     if shutil.which("tmux") and session_alive(name):
@@ -646,7 +746,10 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
     if left:
         print(f"後片付けが終わっていないセッションがあります: {', '.join(left)}（tmux の窓で確かめてください）")
     if owns_session(group, name):
-        tmux("kill-session", "-t", f"={name}")
+        # The chat window first: one linked into agentrun's session would outlive kill-session there.
+        close_chat_windows(group)
+        if session_alive(name):
+            tmux("kill-session", "-t", f"={name}")
         print(f"tmux のセッション {name} を閉じました。")
     forget_session(group, name)
     remove_environments(group)

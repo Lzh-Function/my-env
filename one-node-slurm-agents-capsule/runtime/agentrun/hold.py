@@ -43,6 +43,7 @@ from datetime import datetime
 from pathlib import Path
 
 import common_util
+import run_names
 import safe_files
 import sessions
 import tmux_windows
@@ -939,15 +940,43 @@ def stranded(folder, key=LOOKUP):
     return interactive, batch
 
 
+def window_facts(run):
+    """(kind, repository, agent) of RUN's window, or None when its session record cannot be read.
+    Only for the window's name and tab colour: an overseer is told apart as the launcher does it
+    (overseer.json and capsule.yaml's `overseer: true`), and the launcher itself decides how the
+    run resumes."""
+    try:
+        data = sessions.manifest(run)
+        repo, agent = str(data["repo"]), str(data["agent"])
+    except (OSError, ValueError, KeyError):
+        return None
+    kind = "session"
+    try:
+        capsule = safe_files.read_text(run / "capsule.yaml", run, 64 * 1024, errors="replace")
+        if (run / "overseer.json").is_file() and any(line.split(":", 1)[1].strip() == "true"
+                                                     for line in capsule.splitlines()
+                                                     if line.startswith("overseer:")):
+            kind = "overseer"
+    except (OSError, ValueError):
+        pass
+    return kind, repo, agent
+
+
 def window_names(runs):
+    """The names of the windows RUNS resume in (tmux_windows.window_label, with the name each run
+    was given): a folder name another window or run already shows for another repository gets its
+    parent folder; the same name twice gets -2, -3, ..."""
     names, used = [], {}
+    others = tmux_windows.window_repos()
     for run in runs:
-        try:
-            data = sessions.manifest(run)
-            base = f"{Path(data['repo']).name}-{data['agent']}"
-        except (OSError, ValueError, KeyError):
-            base = run.name
-        base = tmux_windows.clean_name(base)
+        facts = window_facts(run)
+        if facts is None:
+            base = tmux_windows.clean_name(run.name)
+        else:
+            kind, repo, agent = facts
+            base = tmux_windows.window_label(repo, agent, kind, run_names.get(run), others)
+            if kind == "session":
+                others.append(os.path.realpath(repo))
         used[base] = used.get(base, 0) + 1
         names.append(base if used[base] == 1 else f"{base}-{used[base]}")
     return names
@@ -1107,11 +1136,13 @@ def open_resume_windows(runs, job, folder=None, start=0, names=None, taken=None,
         taken = tmux_names()
     created = []
     for index, (run, window) in enumerate(zip(runs, names)):
-        script = scripts / f"{window}-{secrets.token_hex(4)}.sh"
+        script = scripts / f"{tmux_windows.file_stem(window)}-{secrets.token_hex(4)}.sh"
         text_of_script = window_script(run, job, (start + index) * WINDOW_STAGGER, words(run) if words else None)
         safe_files.write(script, text_of_script, scripts, mode=0o700)
+        kind, repo, _ = window_facts(run) or ("session", None, "")
         try:
-            created.append(tmux_windows.add_window(tmux_windows.unique_name(window, taken), run.parent.parent, script))
+            created.append(tmux_windows.add_window(tmux_windows.unique_name(window, taken), run.parent.parent, script,
+                                                   kind=kind, repo=repo))
         except tmux_windows.TmuxError as error:
             raise RuntimeError(f"tmux の窓を作れませんでした: {error}") from None
         if folder is not None:

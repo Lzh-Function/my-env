@@ -191,12 +191,16 @@ def main(argv: list[str]) -> int:
     p.add_argument("--partition", default="", help="確保ジョブを選ぶ・作るパーティション")
     p.add_argument("--yes", action="store_true", help="確保ジョブを作るときの確認を省く")
     p.add_argument("--no-attach", action="store_true", help="tmux に入らずに終わる")
+    p.add_argument("--link", action="store_true", help="チャットの窓を agentrun の tmux セッションにもつなぐ")
     p = sub.add_parser("resume", help="途中で切れたグループを続きから")
     p.add_argument("group", nargs="?", help="グループの名前かフォルダ（省略時は最新）")
     p.add_argument("--overlap", default="", metavar="JOBID")
     p.add_argument("--partition", default="")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--no-attach", action="store_true")
+    p.add_argument("--link", action="store_true", help="チャットの窓を agentrun の tmux セッションにもつなぐ"
+                   "（動いているグループなら、つなぐだけ）")
+    p.add_argument("--or-start", action="store_true", help="グループがまだなければ新しく始める（agentrun quick-start）")
     p = sub.add_parser("stop", help="動いているグループの tmux を閉じる")
     p.add_argument("group", nargs="?")
     p.add_argument("--yes", action="store_true")
@@ -238,10 +242,14 @@ def main(argv: list[str]) -> int:
         if not 1 <= options.rounds <= ROUNDS_MAX:
             raise ValueError("--rounds は 1〜20 にしてください")
         return launch.start(members, options.lead, options.rounds, options.overlap, options.partition,
-                            options.yes, not options.no_attach)
+                            options.yes, not options.no_attach, link=options.link)
     if options.action == "resume":
+        if options.or_start and not options.group and not all_groups():
+            print("グループチャットはまだないので、新しく始めます。")
+            return launch.start(list(AGENTS), AGENTS[0], 5, options.overlap, options.partition, options.yes,
+                                not options.no_attach, link=options.link)
         return launch.resume(find_group(options.group), options.overlap, options.partition, options.yes,
-                             not options.no_attach)
+                             not options.no_attach, link=options.link)
     if options.action == "stop":
         return launch.stop(find_group(options.group), options.yes)
     if options.action == "list":
