@@ -155,6 +155,7 @@ class QuickStartBase(HoldBase):
         return run
 
 
+@unittest.skipUnless(GROUPCHAT.is_dir(), "agent-groupchat is not next to the capsule (the Docker cluster copies only the capsule; CI runs this file on the runner too)")
 @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
 class QuickStartTests(QuickStartBase):
     def test_a_fresh_start_makes_and_waits_for_the_hold_job_then_opens_the_overseer_and_links_the_group(self):
@@ -350,6 +351,7 @@ class QuickStartTests(QuickStartBase):
         self.assertIn("グループチャット: 起動できませんでした（終了コード 3", text)
 
 
+@unittest.skipUnless(GROUPCHAT.is_dir(), "agent-groupchat is not next to the capsule (the Docker cluster copies only the capsule; CI runs this file on the runner too)")
 class QuickStartSettingsTests(QuickStartBase):
     def test_the_defaults_are_saved_privately_and_used_next_time(self):
         rc, text = self.quick("--save-only", "--partition", "small", "--time", "1-00:00:00", "--no-overseer",

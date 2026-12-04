@@ -73,6 +73,8 @@ jobs:
         run: |
           (cd agent-groupchat && python3 -m unittest discover -s tests -v)
           (cd agent-procwatch && python3 -m unittest discover -s tests -v)
+          # quick-start drives the real agent-groupchat, which the Docker cluster does not copy
+          (cd one-node-slurm-agents-capsule/tests && AGENTRUN_TMUX=off python3 -m unittest test_v106_quick_start -v)
       - name: Real Slurm and Apptainer tests or Python regression tests
         env:
           SLURM_TEST_PARTS: ${{ matrix.parts }}
