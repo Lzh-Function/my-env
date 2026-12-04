@@ -129,7 +129,7 @@ ls -1 <リポジトリ>/.agent-runs | grep -vc '^\.'
 ```bash
 cd ~/workspace/my-env
 git pull --ff-only                           # main（= v1.0.5）にする
-git describe --tags                          # v1.0.5 と出ることを確かめる
+git describe --tags                          # v1.0.5 で始まることを確かめる（v1.0.5-2-g… のように後ろが付くのは、v1.0.5 のあとの文書の直し）
 ```
 
 タグで指定したいときは `git fetch --tags && git checkout v1.0.5` でもかまいません（ブランチから外れた状態になるので、あとで `git checkout main` に戻します）。
