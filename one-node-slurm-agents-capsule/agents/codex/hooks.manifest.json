@@ -43,5 +43,5 @@
       ]
     }
   ],
-  "ignored": ["worker_hook.py", "shell_words.py"]
+  "ignored": ["worker_hook.py", "shell_words.py", "delegate_guard.py"]
 }

@@ -7,6 +7,8 @@ description: Request an independent Codex, Claude Code or Antigravity audit of r
 
 Use the capsule's `cross-review` MCP tools, or `agent-review` CLI when MCP is unavailable. Both use the same state. Do not launch provider CLIs or nested `agentrun` jobs yourself. If your client loads tool schemas on demand, load all `mcp__cross-review__*` tools at once before the first call.
 
+To have another agent do work (edit files, run commands) rather than audit it, use the `delegate` skill (`agent-delegate`).
+
 ## Quick start
 
 | Step | MCP | CLI |

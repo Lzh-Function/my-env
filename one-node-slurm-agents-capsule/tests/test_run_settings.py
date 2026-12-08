@@ -8,11 +8,13 @@ import pty
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import termios
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_sessions import codex_history, sessions
 
@@ -374,6 +376,41 @@ write_plan experiment "$6" "$1" "$4" "$GPUS" "$TIME_LIMIT" task "$5" "$PARTITION
             settings.load((run.parent / "latest").resolve())["review_env"],
             {"AGENT_REVIEW_CODEX_EFFORT": "low"},
         )
+
+
+class MalformedCodexConfigTests(unittest.TestCase):
+    """A saved Codex config.toml that tomllib rejects is handled on resume as it was before the delegate
+    server was added: restore() parses it first (config_values) and stops with the --fresh-config advice
+    when the host's Python has tomllib (3.11+); a host without it carries the file over, and the delegate
+    server is added by the regular-expression check. The delegate step never parses a file that
+    config_values did not already accept."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="malformed codex config ")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.source, self.destination = root / "source", root / "destination"
+        (self.source / "home/.codex").mkdir(parents=True)
+        (self.source / "session.json").write_text(json.dumps({"agent": "codex"}))
+        self.saved = 'model = "saved"\nmodel = "twice"\n'  # a key given twice: tomllib rejects it
+        (self.source / "home/.codex/config.toml").write_text(self.saved)
+        (self.destination / "container_config").mkdir(parents=True)
+        (self.destination / "container_config/config.toml").write_text('model = "m"\n' + settings.DELEGATE_TOML)
+
+    def test_with_tomllib_the_resume_stops_with_the_fresh_config_advice(self):
+        try:
+            import tomllib  # noqa: F401 -- only whether the host's Python has it
+        except ImportError:
+            self.skipTest("this Python has no tomllib")
+        with self.assertRaisesRegex(ValueError, "--fresh-config"):
+            settings.restore(self.source, self.destination)
+        self.assertFalse((self.destination / "home/.codex/config.toml").exists())
+
+    def test_without_tomllib_the_file_is_carried_over_with_the_delegate_server(self):
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            settings.restore(self.source, self.destination)
+        restored = (self.destination / "home/.codex/config.toml").read_text()
+        self.assertEqual(restored, self.saved + settings.DELEGATE_TOML)
 
 
 if __name__ == "__main__":

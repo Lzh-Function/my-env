@@ -17,6 +17,13 @@ Messages: the same two points hand the agent what waits in the run's inbox (runt
 docs/SESSION_MESSAGES_DESIGN.md): mid-turn as added context, at a stop by keeping it working. Each
 stop also records its time for the terminal relay, which types messages only after the agent stopped.
 
+Delegated work (agent-delegate): in a batch run nobody is there to bring the agent back when a
+delegation finishes, so while one of /runs/delegations/*/state.json is still queued, installing or
+running, every stop is blocked (stop_hook_active included) with the command that waits for it. An
+Antigravity stop on an error, a cancel or a limit (stop_failed, set by worker_hook.py) is not held:
+held, agy would fail again at once, in a loop. An interactive session stops as usual; the service
+puts a notice in its inbox when the work ends.
+
 StopFailure (Claude Code, a turn that ended on an API error such as a usage limit or a failed
 login): no line is asked for. The error and the stop are recorded, so that a group chat's moderator
 stops waiting for a reply at once instead of after its turn timeout.
@@ -26,6 +33,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import stat
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -41,6 +50,11 @@ CLOCK = RUN / "live/.session_log_clock.json"
 # start prompt ("wait for the user's first instruction"), so it gets no line and no command.
 WAITING = RUN / "live/.session_log_waiting"
 MID_TURN = ("PostToolUse", "PreInvocation")
+# agent-delegate's records: DELEGATIONS/<id>/state.json, written by its service (runtime/agentrun/delegate.py).
+DELEGATIONS = RUN / "delegations"
+DELEGATION_ID = re.compile(r"d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+UNFINISHED = ("queued", "installing", "running")
+STATE_BYTES = 1024 * 1024  # a state.json larger than this is not read
 
 
 def inbox():
@@ -142,12 +156,60 @@ def stop(payload: dict) -> str | None:
     if module is not None:
         module.mark_stopped(RUN / "live")
     note = messages("hook-stop")
+    if note:
+        note = ("Messages for this session arrived while you were working. Handle each now as the shared "
+                "rules say for its heading.\n\n" + note)
+    # Before log_line, which lets the agent stop once a Stop hook has held it (stop_hook_active).
+    held = None if payload.get("stop_failed") else delegations_running(module)
     reason = log_line(payload)
-    if not note:
-        return reason
-    note = ("Messages for this session arrived while you were working. Handle each now as the shared "
-            "rules say for its heading.\n\n" + note)
-    return note + ("\n\n" + reason if reason else "")
+    return "\n\n".join(part for part in (note, held, reason) if part) or None
+
+
+def delegation_status(folder: Path) -> str | None:
+    """The status in folder/state.json: a regular file (no link), at most STATE_BYTES, a JSON object."""
+    try:
+        descriptor = os.open(folder / "state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        raw = stream.read(STATE_BYTES + 1)
+    if len(raw) > STATE_BYTES:
+        return None
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    status = state.get("status") if isinstance(state, dict) else None
+    return status if isinstance(status, str) else None
+
+
+def unfinished_delegations() -> list[str]:
+    """The ids of the delegations still queued, installing or running, oldest first."""
+    if DELEGATIONS.is_symlink() or not DELEGATIONS.is_dir():
+        return []
+    try:
+        entries = sorted(DELEGATIONS.iterdir())
+    except OSError:
+        return []
+    return [entry.name for entry in entries if DELEGATION_ID.fullmatch(entry.name) and not entry.is_symlink()
+            and entry.is_dir() and delegation_status(entry) in UNFINISHED]
+
+
+def delegations_running(module) -> str | None:
+    """In a batch run, the instruction to wait for the delegations still running; None otherwise.
+    Without inbox.py (which tells batch from interactive) the stop is not held."""
+    running = unfinished_delegations()
+    if not running or module is None or module.interactive(RUN):
+        return None
+    ids = ", ".join(running)
+    first = running[0]
+    return (f"Work you delegated with agent-delegate is still running ({ids}). This is a batch run: do not "
+            f"finish before it ends. Wait for each with `agent-delegate wait {first} --timeout 540` (run it "
+            "again while it exits with code 124), then check the result with `agent-delegate result ID`, "
+            "review the changes and apply (`agent-delegate apply ID`) or discard (`agent-delegate discard "
+            "ID`) them, and finish your own work.")
 
 
 def failure_kind(payload: dict) -> str:

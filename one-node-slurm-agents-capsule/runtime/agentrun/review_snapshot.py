@@ -32,6 +32,7 @@ PRIVATE = {
     ".gemini",
     ".antigravity",
     ".reviewer",
+    ".delegate",
     "node_modules",
     ".venv",
     "__pycache__",

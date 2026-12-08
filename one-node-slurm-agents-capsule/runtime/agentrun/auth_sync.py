@@ -13,14 +13,16 @@ import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 
 from agent_cli import CREDENTIALS
 from common_util import JOB_ID, live, registry, squeue_running, unique_runs
 import safe_files
 import sessions
 
-WORKER, REVIEWER = "worker HOME", "reviewer HOME"
+WORKER, REVIEWER, DELEGATE = "worker HOME", "reviewer HOME", "delegate HOME"
+# The HOMEs inside the worker's that hold a copy of its credentials: cross-review's reviewers and the
+# delegates (agent-delegate), one per agent.
+PEER_HOMES = ((REVIEWER, ".reviewer"), (DELEGATE, ".delegate"))
 MAX_CREDENTIAL = 1024 * 1024
 
 
@@ -120,25 +122,20 @@ def candidates(store, jobs, scan):
     return [run for run in unique_runs(found) if live(run) and jobs is not None and job_of(run) in jobs]
 
 
-def write(home, relative, raw):
-    # The run HOME is writable from the capsule; never follow its links out of it.
+def write(run, home, relative, raw):
+    """Put raw at home/relative; False when it is there already. The run HOME is writable from the
+    capsule: every folder below the run is created and opened without following links, and the file is
+    replaced through a fresh temporary name, so a link the session left cannot send the write elsewhere."""
     target = home / relative
-    root = home.resolve()
-    parent = target.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    if parent.resolve() != root / relative.parent:
-        raise ValueError(f"refusing a redirected credential path: {target}")
-    if target.is_file() and not target.is_symlink() and target.read_bytes() == raw:
-        return False
-    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            os.chmod(temporary, 0o600)
-            stream.write(raw)
-            stream.flush()
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
+    try:
+        if current(run, home, relative) == raw:
+            return False
+    except (OSError, ValueError):
+        pass  # not a regular file (a link, a folder...): replaced below, or refused by safe_files
+    try:
+        safe_files.write(target, raw, run, mode=0o600)
+    except safe_files.UnsafePath as error:
+        raise ValueError(f"refusing a redirected credential path: {target} ({error})") from None
     return True
 
 
@@ -148,12 +145,13 @@ def sync(store, agent, run, notes=None):
     otherwise bring back a refresh token the provider has already replaced)."""
     home = run / "home"
     homes = [(WORKER, home)]
-    reviewer = home / ".reviewer" / agent
-    if reviewer.is_dir() and not reviewer.is_symlink():
-        homes.append((REVIEWER, reviewer))
+    for label, folder in PEER_HOMES:
+        peer = home / folder / agent
+        if peer.is_dir() and safe_files.no_links(peer, run):
+            homes.append((label, peer))
     delivered = read_delivered(store, run)
-    # What each HOME had before this sync: the loop records the new digests in delivered, and the
-    # reviewer HOME (no record of its own at first) is compared with the worker's old one.
+    # What each HOME had before this sync: the loop records the new digests in delivered, and a
+    # reviewer or delegate HOME (no record of its own at first) is compared with the worker's old one.
     base = {label: dict(values) for label, values in (delivered or {}).items() if isinstance(values, dict)}
     updated = []
     for relative in CREDENTIALS[agent]:
@@ -163,7 +161,7 @@ def sync(store, agent, run, notes=None):
         raw = source.read_bytes()
         for label, target in homes:
             if delivered is not None:
-                # The reviewer HOME starts as a copy of the worker's: the same starting point.
+                # A reviewer or delegate HOME starts as a copy of the worker's: the same starting point.
                 given = base.get(label, {}).get(relative, base.get(WORKER, {}).get(relative))
                 try:
                     now = current(run, target, Path(relative))
@@ -174,7 +172,7 @@ def sync(store, agent, run, notes=None):
                         notes.append(f"{label} の {relative}（起動後にセッションが認証を更新済みのため、上書きしません。"
                                      "新しい認証で続けるには、そのセッションを終えてから resume してください）")
                     continue
-            if write(target, Path(relative), raw) and label not in updated:
+            if write(run, target, Path(relative), raw) and label not in updated:
                 updated.append(label)
             if delivered is not None:
                 delivered.setdefault(label, {})[relative] = digest(raw)

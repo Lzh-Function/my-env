@@ -72,6 +72,15 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn("source/outputs/run.log", files)
         self.assertEqual(result["omitted"], [])
 
+    def test_delegate_homes_are_private(self):
+        # A delegate's isolated HOME (worker HOME/.delegate/<provider>) holds copied credentials.
+        self.assertTrue(snapshot.private(".delegate/codex/config.toml"))
+        (self.repo / ".delegate/codex").mkdir(parents=True)
+        (self.repo / ".delegate/codex/config.toml").write_text("SYNTHETIC_PRIVATE_VALUE\n")
+        result = self.capture()
+        self.assertFalse([e for e in result["files"] if ".delegate" in (e.get("original") or "")])
+        self.assertIn("private/cache", [e["reason"] for e in result["excluded"]])
+
     def test_explicit_large_input_reports_size_instead_of_silently_skipping(self):
         path = self.run / "artifacts/large.dat"
         with path.open("wb") as stream:

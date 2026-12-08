@@ -2084,7 +2084,14 @@ command_validate() {
         runtime/agentrun/review_launch.py \
         runtime/agentrun/review_mcp.py \
         runtime/agentrun/review_snapshot.py \
+        runtime/agentrun/agent-delegate \
+        runtime/agentrun/delegate.py \
+        runtime/agentrun/delegate_mcp.py \
+        runtime/agentrun/delegate_tree.py \
+        runtime/agentrun/delegate_config.py \
         common/skills/cross-review/SKILL.md \
+        common/skills/delegate/SKILL.md \
+        common/hooks/delegate_guard.py \
         runtime/agentrun/wizard.sh \
         runtime/agentrun/wizard_tools.sh \
         runtime/agentrun/run_menu.py \

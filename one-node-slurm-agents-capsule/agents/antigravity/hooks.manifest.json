@@ -87,6 +87,7 @@
   ],
   "ignored": [
     "worker_hook.py",
-    "shell_words.py"
+    "shell_words.py",
+    "delegate_guard.py"
   ]
 }

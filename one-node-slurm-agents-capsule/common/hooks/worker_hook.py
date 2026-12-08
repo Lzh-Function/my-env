@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Run a managed worker hook; keep it inert in the isolated reviewer role.
+"""Run a managed worker hook; keep it inert in the isolated reviewer role, and run only the guards
+for a delegated worker.
 
 Codex and Claude Code hand hooks their own payload (`tool_name`, `tool_input`) and
 read a blocked call from exit status 2. Antigravity (`--antigravity EVENT`) sends a
 camelCase payload (`toolCall.name`, `toolCall.args`) and reads a JSON decision from
 stdout, so its payload is translated for the shared hooks and their answer back.
+
+A delegate (AGENTRUN_ROLE=delegate, agent-delegate) runs the guards in DELEGATE_HOOKS and nothing
+else: the recorders and the session log write the worker's /runs/live, which is not the delegate's.
+A Codex worker's managed hooks (/etc/codex/requirements.toml) also apply to a Codex delegate.
 """
 
 import json
@@ -20,6 +25,11 @@ COMMAND_TOOLS = {"run_command"}
 PATH_KEYS = ("Path", "TargetFile", "AbsolutePath", "FilePath", "file_path", "path", "DirectoryPath",
              "SearchPath", "SearchDirectory")
 EVENTS = ("PreToolUse", "PostToolUse", "PreInvocation", "Stop")
+# How an agy turn ends when it finished normally; any other terminationReason is a cancel, an error or a limit.
+NORMAL_ENDS = (None, "NO_TOOL_CALL", "TERMINAL_STEP_TYPE")
+# The hooks a delegate runs (runtime/agentrun/delegate_config.py registers the same guards).
+DELEGATE_HOOKS = {"block_dangerous_command.py", "check_login_node.py", "check_pip_forbidden.py",
+                  "check_sbatch_forbidden.py", "git_branch_guard.py", "delegate_guard.py"}
 
 
 def managed(path):
@@ -73,6 +83,8 @@ def translate(payload):
     tool_input = {}
     if name in COMMAND_TOOLS:
         tool_input["command"] = str(args.get("CommandLine", args.get("command", "")))
+        if isinstance(args.get("Cwd"), str) and args["Cwd"]:
+            tool_input["cwd"] = args["Cwd"]  # the directory this command runs in (delegate_guard reads it)
     path = next((args[key] for key in PATH_KEYS if isinstance(args.get(key), str)), "")
     if path:
         tool_input["file_path"] = path
@@ -90,8 +102,10 @@ def translate(payload):
         translated["last_assistant_message"] = last_reply(payload.get("transcriptPath"))
         # Like stop_hook_active: do not hold the agent again after a Stop hook already did,
         # nor after a cancel, an error or a limit (only a normal finish asks for more work).
-        translated["stop_hook_active"] = bool(payload.get("continuationActive")) or \
-            payload.get("terminationReason") not in (None, "NO_TOOL_CALL", "TERMINAL_STEP_TYPE")
+        # stop_failed tells such an end apart: session_log holds a batch run while delegated work runs
+        # even through stop_hook_active, but not an agy that stopped on an error or a limit.
+        translated["stop_failed"] = payload.get("terminationReason") not in NORMAL_ENDS
+        translated["stop_hook_active"] = bool(payload.get("continuationActive")) or translated["stop_failed"]
         turns = user_turns(payload.get("transcriptPath"))
         if turns is not None:
             translated["turn_key"] = f"{payload.get('conversationId', '')}:{turns}"
@@ -145,6 +159,13 @@ def antigravity(event, target):
     return 0
 
 
+def inert(event):
+    """Answer without running the hook: agy reads an answer, the others read exit status 0 as "go on"."""
+    if event:
+        print("{}" if event != "PreToolUse" else json.dumps({"decision": "allow"}))
+    return 0
+
+
 def main():
     arguments = sys.argv[1:]
     event = None
@@ -152,13 +173,14 @@ def main():
         if len(arguments) != 3 or arguments[1] not in EVENTS:
             raise ValueError("Expected --antigravity EVENT HOOK")
         event, arguments = arguments[1], arguments[2:]
-    if os.environ.get("AGENTRUN_ROLE") == "reviewer":
-        if event:
-            print("{}" if event != "PreToolUse" else json.dumps({"decision": "allow"}))
-        return 0
+    role = os.environ.get("AGENTRUN_ROLE")
+    if role == "reviewer":
+        return inert(event)
     if len(arguments) != 1:
         raise ValueError("Expected one managed worker hook path")
     target = managed(arguments[0])
+    if role == "delegate" and target.name not in DELEGATE_HOOKS:
+        return inert(event)
     if event:
         return antigravity(event, target)
     sys.argv = [str(target)]

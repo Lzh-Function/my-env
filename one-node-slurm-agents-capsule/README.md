@@ -101,6 +101,7 @@ tmux のキーは、`Ctrl-b` を押して離してから、次のキーを押し
 | 伝言 | 動いているセッションに外から一言伝える | [伝言を送る](docs/manual/overseer.md#messages) |
 | グループチャット | あなたと 3 つのモデルで話し合い、代表が結論を返す（拡張 agent-groupchat） | [グループチャット](docs/manual/overseer.md#group-chat) |
 | 相互監査 | 作業中のエージェントの成果を、別のエージェントに監査させる | [エージェント同士で監査する](docs/manual/cross-review.md) |
+| 作業の委任 | 作業の一部を別のエージェントに任せ、その変更を確かめてから取り込む（`agent-delegate`） | [作業を別のエージェントに任せる](docs/manual/delegation.md) |
 | 会話履歴 | 会話を自動で保存し、一覧・検索・Obsidian への書き出しができる | [会話履歴を残す・探す](docs/manual/history.md) |
 | 拡張 | agentrun の外のツール（procwatch など）を、セッションやコマンドに足す | [スキル・拡張・道具を足す](docs/manual/extending.md) |
 
@@ -125,10 +126,11 @@ tmux のキーは、`Ctrl-b` を押して離してから、次のキーを押し
 | [5. 作業場所と出力を確かめる](docs/manual/outputs.md) | コンテナの中の場所、実行ディレクトリ、ログ・成果物 |
 | [6. 会話履歴を残す・探す](docs/manual/history.md) | 保存、検索、Obsidian への書き出し |
 | [7. エージェント同士で監査する](docs/manual/cross-review.md) | 相互監査 |
-| [8. エージェントの設定を変える](docs/manual/configuration.md) | 共通の指示、フック、秘密情報 |
-| [9. スキル・拡張・道具を足す](docs/manual/extending.md) | スキル、拡張、Rust と日本語 LaTeX |
-| [10. 困ったとき・動作の確認](docs/manual/troubleshooting.md) | よくある問題と対処、メッセージの意味 |
-| [11. コマンドとオプションの一覧](docs/manual/commands.md) | すべてのコマンドと主なオプション |
+| [8. 作業を別のエージェントに任せる](docs/manual/delegation.md) | 作業の委任 |
+| [9. エージェントの設定を変える](docs/manual/configuration.md) | 共通の指示、フック、秘密情報 |
+| [10. スキル・拡張・道具を足す](docs/manual/extending.md) | スキル、拡張、Rust と日本語 LaTeX |
+| [11. 困ったとき・動作の確認](docs/manual/troubleshooting.md) | よくある問題と対処、メッセージの意味 |
+| [12. コマンドとオプションの一覧](docs/manual/commands.md) | すべてのコマンドと主なオプション |
 
 ## ディレクトリ構成
 
@@ -163,4 +165,5 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | [docs/SESSION_MESSAGES_DESIGN.md](docs/SESSION_MESSAGES_DESIGN.md) | セッションへの伝言と端末の中継の設計 |
 | [docs/GROUP_CHAT_DESIGN.md](docs/GROUP_CHAT_DESIGN.md) | グループチャットの設計 |
 | [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計 |
+| [docs/DELEGATION_DESIGN.md](docs/DELEGATION_DESIGN.md) | 作業の委任の設計（Phase 1 実装済み、未リリース） |
 | [docs/RUNTIME_BACKPORTS.md](docs/RUNTIME_BACKPORTS.md) | 上流から取り込んだ修正の記録 |

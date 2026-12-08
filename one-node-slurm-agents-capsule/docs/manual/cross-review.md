@@ -2,7 +2,7 @@
 
 作業中のエージェントの成果を、別のエージェントに対話しながら監査させる機能です。
 
-[← 会話履歴を残す・探す](history.md) ・ [← 目次](../USER_MANUAL.md) ・ [エージェントの設定を変える →](configuration.md)
+[← 会話履歴を残す・探す](history.md) ・ [← 目次](../USER_MANUAL.md) ・ [作業を別のエージェントに任せる →](delegation.md)
 
 ## この章の内容
 
@@ -230,4 +230,4 @@ uv run --no-project python -m unittest discover -s tests -p test_review_launch.p
 
 ---
 
-[← 会話履歴を残す・探す](history.md) ・ [← 目次](../USER_MANUAL.md) ・ [エージェントの設定を変える →](configuration.md)
+[← 会話履歴を残す・探す](history.md) ・ [← 目次](../USER_MANUAL.md) ・ [作業を別のエージェントに任せる →](delegation.md)

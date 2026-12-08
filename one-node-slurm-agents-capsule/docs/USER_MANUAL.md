@@ -48,6 +48,7 @@
 | 動いているセッションに一言伝える | `agentrun send RUN "…"` | [伝言を送る](manual/overseer.md#messages) |
 | 3 つのモデルに話し合わせる | `agentrun group` | [グループチャット](manual/overseer.md#group-chat) |
 | 作業を別のエージェントに監査させる | （エージェントに「codex に監査して」と頼む） | [相互監査](manual/cross-review.md) |
+| 作業の一部を別のエージェントに任せる | （エージェントに「この作業を codex に任せて」と頼む） | [作業を別のエージェントに任せる](manual/delegation.md) |
 | 過去の会話を探す・書き出す | `agentrun history` | [会話履歴](manual/history.md) |
 | エージェントの設定や共通の指示を変える | `agentrun sync-claude` など | [エージェントの設定を変える](manual/configuration.md) |
 | API トークンや GitHub を使わせる | `secrets/.env`・`secrets/gh.env` | [外部サービスの認証情報](manual/configuration.md#外部サービスの認証情報) |
@@ -70,10 +71,11 @@
 | [5. 作業場所と出力を確かめる](manual/outputs.md) | `/workspace`・`/runs` などの場所、実行ディレクトリ、コンテナの中から変えられないもの、状態・ログ・成果物 |
 | [6. 会話履歴を残す・探す](manual/history.md) | 保存のタイミングと場所、セッションログ、検索、Obsidian への書き出し |
 | [7. エージェント同士で監査する](manual/cross-review.md) | 監査の依頼、質疑応答、再監査、設定 |
-| [8. エージェントの設定を変える](manual/configuration.md) | エージェントごとの設定、共通の指示、フック、秘密情報、GitHub の仲介 |
-| [9. スキル・拡張・道具を足す](manual/extending.md) | スキル、拡張、Rust と日本語 LaTeX |
-| [10. 困ったとき・動作の確認](manual/troubleshooting.md) | よくある問題と対処、v1.0.1 から出るメッセージ（v1.0.6 の quick-start・タブの名前まで）、agentrun が守っていること、試験 |
-| [11. コマンドとオプションの一覧](manual/commands.md) | すべてのコマンドと主なオプション |
+| [8. 作業を別のエージェントに任せる](manual/delegation.md) | 委任の頼み方、結果の確かめ方と反映、状態、委任先ができないこと、境界ではないこと |
+| [9. エージェントの設定を変える](manual/configuration.md) | エージェントごとの設定、共通の指示、フック、秘密情報、GitHub の仲介 |
+| [10. スキル・拡張・道具を足す](manual/extending.md) | スキル、拡張、Rust と日本語 LaTeX |
+| [11. 困ったとき・動作の確認](manual/troubleshooting.md) | よくある問題と対処、v1.0.1 から出るメッセージ（v1.0.6 の quick-start・タブの名前まで）、agentrun が守っていること、試験 |
+| [12. コマンドとオプションの一覧](manual/commands.md) | すべてのコマンドと主なオプション |
 
 ## 関連する文書
 
@@ -82,4 +84,4 @@
 - [RELEASE_v1.0.1.md](RELEASE_v1.0.1.md)：v1.0.1 で直したこと、変わる動作、残る制約
 - [RELEASE_v1.0.6.md](RELEASE_v1.0.6.md)：v1.0.6 で足したこと（quick-start、タブの名前と色、`--name`）
 - [UPGRADE_FROM_DE3FFE2.md](UPGRADE_FROM_DE3FFE2.md)：de3ffe2 から v1.0.6 に入れ替える手順
-- 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)
+- 設計：[相互監査](CROSS_AGENT_REVIEW_DESIGN.md)・[作業の委任](DELEGATION_DESIGN.md)・[セッションへの伝言](SESSION_MESSAGES_DESIGN.md)・[グループチャット](GROUP_CHAT_DESIGN.md)・[上流から取り込んだ修正](RUNTIME_BACKPORTS.md)

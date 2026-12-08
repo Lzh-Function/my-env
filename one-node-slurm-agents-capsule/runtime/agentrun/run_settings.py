@@ -40,6 +40,15 @@ GUARDS = {
     "claude": ("hooks", "disableAllHooks", "allowManagedHooksOnly", "isolatePeerMachines"),
     "antigravity": ("enableTerminalSandbox", "disableAllHooks"),
 }
+# The MCP server for delegating work (agent-delegate), registered beside cross-review in every session
+# but an overseer's (overseers and group chat models do not delegate; the service refuses them too).
+DELEGATE_SERVER = {"command": "/opt/agentrun/agent-delegate", "args": ["mcp"]}
+DELEGATE_TOML = ('\n[mcp_servers.delegate]\ncommand = "/opt/agentrun/agent-delegate"\nargs = ["mcp"]\n'
+                 'startup_timeout_sec = 120\ntool_timeout_sec = 900\n')
+# A Codex config.toml that already names the delegate server, without a TOML parser (Python < 3.11 on
+# the host): a [mcp_servers.delegate...] table header or a dotted mcp_servers.delegate... key.
+DELEGATE_TOML_NAMED = re.compile(
+    r"(?m)^[ \t]*\[?[ \t]*mcp_servers[ \t]*\.[ \t]*(?:delegate|\"delegate\"|'delegate')[ \t]*[\].=]")
 # Deny rules earlier versions had and this one dropped on purpose: not carried over from a saved file.
 RETIRED_DENY = {"claude": ("Bash(git push *)",)}
 DENY = {"claude": ("permissions", "deny"), "antigravity": ("permissions", "deny")}
@@ -436,6 +445,29 @@ def with_guards(saved, current, agent):
     return merged
 
 
+def names_delegate_server(text):
+    """Whether a Codex config.toml registers the delegate MCP server."""
+    try:
+        import tomllib
+    except ImportError:
+        return bool(DELEGATE_TOML_NAMED.search(text))
+    servers = tomllib.loads(text).get("mcp_servers")
+    return isinstance(servers, dict) and "delegate" in servers
+
+
+def with_delegate_server(data, destination):
+    """A saved Codex config.toml (carried over whole), with the delegate MCP server added when the new
+    run's generated config has it and the saved one, from an older run, does not."""
+    try:
+        generated = read(destination / "container_config" / "config.toml", destination).decode()
+    except FileNotFoundError:
+        return data
+    text = data.decode()
+    if not names_delegate_server(generated) or names_delegate_server(text):
+        return data
+    return (text.rstrip("\n") + "\n" + DELEGATE_TOML).encode()
+
+
 def restore(source, destination):
     path = config_source(source)
     if path is None:
@@ -451,13 +483,15 @@ def restore(source, destination):
     if agent in GUARDS:
         data = (json.dumps(with_guards(values, current_config(destination, agent), agent),
                            ensure_ascii=False, indent=2) + "\n").encode()
+    elif agent == "codex":
+        data = with_delegate_server(data, destination)
     atomic(destination / "home" / CONFIG[agent], data, destination)
     atomic(destination / "container_config" / path.name, data, destination)
 
 
 def container_config(directory, agent, overseer):
-    """The rest of a new run's container_config (generate_container_config): an overseer's guards
-    and the cross-review MCP server for each agent's CLI."""
+    """The rest of a new run's container_config (generate_container_config): an overseer's guards,
+    and the cross-review MCP server and (but for an overseer) the delegate MCP server for each agent's CLI."""
     directory = Path(directory)
     if agent == "claude" and overseer:
         # An overseer (a group chat's models are overseers) reads every project's records: it may not
@@ -469,14 +503,18 @@ def container_config(directory, agent, overseer):
         deny += [name for name in ("SendMessage", "ListAgents") if name not in deny]
         settings["isolatePeerMachines"] = True
         (directory / "settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
-    server = {"command": "/opt/agentrun/agent-review", "args": ["mcp"]}
-    (directory / "review-mcp.json").write_text(json.dumps({"mcpServers": {"cross-review": server}}) + "\n")
+    servers = {"cross-review": {"command": "/opt/agentrun/agent-review", "args": ["mcp"]}}
+    if not overseer:
+        servers["delegate"] = dict(DELEGATE_SERVER)
+    (directory / "review-mcp.json").write_text(json.dumps({"mcpServers": servers}) + "\n")
     if agent == "antigravity":
         # agy reads MCP servers only from ~/.gemini/config/mcp_config.json.
-        (directory / "mcp_config.json").write_text(json.dumps({"mcpServers": {"cross-review": server}}, indent=2) + "\n")
+        (directory / "mcp_config.json").write_text(json.dumps({"mcpServers": servers}, indent=2) + "\n")
     if agent == "codex":
         with (directory / "config.toml").open("a") as stream:
             stream.write('\n[mcp_servers.cross-review]\ncommand = "/opt/agentrun/agent-review"\nargs = ["mcp"]\nstartup_timeout_sec = 120\ntool_timeout_sec = 900\n')
+            if not overseer:
+                stream.write(DELEGATE_TOML)
 
 
 def nul(values):

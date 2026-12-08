@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""CLI and socket client for delegating work to another agent CLI (claude, codex, agy).
+
+The delegate works in a private copy of the repository; the runtime computes its changes as a patch,
+which you review and apply (or discard). The service starts on first use and runs until the session
+ends. See `agent-delegate COMMAND --help`.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.dont_write_bytecode = True  # /opt/agentrun is read-only and shared
+
+# The service's fixed places in the container (its /tmp is private to the container). Tests point
+# AGENTRUN_DELEGATE_RUNTIME at their own folder and AGENTRUN_DELEGATE_PATHS at a JSON file that
+# replaces entries of PATHS.
+RUNTIME = Path(os.environ.get("AGENTRUN_DELEGATE_RUNTIME") or "/tmp/agentrun-delegate")
+PATHS = {
+    "worker_home": "/home/sandbox",
+    "workspace": "/workspace",
+    "runs": "/runs",
+    "store": "/reviewer-sessions",
+    "installer": str(HERE / "install-agent.sh"),
+    "cache": "/cache/review-cli",
+    # Where the launcher's install-agent.sh puts the worker's own CLI: AGENT_CACHE/agent-cli.XXXXXX/home/.local/bin.
+    "agent_cache": "/cache",
+}
+INSTALL_FOLDER = re.compile(r"agent-cli\.[A-Za-z0-9]+")
+SERVICE_LOCK = "service.lock"  # delegate.SERVICE_LOCK: held by the running service for its whole life
+CLI_NAMES = {"codex": "codex", "claude": "claude", "antigravity": "agy"}
+RESPONSE_LIMIT = 40 * 1024 * 1024
+START_SECONDS = 30
+STILL_RUNNING = 124  # the exit code of `wait` while the delegation runs (as procwatch wait)
+WAIT_STEP = 20  # seconds one wait request may block on the service
+# Seconds the client waits for an answer: a start snapshots the workspace, an apply runs git apply and
+# a model listing may install the CLI first.
+TIMEOUTS = {"start": 900, "apply": 900, "agents": 900, "wait": WAIT_STEP + 30}
+ACTIVE = ("queued", "installing", "running")
+# Set by `agent-delegate mcp` before it execs uv: the PID of the agent CLI that started the MCP server. The
+# server itself runs in uv's ephemeral environment (its PATH and VIRTUAL_ENV), which the service and every
+# delegate CLI would otherwise inherit, so the worker's environment is looked for from that PID upwards.
+MCP_PARENT = "AGENTRUN_DELEGATE_MCP_PARENT"
+
+
+class Unavailable(ValueError):
+    """Delegation cannot be used from here (overseer session, nested caller, service not starting)."""
+
+
+def paths():
+    values = dict(PATHS)
+    override = os.environ.get("AGENTRUN_DELEGATE_PATHS")
+    if override:
+        values.update(json.loads(Path(override).read_text()))
+    return values
+
+
+def endpoint():
+    return RUNTIME / "delegate.sock"
+
+
+def exchange(action, params, timeout):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(timeout)
+        client.connect(str(endpoint()))
+        client.sendall((json.dumps({"action": action, "params": params}) + "\n").encode())
+        with client.makefile("rb") as stream:
+            response = stream.readline(RESPONSE_LIMIT + 1)
+    if len(response) > RESPONSE_LIMIT:
+        raise ValueError("Delegation response exceeds size limit")
+    if not response:
+        raise ConnectionError("The delegation service closed the connection")
+    return json.loads(response)
+
+
+def answers():
+    """Whether a service answers on the socket (a refusal is an answer too: never start a second one)."""
+    try:
+        response = exchange("ping", {}, 5)
+    except (OSError, ValueError):
+        return False
+    return isinstance(response, dict) and ("result" in response or "error" in response)
+
+
+def service_environment():
+    """The environment the service runs with: the worker's. Codex hands its MCP servers only a few
+    variables, so this is the nearest process (this one or an ancestor) that runs as the worker; under
+    the MCP server the search starts at the agent CLI that started it (MCP_PARENT), above uv's
+    environment. A process inside a delegate or a reviewer may not use delegation at all."""
+    import delegate
+
+    chain = [(os.getpid(), dict(os.environ))] + list(delegate.lineage(os.getppid()))
+    first = 0
+    parent = os.environ.get(MCP_PARENT)
+    if parent is not None:
+        pids = [pid for pid, _ in chain]
+        if not parent.isdigit() or int(parent) not in pids:
+            raise Unavailable("委任の MCP サーバーを起動したプロセス（" + MCP_PARENT + "=" + parent
+                              + "）が、このプロセスの親にありません")
+        first = pids.index(int(parent))
+    found = None
+    for index, (pid, env) in enumerate(chain):
+        reason = delegate.nested(env)
+        if reason:
+            raise Unavailable("委任先や監査担当の中からは委任できません（プロセス " + str(pid) + " が "
+                              + reason + "）")
+        if found is None and index >= first and env.get("AGENTRUN_ROLE") == "worker":
+            found = env
+    return found if found is not None else chain[first][1]
+
+
+def executable(path):
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def worker_binary(agent, env, agent_cache):
+    """The worker's own CLI: in $AGENTRUN_AGENT_BIN when that is set (an override: the launcher does not
+    export it), else in the first folder of the worker's PATH that install-agent.sh made
+    (AGENT_CACHE/agent-cli.XXXXXX/home/.local/bin; the launcher puts it first). Other folders of PATH,
+    such as an older CLI in the image, are not used."""
+    name = CLI_NAMES[agent]
+    override = env.get("AGENTRUN_AGENT_BIN")
+    if override:
+        path = Path(override) / name
+        return str(path) if executable(path) else None
+    root = Path(agent_cache).resolve()
+    for entry in env.get("PATH", "").split(os.pathsep):
+        folder = Path(entry)
+        if not folder.is_absolute() or len(folder.parts) < 6 or folder.parts[-3:] != ("home", ".local", "bin") \
+                or not INSTALL_FOLDER.fullmatch(folder.parents[2].name) or folder.parents[3].resolve() != root:
+            continue
+        if executable(folder / name):
+            return str(folder / name)
+    return None
+
+
+def review_binary(agent, runs, cache):
+    """The CLI cross-review installed for agent, when its metadata names a file inside the CLI cache."""
+    metadata = Path(runs) / "reviews/runtime" / agent / "installation/artifacts/agent-cli.json"
+    try:
+        if metadata.is_symlink() or metadata.stat().st_size > 1024 * 1024:
+            return None
+        info = json.loads(metadata.read_text())
+        path = Path(info["path"]).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if info.get("agent") != agent or not path.is_relative_to(Path(cache).resolve()):
+        return None
+    return str(path) if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def build_config(env):
+    import inbox
+
+    values = paths()
+    runs = Path(values["runs"])
+    session = json.loads((runs / "session.json").read_text())
+    worker_agent = session.get("agent")
+    if worker_agent not in CLI_NAMES:
+        raise Unavailable("セッション情報（" + str(runs / "session.json") + "）にエージェントがありません")
+    binaries = {}
+    for agent in CLI_NAMES:
+        found = worker_binary(agent, env, values["agent_cache"]) if agent == worker_agent else None
+        found = found or review_binary(agent, runs, values["cache"])
+        if found:
+            binaries[agent] = found
+    return dict(values, worker_agent=worker_agent, interactive=inbox.interactive(runs), binaries=binaries)
+
+
+def private_runtime():
+    RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = RUNTIME.lstat()
+    if not RUNTIME.is_dir() or RUNTIME.is_symlink() or info.st_uid != os.getuid():
+        raise Unavailable(str(RUNTIME) + " は委任サービス用のフォルダではありません")
+    os.chmod(RUNTIME, 0o700)
+
+
+def service_running():
+    """Whether a service holds the service lock (it may be busy, or its socket gone)."""
+    descriptor = os.open(RUNTIME / SERVICE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)  # also releases the lock when it was taken: the new service takes it
+    return False
+
+
+def ensure_service():
+    """Refuse a caller that may not delegate (exit 3, whether or not the service runs), then start the
+    service when its socket does not answer and no service holds the service lock (once, under the start
+    lock)."""
+    env = service_environment()
+    runs = Path(paths()["runs"])
+    if (runs / "overseer.json").exists():
+        raise Unavailable("監督セッションとグループチャットでは委任（agent-delegate）を使えません")
+    if answers():
+        return
+    private_runtime()
+    with open(RUNTIME / "start.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if answers():
+            return
+        if service_running():
+            raise Unavailable("委任サービスは動いていますが、応答がありません（" + str(endpoint()) + "）。しばらく待って"
+                              "からもう一度試してください（詳しくは " + str(runs / "delegations/service.log") + "）")
+        config = RUNTIME / "config.json"
+        temporary = config.with_name("config.json.tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump(build_config(env), stream, ensure_ascii=False, indent=2)
+        temporary.replace(config)
+        service_log = runs / "delegations/service.log"
+        service_log.parent.mkdir(parents=True, exist_ok=True)
+        python = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else sys.executable
+        with service_log.open("a") as output:
+            service = subprocess.Popen([python, str(HERE / "delegate.py"), str(config), str(endpoint())],
+                                       env=env, cwd="/", stdin=subprocess.DEVNULL, stdout=output,
+                                       stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.monotonic() + START_SECONDS
+        while not answers():
+            if service.poll() is not None or time.monotonic() > deadline:
+                raise Unavailable("委任サービスを起動できませんでした（詳しくは " + str(service_log) + "）")
+            time.sleep(0.1)
+
+
+def call(action, params, timeout=None):
+    """One request to the service (started first when needed); ValueError carries its error."""
+    ensure_service()
+    try:
+        result = exchange(action, params, timeout or TIMEOUTS.get(action, 60))
+    except (OSError, ValueError) as error:
+        raise Unavailable("委任サービスとのやり取りに失敗しました: " + str(error)) from error
+    if "error" in result:
+        raise ValueError(result["error"] + (" [" + result["kind"] + "]" if result.get("kind") else ""))
+    return result["result"]
+
+
+def wait(ident, seconds):
+    """Wait up to seconds for the delegation to end; the last summary."""
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        state = call("wait", {"id": ident, "timeout_seconds": min(WAIT_STEP, remaining)})
+        if state["status"] not in ACTIVE or time.monotonic() >= deadline:
+            return state
+
+
+def text_argument(inline, path, name):
+    if (inline is None) == (path is None):
+        raise ValueError("--" + name + " か --" + name + "-file のどちらか一方を指定してください")
+    return inline if inline is not None else Path(path).read_text(encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agent-delegate", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("mcp", help="Expose the same operations over stdio MCP")
+    agents = sub.add_parser("agents", help="Which agents can take delegated work")
+    agents.add_argument("--refresh", action="store_true", help="Also list each CLI's models (may install it)")
+    start = sub.add_parser("start", help="Start a delegation in a private copy of the repository")
+    start.add_argument("--agent", required=True, choices=sorted(CLI_NAMES))
+    start.add_argument("--task", help="The task, as text")
+    start.add_argument("--task-file", help="A UTF-8 file under /workspace or /runs/artifacts holding the task")
+    start.add_argument("--title")
+    start.add_argument("--collect", action="append", metavar="GLOB",
+                       help="Copy matching files to /runs/artifacts/delegations/ID/outputs (repeatable)")
+    start.add_argument("--model")
+    start.add_argument("--effort")
+    start.add_argument("--timeout-minutes", type=float, help="Stop each turn after this long (default: no limit)")
+    waiting = sub.add_parser("wait", help="Wait until the delegation ends (exit 124 while it still runs)")
+    waiting.add_argument("id")
+    waiting.add_argument("--timeout", type=float, default=540, help="Seconds to wait at most (default 540)")
+    status = sub.add_parser("status", help="Short state of one or every delegation")
+    status.add_argument("id", nargs="?")
+    sub.add_parser("result", help="Changed files, patch, outputs and the delegate's report").add_argument("id")
+    reply = sub.add_parser("reply", help="Send the delegate a message: its next turn in the same conversation")
+    reply.add_argument("id")
+    reply.add_argument("--message")
+    reply.add_argument("--message-file")
+    sub.add_parser("retry", help="Run the last turn again after a failure").add_argument("id")
+    sub.add_parser("apply", help="Apply the delegation's patch to /workspace").add_argument("id")
+    sub.add_parser("cancel", help="Stop a running delegation").add_argument("id")
+    sub.add_parser("discard", help="Delete the work copy (records stay)").add_argument("id")
+    for name in ("start", "reply", "retry", "apply"):
+        command = sub.choices[name]
+        command.add_argument("--request-id", help="Repeat-safe ID of this request (default: a new one)")
+        if name != "apply":
+            command.add_argument("--wait-seconds", type=float, default=0, help="Wait up to this (max 20)")
+    options = vars(parser.parse_args())
+    action = options.pop("action")
+    if action == "mcp":
+        os.environ.setdefault("UV_CACHE_DIR", "/cache/uv")
+        os.environ[MCP_PARENT] = str(os.getppid())
+        os.execvp("uv", ["uv", "run", "--no-project", "--python", "/usr/bin/python3", "--with", "mcp==1.26.0",
+                         "python", str(HERE / "delegate_mcp.py")])
+    if action == "wait":
+        state = wait(options["id"], options["timeout"])
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+        return STILL_RUNNING if state["status"] in ACTIVE else 0
+    if action == "start":
+        if (options["task"] is None) == (options["task_file"] is None):
+            raise ValueError("--task か --task-file のどちらか一方を指定してください")
+        if options["task_file"] is not None:
+            options["task_file"] = str(Path(options["task_file"]).resolve())
+    if action == "reply":
+        options["message"] = text_argument(options["message"], options.pop("message_file"), "message")
+    if action in ("start", "reply", "retry", "apply") and not options.get("request_id"):
+        options["request_id"] = "cli-" + uuid.uuid4().hex
+    params = {key: value for key, value in options.items() if value is not None}
+    print(json.dumps(call(action, params), ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Unavailable as error:
+        print("agent-delegate: " + str(error), file=sys.stderr)
+        sys.exit(3)
+    except (ValueError, OSError) as error:
+        print("agent-delegate: " + str(error), file=sys.stderr)
+        sys.exit(2)

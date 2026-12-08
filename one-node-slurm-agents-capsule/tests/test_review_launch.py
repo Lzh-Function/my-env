@@ -11,7 +11,11 @@ import unittest
 from pathlib import Path
 
 import test_cross_review as fixtures
-from review_launch import update_antigravity_mcp_environment, update_codex_mcp_environment
+from review_launch import (
+    update_antigravity_mcp_environment,
+    update_codex_mcp_environment,
+    update_review_mcp,
+)
 
 
 class ReviewLaunchTests(unittest.TestCase):
@@ -32,6 +36,24 @@ class ReviewLaunchTests(unittest.TestCase):
             path.write_text("not json")  # a broken file is replaced rather than stopping the run
             update_antigravity_mcp_environment(path, server)
             self.assertEqual(json.loads(path.read_text()), {"mcpServers": {"cross-review": server}})
+
+    def test_review_mcp_keeps_the_delegate_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "review-mcp.json"
+            delegate = {"command": "/opt/agentrun/agent-delegate", "args": ["mcp"]}
+            path.write_text(json.dumps({"mcpServers": {
+                "cross-review": {"command": "/opt/agentrun/agent-review", "args": ["mcp"]}, "delegate": delegate}}))
+            server = {"command": "/opt/agentrun/agent-review", "args": ["mcp"],
+                      "env": {"AGENT_REVIEW_SOCKET": "/tmp/review.sock", "UV_CACHE_DIR": "/cache/uv"}}
+            update_review_mcp(path, server)
+            self.assertEqual(json.loads(path.read_text()),
+                             {"mcpServers": {"cross-review": server, "delegate": delegate}})
+            path.unlink()  # an overseer's or an older run's layout: only cross-review
+            update_review_mcp(path, server)
+            self.assertEqual(json.loads(path.read_text()), {"mcpServers": {"cross-review": server}})
+            path.write_text("[]")
+            with self.assertRaises(ValueError):
+                update_review_mcp(path, server)
 
     def test_codex_mcp_environment_is_replaced_without_losing_preferences(self):
         for original in (
@@ -77,11 +99,48 @@ class ReviewLaunchTests(unittest.TestCase):
                         },
                     )
 
-    def scenario(self, crash=False, review_env=None):
+    def delegation_service(self, fixture, runtime):
+        """A stand-in for a delegation service that is still running at the end of the session: it holds
+        the service lock (its PID in it), records the SIGTERM it gets and exits without ending the
+        delegation it left running, which end_session then ends."""
+        runtime.mkdir(mode=0o700)
+        (runtime / "config.json").write_text(json.dumps({
+            "worker_home": str(fixture.home), "workspace": str(fixture.repo), "runs": str(fixture.run),
+            "store": str(fixture.root / "store"), "installer": "/bin/true", "cache": str(fixture.root / "cache"),
+            "worker_agent": "claude", "interactive": False, "binaries": {}}))
+        directory = fixture.run / "delegations/d-20261208-120000-abcdef"
+        directory.mkdir(parents=True)
+        (directory / "state.json").write_text(json.dumps({
+            "id": directory.name, "agent": "codex", "title": "t", "base": "0" * 40, "status": "running",
+            "created_at": 1.0, "error": None, "turns": [{"number": 1, "kind": "start", "status": "running"}]}))
+        holder = ("import fcntl, os, signal, sys, time\n"
+                  "lock = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+                  "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                  "os.write(lock, (str(os.getpid()) + '\\n').encode())\n"
+                  "def stop(*_):\n"
+                  "    open(sys.argv[2], 'w').write('SIGTERM')\n"
+                  "    sys.exit(0)\n"
+                  "signal.signal(signal.SIGTERM, stop)\n"
+                  "print('ready', flush=True)\n"
+                  "time.sleep(120)\n")
+        process = subprocess.Popen([sys.executable, "-c", holder, str(runtime / "service.lock"),
+                                    str(fixture.root / "service-stopped")], stdout=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        self.assertEqual(process.stdout.readline().strip(), "ready")
+        process.stdout.close()
+        return process, directory
+
+    def scenario(self, crash=False, review_env=None, delegation=False):
         fixture = fixtures.CrossReviewTests(
             "test_idempotency_and_stale_question_rejection"
         )
         fixture.setUp()
+        # Never the container's real delegation service: end_session stops whatever holds this folder's lock.
+        delegate_runtime = fixture.root / "delegate-runtime"
+        if delegation:
+            holder, directory = self.delegation_service(fixture, delegate_runtime)
         if review_env is not None:
             (fixture.run / "launch.json").write_text(json.dumps({"review_env": review_env}))
         if crash:
@@ -148,6 +207,7 @@ sys.exit(42)
             HOME=str(fixture.home),
             PATH=str(binary) + ":" + os.environ["PATH"],
             SLURM_JOB_END_TIME="1",
+            AGENTRUN_DELEGATE_RUNTIME=str(delegate_runtime),
         )
         result = subprocess.run(
             [
@@ -174,6 +234,17 @@ sys.exit(42)
             check=False,
         )
         self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        if delegation:
+            # The service got SIGTERM, and the delegation it left running was ended with its changes.
+            self.assertEqual((fixture.root / "service-stopped").read_text(), "SIGTERM")
+            self.assertEqual(holder.wait(timeout=10), 0)
+            state = json.loads((directory / "state.json").read_text())
+            self.assertEqual((state["status"], state["error"]["kind"]), ("interrupted", "service_stopped"))
+            self.assertEqual(state["turns"][0]["status"], "interrupted")
+            log = (fixture.run / "delegations/service.log").read_text()
+            self.assertIn("end of session: stopping the delegation service (process " + str(holder.pid) + ")", log)
+        else:
+            self.assertFalse((fixture.run / "delegations").exists())
         worker_state = json.loads((fixture.root / "worker-state.json").read_text())
         state = json.loads(
             (
@@ -239,6 +310,9 @@ sys.exit(42)
 
     def test_service_sigkill_recovers_recorded_reviewer_process(self):
         self.scenario(crash=True)
+
+    def test_the_end_of_the_session_stops_the_delegation_service(self):
+        self.scenario(delegation=True)
 
 
 if __name__ == "__main__":

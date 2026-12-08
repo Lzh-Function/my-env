@@ -65,6 +65,19 @@ def update_antigravity_mcp_environment(path, server):
     atomic_json(path, document)
 
 
+def update_review_mcp(path, server):
+    """Set the cross-review entry of the run's review-mcp.json and keep the servers run_settings
+    registered beside it (the delegate server); a missing file starts empty."""
+    try:
+        document = json.loads(path.read_text())
+    except FileNotFoundError:
+        document = {"mcpServers": {}}
+    if not isinstance(document, dict) or not isinstance(document.get("mcpServers"), dict):
+        raise ValueError(f"{path} has no mcpServers object")  # noqa: TRY004 -- invalid file content
+    document["mcpServers"]["cross-review"] = server
+    atomic_json(path, document)
+
+
 def update_codex_mcp_environment(path, environment):
     """Replace per-allocation connection settings without duplicating TOML tables."""
     text = path.read_text()
@@ -145,6 +158,31 @@ def update_codex_mcp_environment(path, environment):
             temporary.unlink(missing_ok=True)
 
 
+def stop_delegations(announce):
+    """Stop the delegation service before the container closes, so that a running turn records its patch as
+    interrupted (delegate.end_session); a failure is reported but never fails the exit."""
+    started = time.monotonic()
+    if announce:
+        progress("  委任サービスを停止しています…", end="")
+    try:
+        # Imported here: a fault in the delegation runtime must not keep cross-review from starting.
+        import delegate
+
+        outcome = delegate.end_session()
+    except Exception as error:  # noqa: BLE001 -- the rest of the clean-up must still run
+        if announce:
+            progress(" 失敗")
+        try:
+            sys.stderr.write("agentrun: 委任サービスを停止できませんでした: " + type(error).__name__ + ": "
+                             + str(error) + "\n")
+        except OSError:
+            pass
+        return
+    if announce:
+        progress(" " + ("使っていません" if outcome == "unused" else
+                        f"完了（{time.monotonic() - started:.1f} 秒）"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", required=True, choices=PROVIDERS)
@@ -217,7 +255,7 @@ def main():
             }
         }
     }
-    atomic_json(run / "container_config/review-mcp.json", mcp_config)
+    update_review_mcp(run / "container_config/review-mcp.json", mcp_config["mcpServers"]["cross-review"])
     if args.agent == "codex":
         update_codex_mcp_environment(
             Path.home() / ".codex/config.toml", mcp_environment
@@ -300,6 +338,8 @@ def main():
         shutil.rmtree(runtime, ignore_errors=True)
         if worker is not None:
             progress(f" 完了（{time.monotonic() - started:.1f} 秒）")
+        stop_delegations(worker is not None)
+        if worker is not None:
             progress("  コンテナと Slurm のステップを閉じています（ジョブはそのまま）…"
                      if os.environ.get("AGENTRUN_SHARED_JOB") == "1" else "  コンテナと Slurm のジョブを閉じています…")
 

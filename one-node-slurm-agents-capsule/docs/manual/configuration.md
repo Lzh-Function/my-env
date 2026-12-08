@@ -2,7 +2,7 @@
 
 エージェントごとの設定、すべてのエージェントに効く共通の指示とフック、秘密情報と GitHub の仲介です。
 
-[← エージェント同士で監査する](cross-review.md) ・ [← 目次](../USER_MANUAL.md) ・ [スキル・拡張・道具を足す →](extending.md)
+[← 作業を別のエージェントに任せる](delegation.md) ・ [← 目次](../USER_MANUAL.md) ・ [スキル・拡張・道具を足す →](extending.md)
 
 ## この章の内容
 
@@ -402,4 +402,4 @@ agentrun doctor --agent claude   # gh-broker:token が [OK] になることを�
 
 ---
 
-[← エージェント同士で監査する](cross-review.md) ・ [← 目次](../USER_MANUAL.md) ・ [スキル・拡張・道具を足す →](extending.md)
+[← 作業を別のエージェントに任せる](delegation.md) ・ [← 目次](../USER_MANUAL.md) ・ [スキル・拡張・道具を足す →](extending.md)

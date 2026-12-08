@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A run's inbox: short messages for its agent, from the overseer, the user or procwatch.
+"""A run's inbox: short messages for its agent, from the overseer, the user, procwatch or agent-delegate.
 
 One JSON file per message in RUN/live/inbox/ (/runs/live/inbox inside the container). Whoever
 delivers a message first (a hook or the terminal relay) moves it to delivered/ with os.rename, so
@@ -30,15 +30,17 @@ import safe_files
 from obsidian_note import zone  # imported here, not when used: the hooks take this folder off sys.path again
 
 TEXT_LIMIT = 4000
-TEXT_LIMITS = {"group": 16000}  # a group chat turn carries what the other models said
+# A group chat turn carries what the other models said; a delegation notice lists changed files.
+TEXT_LIMITS = {"group": 16000, "delegate": 8000}
 PENDING_LIMIT = 20
 MESSAGE_BYTES = 256 * 1024  # a message file larger than this is not read
-KINDS = ("overseer", "user", "process", "group")
+KINDS = ("overseer", "user", "process", "group", "delegate")
 HEADINGS = {
     "overseer": "監督セッション経由のユーザーの依頼",
     "user": "ユーザーからの伝言",
     "process": "プロセス終了の通知",
     "group": "グループチャット",
+    "delegate": "委任した作業の終了の通知",  # written by agent-delegate's service from its own fields only
 }
 # Delivered messages start with one of these; history counts them as not typed by the user.
 PREFIXES = tuple("［" + heading for heading in HEADINGS.values())
@@ -130,6 +132,35 @@ def write_json(path: Path, value) -> None:
         safe_files.write(path, json.dumps(value, ensure_ascii=False), path.parent, mode=0o644)
     except safe_files.UnsafePath as error:
         raise OSError(str(error)) from None
+
+
+# The start prompt of an interactive session, as the launcher writes it (history_index.INTERACTIVE_PROMPT).
+INTERACTIVE_PROMPT = "Wait for the user's first instruction."
+PROMPT_BYTES = 1024 * 1024  # a start prompt (or session.json) larger than this is not read
+
+
+def interactive(run: Path) -> bool:
+    """Whether RUN (/runs in the container) is an interactive session, where a person reads the replies and
+    the inbox is delivered, rather than a batch run. The rule of overseer.Run.interactive: a resume is
+    always interactive (its run_id has "_resume-"), otherwise the start prompt says so. Files that cannot
+    be read (missing, a link, too large) say nothing, so the run counts as a batch run."""
+    run = Path(run)
+
+    def text(name: str) -> str:
+        try:
+            raw = safe_files.read(run / name, run, PROMPT_BYTES)
+        except (OSError, ValueError):
+            return ""
+        return "" if len(raw) > PROMPT_BYTES else raw.decode("utf-8", "replace")
+
+    try:
+        session = json.loads(text("session.json") or "{}")
+    except (ValueError, RecursionError):
+        session = {}
+    run_id = session.get("run_id") if isinstance(session, dict) else None
+    if isinstance(run_id, str) and "_resume-" in run_id:
+        return True
+    return INTERACTIVE_PROMPT in text("prompt.txt")
 
 
 def stamp_ok(value) -> bool:

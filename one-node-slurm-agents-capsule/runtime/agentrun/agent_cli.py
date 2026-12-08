@@ -1,5 +1,6 @@
-"""Provider-specific, isolated execution of a peer agent CLI (the cross-review reviewer).
-ProviderCLI holds what any role shares; Reviewer adds the read-only audit. Never falls back to the worker."""
+"""Provider-specific, isolated execution of a peer agent CLI (the cross-review reviewer and the delegate).
+ProviderCLI holds what any role shares; Reviewer adds the read-only audit and Delegate the guarded work in a
+private copy of the repository. Never falls back to the worker."""
 
 import importlib.util
 import json
@@ -16,6 +17,7 @@ import time
 import uuid
 from pathlib import Path
 
+import delegate_config
 from review_snapshot import atomic_json
 
 # Each provider can be the worker; the others review its work.
@@ -33,6 +35,11 @@ IDENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$")
 EFFORT_NAME = re.compile(r"^[a-z]{1,16}$")
 MODEL_LIST_TIMEOUT = 90
+# The token a delegate's first shell command carries; the guard hook records it under $AGENTRUN_DIR/canary.
+CANARY = re.compile(r"^agentrun-guard-canary-[0-9a-f]{8,64}$")
+# Job context a delegate's commands need (Slurm allocation, GPUs, time zone, uv cache); never sockets.
+DELEGATE_ENV = ("TZ", "AGENTRUN_TIMEZONE", "AGENTRUN_SHARED_JOB", "CUDA_VISIBLE_DEVICES",
+                "NVIDIA_VISIBLE_DEVICES", "UV_CACHE_DIR")
 BASE_ENV = {
     "PATH",
     "LANG",
@@ -88,6 +95,24 @@ def failure_kind(text):
     if any(p in text for p in ("refusal", "refused")):
         return "refusal"
     return "provider_failed"
+
+
+def error_records(path):
+    """Error records among the last stdout lines of a CLI run, as JSON text: Antigravity reports
+    authentication and model errors on stdout, and Claude may exit 0 with is_error."""
+    found = []
+    for line in path.read_text(errors="replace").splitlines()[-200:]:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        nested = record.get("result") if isinstance(record, dict) else None
+        if isinstance(record, dict) and (
+                record.get("type") in ("error", "turn.failed") or record.get("is_error")
+                or record.get("status") == "ERROR"
+                or isinstance(nested, dict) and nested.get("status") == "ERROR"):
+            found.append(json.dumps(record))
+    return found
 
 
 def stop(process):
@@ -308,6 +333,7 @@ class ProviderCLI:
     ROLE = None  # AGENTRUN_ROLE of the CLI process
     LABEL = None  # English name in error messages
     LABEL_JA = None  # Japanese name in diagnostics
+    OUTPUT_LIMIT = 32 * 1024 * 1024  # bytes one execution may leave in its turn directory
 
     def __init__(
         self,
@@ -360,6 +386,11 @@ class ProviderCLI:
                     tempfile.mkdtemp(prefix="review-codex-", dir="/tmp")
                 )
                 temporary.symlink_to(self.temporary)
+        self.env.update(self._extra_env())
+
+    def _extra_env(self):
+        """Variables this role adds to the CLI environment, taken from the service's own."""
+        return {}
 
     def _new_credential(self, path, raw, relative):
         """Whether raw, read from path, is a credential worth copying: changed since the last
@@ -420,7 +451,10 @@ class ProviderCLI:
             shutil.rmtree(self.temporary, ignore_errors=True)
             (self.home / ".codex/tmp").unlink(missing_ok=True)
 
-    def execute(self, command, directory, turn, prompt, timeout, cancelled):
+    def execute(self, command, directory, turn, prompt, timeout, cancelled, on_tick=None):
+        """Run command in directory with prompt on stdin, recording it under turn; return the elapsed
+        seconds. on_tick(elapsed_seconds, stdout_size, stdout_mtime) is called while the process runs
+        and may raise to stop it."""
         turn.mkdir(parents=True, exist_ok=True)
         (turn / "prompt.txt").write_text(prompt)
         started = time.monotonic()
@@ -473,9 +507,12 @@ class ProviderCLI:
                         raise TimeoutError(f"{self.LABEL} execution deadline exceeded")
                     if (
                         sum(p.stat().st_size for p in turn.glob("*") if p.is_file())
-                        > 32 * 1024 * 1024
+                        > self.OUTPUT_LIMIT
                     ):
                         raise ValueError(f"{self.LABEL} output exceeds size limit")
+                    if on_tick is not None:
+                        output = (turn / "stdout.jsonl").stat()
+                        on_tick(time.monotonic() - started, output.st_size, output.st_mtime)
                     time.sleep(0.05)
                 code = self.process.returncode
                 if code:
@@ -484,18 +521,8 @@ class ProviderCLI:
                     diagnostic = (turn / "stderr.log").read_text(errors="replace")[
                         -65536:
                     ]
-                    # Antigravity reports authentication and model errors on stdout.
-                    for line in (turn / "stdout.jsonl").read_text(errors="replace").splitlines()[-200:]:
-                        try:
-                            record = json.loads(line)
-                        except ValueError:
-                            continue
-                        nested = record.get("result") if isinstance(record, dict) else None
-                        if isinstance(record, dict) and (
-                                record.get("type") in ("error", "turn.failed") or record.get("is_error")
-                                or record.get("status") == "ERROR"
-                                or isinstance(nested, dict) and nested.get("status") == "ERROR"):
-                            diagnostic += "\n" + json.dumps(record)
+                    for record in error_records(turn / "stdout.jsonl"):
+                        diagnostic += "\n" + record
                     raise ProviderError(
                         failure_kind(diagnostic),
                         f"{self.LABEL} process failed (exit {code}); see {turn.name}/stderr.log",
@@ -964,6 +991,209 @@ class Reviewer(ProviderCLI):
         )
         return result, ident, elapsed
 
+
+class Delegate(ProviderCLI):
+    """A guarded worker that carries out a delegated task in a private copy of the repository.
+    The guard hooks are written into its configuration before every turn, and a turn counts only
+    when the hooks recorded the turn's canary."""
+
+    ROLE = "delegate"
+    LABEL = "Delegate"
+    LABEL_JA = "委任先"
+    OUTPUT_LIMIT = 512 * 1024 * 1024
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Model listing names this file; turns use the per-turn settings from delegate_config.
+        atomic_json(self.home / ".claude/settings.json", {"autoMemoryEnabled": False})
+
+    def _extra_env(self):
+        return {key: value for key, value in os.environ.items()
+                if key.startswith("SLURM_") or key in DELEGATE_ENV}
+
+    def required_flags(self):
+        if self.provider == "codex":
+            return ("--json", "--output-schema", "--dangerously-bypass-approvals-and-sandbox",
+                    "--dangerously-bypass-hook-trust", "--skip-git-repo-check")
+        if self.provider == "antigravity":
+            return ("--dangerously-skip-permissions", "--output-format", "--input-format", "--json-schema",
+                    "--conversation", "--print-timeout", "--settings")
+        return ("--dangerously-skip-permissions", "--output-format", "--json-schema", "--setting-sources",
+                "--settings", "--strict-mcp-config", "--resume", "--plugin-dir")
+
+    def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled, *, canary, delegation_id,
+             model=None, effort=None, on_tick=None):
+        """Run one turn in directory and return (structured result, native session ID, elapsed seconds).
+        prompt must ask for the shell command `true <canary>`; without the hook's record of it the turn
+        fails with guards_inactive."""
+        self.last_session_id = session_id
+        self.last_exit_code = None
+        directory = Path(directory)
+        if not isinstance(canary, str) or not CANARY.fullmatch(canary):
+            raise ValueError("Invalid guard canary")
+        if not isinstance(delegation_id, str) or not IDENT.fullmatch(delegation_id):
+            raise ValueError("Invalid delegation ID")
+        if session_id and not IDENT.fullmatch(session_id):
+            raise ValueError("Invalid native session ID")
+        if model and not MODEL_NAME.fullmatch(model):
+            raise ValueError("Invalid model name")
+        if effort and not EFFORT_NAME.fullmatch(effort):
+            raise ValueError("Invalid effort name")
+        self.ensure(cancelled)
+        turn.mkdir(parents=True, exist_ok=True)
+        schema_path = turn / "schema.json"
+        atomic_json(schema_path, schema)
+        delegate_config.write(self.provider, self.home, self.runtime, directory)
+        # A record left by an earlier turn must not vouch for this one.
+        mark = self.runtime / "canary" / canary
+        mark.unlink(missing_ok=True)
+        self.env["AGENTRUN_DELEGATION_ID"] = delegation_id
+        if self.provider == "codex":
+            command = [self.binary, "exec"]
+            if session_id:
+                command += ["resume", session_id]
+            # The generated $CODEX_HOME/config.toml carries the hooks, so the user config is read.
+            command += ["--json", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+                        "--skip-git-repo-check", "-c", "sqlite_home=" + json.dumps(str(self.home / ".codex/sqlite")),
+                        "--output-schema", str(schema_path), "-o", str(turn / "answer.json")]
+            if model:
+                command += ["--model", model]
+            if effort:
+                command += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
+            command += ["-"]
+        elif self.provider == "antigravity":
+            command = [self.binary, "--dangerously-skip-permissions", "--input-format", "stream-json",
+                       "--output-format", "stream-json", "--json-schema", str(schema_path),
+                       "--settings", str(self.runtime / delegate_config.ANTIGRAVITY_SETTINGS),
+                       "--print-timeout", "0"]
+            if session_id:
+                command += ["--conversation", session_id]
+            if model:
+                command += ["--model", model]
+            if effort:
+                command += ["--effort", effort]
+        else:
+            command = [self.binary, "--print", "--dangerously-skip-permissions", "--output-format", "stream-json",
+                       "--verbose", "--json-schema", json.dumps(schema), "--setting-sources", "",
+                       "--settings", str(self.runtime / delegate_config.CLAUDE_SETTINGS), "--strict-mcp-config",
+                       "--mcp-config", str(self.runtime / delegate_config.EMPTY_MCP),
+                       "--plugin-dir", str(self.runtime / delegate_config.CLAUDE_PLUGIN)]
+            if session_id:
+                command += ["--resume", session_id]
+            if model:
+                command += ["--model", model]
+            if effort:
+                command += ["--effort", effort]
+        cli_prompt = (json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+                      if self.provider == "antigravity" else prompt)
+        try:
+            elapsed = self.execute(command, directory, turn, cli_prompt, timeout, cancelled, on_tick)
+        except BaseException:
+            # A non-zero exit, a stop from on_tick or a cancel: the CLI may already have reported its
+            # session, which reply and retry continue.
+            try:
+                self._note_session(self._reported_session(self._records(turn)))
+            except OSError as error:  # the turn's own failure is what the caller reports
+                print(self.LABEL_JA + "のセッション ID を読めませんでした: " + str(error), file=sys.stderr)
+            raise
+        records = self._records(turn)
+        parse = {"codex": self._codex_result, "antigravity": self._antigravity_result,
+                 "claude": self._claude_result}[self.provider]
+        result, ident, metadata = parse(turn, records)
+        if not isinstance(ident, str) or not IDENT.fullmatch(ident) or (session_id and ident != session_id):
+            raise ProviderError("invalid_output_or_input", "Missing or mismatched delegate session ID")
+        if not isinstance(result, dict):
+            raise ProviderError("invalid_output_or_input", f"{self.LABEL} returned no structured result")
+        if not mark.is_file() or mark.is_symlink():
+            raise ProviderError("guards_inactive", "The guard hooks did not record this turn's canary")
+        self.last_metadata = dict(json.loads((self.runtime / "cli.json").read_text()), **metadata)
+        return result, ident, elapsed
+
+    @staticmethod
+    def _records(turn):
+        records = []
+        for line in (turn / "stdout.jsonl").read_text(errors="replace").splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue  # a CLI may print plain text lines between its records
+            if isinstance(record, dict):
+                records.append(record)
+        return records
+
+    def _reported_session(self, records):
+        """The native session the CLI reported in records so far, as the result parsers read it, or None."""
+        if self.provider == "codex":
+            sessions = [r.get("thread_id") for r in records if r.get("type") == "thread.started"]
+        elif self.provider == "claude":
+            sessions = [r.get("session_id") for r in records
+                        if r.get("type") == "result" or (r.get("type") == "system" and r.get("subtype") == "init")]
+        else:
+            sessions = [r["result"].get("conversation_id") for r in records
+                        if r.get("event") == "result" and isinstance(r.get("result"), dict)]
+        return sessions[-1] if sessions else None
+
+    def _note_session(self, ident):
+        """Keep a native session the CLI reported, even for a failed turn, so that it can be resumed."""
+        if isinstance(ident, str) and IDENT.fullmatch(ident):
+            self.last_session_id = ident
+
+    def _failure(self, turn, message, detail=""):
+        diagnostic = (turn / "stderr.log").read_text(errors="replace")[-65536:] + detail
+        diagnostic += "".join("\n" + record for record in error_records(turn / "stdout.jsonl"))
+        return ProviderError(failure_kind(diagnostic), f"{message}; see {turn.name}/stdout.jsonl")
+
+    def _codex_result(self, turn, records):
+        sessions = [r.get("thread_id") for r in records if r.get("type") == "thread.started"]
+        if sessions:
+            self._note_session(sessions[-1])
+        # Codex also reports retried stream errors; only a completed turn without turn.failed counts.
+        if any(r.get("type") == "turn.failed" for r in records) or not any(
+                r.get("type") == "turn.completed" for r in records):
+            raise self._failure(turn, "Codex did not complete its turn")
+        answer = turn / "answer.json"
+        try:
+            result = json.loads(answer.read_text())
+        except (OSError, ValueError) as error:
+            raise ProviderError("invalid_output_or_input", "Codex returned no readable answer") from error
+        metadata = {
+            "model": next((r["model"] for r in reversed(records) if isinstance(r.get("model"), str)), None),
+            "usage": next((r["usage"] for r in reversed(records) if isinstance(r.get("usage"), dict)), None),
+        }
+        return result, sessions[-1] if sessions else self.last_session_id, metadata
+
+    def _antigravity_result(self, turn, records):
+        results = [r["result"] for r in records if r.get("event") == "result" and isinstance(r.get("result"), dict)]
+        if len(results) != 1:
+            raise ProviderError("invalid_output_or_input", "Antigravity returned no unique final result")
+        envelope = results[0]
+        self._note_session(envelope.get("conversation_id"))
+        if envelope.get("status") != "SUCCESS":
+            raise ProviderError(failure_kind(str(envelope.get("error", ""))), "Antigravity did not complete its turn")
+        result = envelope.get("structured_output")
+        if result is None:
+            result = antigravity_answer(envelope.get("response"))
+        metadata = {key: envelope.get(key) for key in ("model", "usage", "duration_seconds", "num_turns")}
+        return result, envelope.get("conversation_id"), metadata
+
+    def _claude_result(self, turn, records):
+        started = next((r for r in records if r.get("type") == "system" and r.get("subtype") == "init"), {})
+        self._note_session(started.get("session_id"))
+        finals = [r for r in records if r.get("type") == "result"]
+        if not finals:
+            raise self._failure(turn, "Claude returned no final result")
+        envelope = finals[-1]
+        self._note_session(envelope.get("session_id"))
+        if envelope.get("is_error") or envelope.get("subtype") != "success":
+            raise self._failure(turn, "Claude returned an unsuccessful final response", "\n" + json.dumps(envelope))
+        metadata = {
+            "model": envelope.get("model") or started.get("model")
+            or next(iter(envelope.get("modelUsage") or {}), None),
+            "usage": envelope.get("usage"),
+            "model_usage": envelope.get("modelUsage"),
+            "estimated_cost_usd": envelope.get("total_cost_usd"),
+        }
+        return envelope.get("structured_output"), envelope.get("session_id"), metadata
 
 if __name__ == "__main__":
     if len(sys.argv) < 5 or sys.argv[1] != "_launch":
