@@ -1,4 +1,5 @@
-"""Provider-specific, isolated reviewer execution. Never falls back to the worker."""
+"""Provider-specific, isolated execution of a peer agent CLI (the cross-review reviewer).
+ProviderCLI holds what any role shares; Reviewer adds the read-only audit. Never falls back to the worker."""
 
 import importlib.util
 import json
@@ -110,7 +111,7 @@ def stop(process):
 def process_identity(pid):
     path = Path("/proc") / str(pid)
     if path.stat().st_uid != os.getuid():
-        raise ValueError("Reviewer process owner changed")
+        raise ValueError("Peer CLI process owner changed")
     fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
     return {
         "pid": pid,
@@ -157,7 +158,7 @@ def cleanup_recorded_processes(root):
             pass
 
 
-def environment(home, runtime, provider):
+def environment(home, runtime, provider, role):
     env = {k: v for k, v in os.environ.items() if k in BASE_ENV}
     for key in tuple(env):
         if (
@@ -174,7 +175,7 @@ def environment(home, runtime, provider):
         XDG_CONFIG_HOME=str(home / ".config"),
         XDG_CACHE_HOME=str(home / ".cache"),
         XDG_DATA_HOME=str(home / ".local/share"),
-        AGENTRUN_ROLE="reviewer",
+        AGENTRUN_ROLE=role,
         AGENTRUN_AGENT=provider,
         AGENTRUN_DIR=str(runtime),
         CLAUDE_CODE_TMPDIR=str(runtime / "scratch"),
@@ -300,7 +301,14 @@ def antigravity_answer(text):
     return value
 
 
-class Reviewer:
+class ProviderCLI:
+    """One peer agent CLI in its own HOME: credentials, installation, execution and model listing.
+    A subclass names its role, lists the CLI flags it requires and builds its own turns."""
+
+    ROLE = None  # AGENTRUN_ROLE of the CLI process
+    LABEL = None  # English name in error messages
+    LABEL_JA = None  # Japanese name in diagnostics
+
     def __init__(
         self,
         provider,
@@ -314,14 +322,16 @@ class Reviewer:
         model=None,
         effort=None,
     ):
+        if None in (self.ROLE, self.LABEL, self.LABEL_JA):
+            raise TypeError("ProviderCLI subclasses must set ROLE, LABEL and LABEL_JA")
         self.provider, self.home, self.runtime = provider, Path(home), Path(runtime)
         self.runtime.mkdir(parents=True, exist_ok=True)
         if not prepare_home(self.home, Path(persisted), provider, Path(worker_home)):
             raise ProviderError(
                 "missing_authentication",
-                "Reviewer authentication is unavailable: " + provider,
+                f"{self.LABEL} authentication is unavailable: " + provider,
             )
-        self.env = environment(self.home, self.runtime, provider)
+        self.env = environment(self.home, self.runtime, provider, self.ROLE)
         self.binary, self.installer, self.cache = binary, installer, cache
         self.model, self.effort = model, effort
         self.worker_home = Path(worker_home)
@@ -342,18 +352,8 @@ class Reviewer:
         self.env["UV_CACHE_DIR"] = os.environ.get(
             "UV_CACHE_DIR", str(Path(cache).parent / "uv")
         )
-        atomic_json(
-            self.home / ".claude/settings.json",
-            {"disableAllHooks": True, "autoMemoryEnabled": False},
-        )
         atomic_json(self.runtime / "empty-mcp.json", {"mcpServers": {}})
         if provider == "codex":
-            (self.home / ".codex/config.toml").write_text(
-                'sandbox_mode = "read-only"\napproval_policy = "never"\n'
-                + "sqlite_home = "
-                + json.dumps(str(self.home / ".codex/sqlite"))
-                + "\n"
-            )
             temporary = self.home / ".codex/tmp"
             if not temporary.exists():
                 self.temporary = Path(
@@ -391,7 +391,7 @@ class Reviewer:
                     replace_bytes(target, raw)
                 self.credential_baseline[relative] = raw
             except (OSError, ValueError) as error:
-                print("監査担当の認証の更新に失敗しました: " + str(error), file=sys.stderr)
+                print(self.LABEL_JA + "の認証の更新に失敗しました: " + str(error), file=sys.stderr)
 
     def sync_credentials(self):
         # Publish only refreshed credentials through the existing run-HOME sync.
@@ -407,7 +407,11 @@ class Reviewer:
                 replace_bytes(self.worker_home / relative, raw)
                 self.credential_baseline[relative] = raw
             except (OSError, ValueError) as error:
-                print("監査担当の認証の同期に失敗しました: " + str(error), file=sys.stderr)
+                print(self.LABEL_JA + "の認証の同期に失敗しました: " + str(error), file=sys.stderr)
+
+    def required_flags(self):
+        """Flags the installed CLI's --help must list for this role."""
+        raise NotImplementedError
 
     def close(self):
         stop(self.process)
@@ -466,12 +470,12 @@ class Reviewer:
                     if cancelled.is_set():
                         raise InterruptedError("Review cancelled")
                     if timeout is not None and time.monotonic() - started > timeout:
-                        raise TimeoutError("Reviewer execution deadline exceeded")
+                        raise TimeoutError(f"{self.LABEL} execution deadline exceeded")
                     if (
                         sum(p.stat().st_size for p in turn.glob("*") if p.is_file())
                         > 32 * 1024 * 1024
                     ):
-                        raise ValueError("Reviewer output exceeds size limit")
+                        raise ValueError(f"{self.LABEL} output exceeds size limit")
                     time.sleep(0.05)
                 code = self.process.returncode
                 if code:
@@ -494,7 +498,7 @@ class Reviewer:
                             diagnostic += "\n" + json.dumps(record)
                     raise ProviderError(
                         failure_kind(diagnostic),
-                        f"Reviewer process failed (exit {code}); see {turn.name}/stderr.log",
+                        f"{self.LABEL} process failed (exit {code}); see {turn.name}/stderr.log",
                     )
             finally:
                 stop(self.process)
@@ -545,25 +549,11 @@ class Reviewer:
                 info["path"]
             ).resolve().is_relative_to(Path(self.cache).resolve()):
                 raise ProviderError(
-                    "installation_failed", "Reviewer installation metadata is invalid"
+                    "installation_failed", f"{self.LABEL} installation metadata is invalid"
                 )
             self.binary = info["path"]
         if not self.checked:
-            flags = (
-                ("--json", "--output-schema", "--ignore-user-config", "--ignore-rules")
-                if self.provider == "codex"
-                else ("--output-format", "--json-schema", "--conversation", "--settings",
-                      "--disable-slash-commands", "--print-timeout", "--input-format")
-                if self.provider == "antigravity"
-                else (
-                    "--restricted",
-                    "--safe-mode",
-                    "--tools",
-                    "--strict-mcp-config",
-                    "--permission-prompts",
-                    "--json-schema",
-                )
-            )
+            flags = self.required_flags()
             probes = (
                 (
                     [self.binary, "exec", "--help"],
@@ -580,7 +570,7 @@ class Reviewer:
                 if any(flag not in help_text for flag in flags):
                     raise ProviderError(
                         "unsupported_cli",
-                        "Installed reviewer lacks required restriction/continuation flags",
+                        f"Installed {self.LABEL.lower()} lacks required restriction/continuation flags",
                     )
             probe = self.runtime / "probe-version"
             self.execute(
@@ -639,6 +629,37 @@ class Reviewer:
         if not models:
             raise ProviderError("model_list_unavailable", "The CLI returned no models")
         return models
+
+
+class Reviewer(ProviderCLI):
+    """The read-only cross-review auditor."""
+
+    ROLE = "reviewer"
+    LABEL = "Reviewer"
+    LABEL_JA = "監査担当"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        atomic_json(
+            self.home / ".claude/settings.json",
+            {"disableAllHooks": True, "autoMemoryEnabled": False},
+        )
+        if self.provider == "codex":
+            (self.home / ".codex/config.toml").write_text(
+                'sandbox_mode = "read-only"\napproval_policy = "never"\n'
+                + "sqlite_home = "
+                + json.dumps(str(self.home / ".codex/sqlite"))
+                + "\n"
+            )
+
+    def required_flags(self):
+        if self.provider == "codex":
+            return ("--json", "--output-schema", "--ignore-user-config", "--ignore-rules")
+        if self.provider == "antigravity":
+            return ("--output-format", "--json-schema", "--conversation", "--settings",
+                    "--disable-slash-commands", "--print-timeout", "--input-format")
+        return ("--restricted", "--safe-mode", "--tools", "--strict-mcp-config",
+                "--permission-prompts", "--json-schema")
 
     def prepare_input_transport(self, directory, cancelled):
         if self.provider != "codex":
