@@ -3582,6 +3582,8 @@ class McpTools(unittest.TestCase):
                                      ("status", {"verbose": True}), ("status", {"verbose": False, "id": "d-1"})])
 
 
+@unittest.skipUnless((ROOT / "docs/manual/delegation.md").is_file(),
+                     "the manual is not in this checkout (the Docker test image copies no docs/manual)")
 class Documentation(unittest.TestCase):
     def test_the_manual_quotes_the_overseer_refusal_as_the_cli_prints_it(self):
         source = CLI.read_text(encoding="utf-8")

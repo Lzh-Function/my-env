@@ -290,9 +290,16 @@ class WindowTests(Base):
         found = self.wait(lambda: len(self.windows()) == 2 and self.windows(), "the session's window")
         window, name = found[1]
         self.assertEqual(name, "損失の調査 第2回·codex")
-        self.assertEqual(self.tmux("show-options", "-wv", "-t", window, "@agentrun_kind").strip(), "session")
-        self.assertEqual(self.tmux("show-options", "-wv", "-t", window, "@agentrun_repo").strip(),
+
+        def option(name):
+            # The window is named when tmux creates it; its options are set just after.
+            result = subprocess.run(["tmux", "show-options", "-wv", "-t", window, name], env=self.env,
+                                    capture_output=True, text=True)
+            return result.stdout.strip() if result.returncode == 0 else ""
+
+        self.assertEqual(self.wait(lambda: option("@agentrun_repo"), "the window's options"),
                          os.path.realpath(self.repo))
+        self.assertEqual(option("@agentrun_kind"), "session")
         self.wait(lambda: SESSION_END in self.pane(window), "the session's end")
         [run] = self.runs()
         store = json.loads((self.home / ".agentrun/run-names.json").read_text())
