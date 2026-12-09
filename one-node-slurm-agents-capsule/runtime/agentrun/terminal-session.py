@@ -451,8 +451,11 @@ class Mirror:
             if agent in RULED:
                 if not (0 < y < len(rows) - 1 and ruled(texts[y - 1]) and ruled(texts[y + 1])):
                     return False
-            elif y + 1 < len(rows) and texts[y + 1].strip():
-                return False  # Codex: a second input line, or something else right under the box
+            elif y + 1 < len(rows) and texts[y + 1].strip() and not (
+                    0 < y and ruled(texts[y - 1]) and ruled(texts[y + 1])):
+                # Codex: a second input line, or something else right under the box. Since codex-cli
+                # 0.174 the box sits between two rules, as Claude Code's does.
+                return False
             rest = rows[y][column + 1:]
             return all(not cell.data.strip(" \xa0") or faint(cell) for cell in rest)
         return False

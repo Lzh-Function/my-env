@@ -447,6 +447,12 @@ class MirrorTests(unittest.TestCase):
         self.assertFalse(self.screen("codex", "\x1b[2J\x1b[Hhi\r\n› first\r\n  second\r\n\r\n  status"))
         self.assertFalse(self.screen("codex", "\x1b[2J\x1b[Hhi\r\n› \r\n  second\r\n"))
 
+    def test_codex_0_174_box_between_rules(self):
+        self.assertTrue(self.screen("codex", self.box("\x1b[2mAsk Codex to do anything\x1b[22m", "›")))
+        self.assertFalse(self.screen("codex", self.box("draft", "›")))
+        # a rule only under the line is not the box
+        self.assertFalse(self.screen("codex", f"\x1b[2J\x1b[Hhi\r\n› x\x1b[0m\r\n{self.RULE}\r\n"))
+
     def test_unknown_agent_is_never_empty(self):
         self.assertFalse(self.screen(None, self.box("")))
 
