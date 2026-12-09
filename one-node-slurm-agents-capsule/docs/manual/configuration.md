@@ -374,7 +374,7 @@ agentrun doctor --agent claude   # gh-broker:token が [OK] になることを�
 - エージェントのコンテナでは `/usr/local/bin/gh` が `runtime/gh-broker/gh-client` に置き換わります。クライアントはコマンドを Unix ソケット（計算ノードの `/tmp/agentrun-gh.*`、コンテナ内では `/opt/gh-broker/gh.sock`）で仲介サービスに送り、結果を受け取るだけです。
 - `git push`・`git fetch`・`git pull`・`git clone` は専用のGit通信経路を使います。一時ホームのGit設定（`url.agentrun://github.com/.insteadOf`）により、GitHubとの通信を `git-remote-agentrun` へ送り、`/opt/gh-broker/git.sock` を通じて仲介サービスが認証します。HTTPS形式、`git@github.com:OWNER/REPO.git`、`ssh://git@github.com/OWNER/REPO.git` のoriginに対応し、リポジトリの `remote.origin.url` 自体は変更しません（`git remote get-url` は書き換え後の `agentrun://` 形式を表示します）。`gh auth setup-git` やトークンの取得は不要です。
 - `--containall` により 2 つのコンテナは PID 名前空間が分かれているため、エージェントから仲介サービスのプロセスや環境変数は見えません。`secrets/gh.env` もどちらのコンテナにもマウントされません。
-- 仲介サービスは `runtime/gh-broker/allowlist.txt` に書かれたコマンドだけを、書かれた位置引数と長形式のオプションだけで実行します。それ以外（未記載のサブコマンド・オプション、短形式のオプション、URL、余分な位置引数）はすべて拒否します。既定の許可リストは research-harness（RDH）が発行する gh 呼び出しの全体に `pr close` を加えたものです。
+- 仲介サービスは `runtime/gh-broker/allowlist.txt` に書かれたコマンドだけを、書かれた位置引数と長形式のオプションだけで実行します。それ以外（未記載のサブコマンド・オプション、短形式のオプション、URL、余分な位置引数）はすべて拒否します。既定の許可リストは research-harness（RDH）が発行する gh 呼び出しの全体に、`pr close` と、CI の結果を読むだけのコマンド（`run list`・`run view`（`--log`・`--log-failed` を含む）・`pr checks`）を加えたものです。
 
   ```text
   --version

@@ -20,7 +20,8 @@
 # --show-token, extension, alias, config, secret, variable, ssh-key, gpg-key,
 # or flags that read/upload local files (--attach, --recover, --template file).
 #
-# The default below is the set of gh calls research-harness (RDH) makes, plus pr close.
+# The default below is the set of gh calls research-harness (RDH) makes, plus pr close and the
+# read-only CI commands (run list, run view with its logs, pr checks).
 
 --version
 auth status
@@ -38,3 +39,7 @@ pr view <number|branch>: --json --repo
 pr list: --head --state --limit --json --repo
 pr edit <number|branch>: --body-file --repo
 pr close <number|branch>: --comment --delete-branch --repo
+pr checks <number|branch>: --json --repo
+
+run list: --branch --commit --workflow --status --limit --json --repo
+run view <number>: --json --log --log-failed --job --repo

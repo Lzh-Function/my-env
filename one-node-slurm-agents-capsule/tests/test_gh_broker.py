@@ -107,6 +107,23 @@ class BrokerTests(unittest.TestCase):
         code, out, err = self.request(["pr", "close", "7", "--delete-branch=true", "--repo", "owner/repo"])
         self.assertEqual(code, 1)
 
+    def test_read_only_ci_commands_are_allowed(self):
+        for argv in (["run", "list", "--branch", "main", "--limit", "5", "--json", "status,conclusion"],
+                     ["run", "list", "--commit", "28e4ab3", "--status", "failure", "--workflow", "Slurm capsule tests"],
+                     ["run", "view", "123456789", "--log-failed"], ["run", "view", "123", "--job", "456", "--log"],
+                     ["pr", "checks", "7", "--repo", "owner/repo"]):
+            with self.subTest(argv=argv):
+                code, out, err = self.request(argv)
+                self.assertEqual(code, 0, err)
+        for argv in (["run", "rerun", "123"], ["run", "cancel", "123"], ["run", "download", "123"],
+                     ["run", "view", "123", "--log=true"], ["run", "list", "--status", "bogus"],
+                     ["run", "list", "--commit", "HEAD~1"], ["run", "view", "123", "--job", "x"],
+                     ["workflow", "run", "ci.yml"]):
+            with self.subTest(argv=argv):
+                code, out, err = self.request(argv)
+                self.assertEqual(code, 1)
+                self.assertIn(b"gh broker:", err)
+
     def test_sensitive_subcommands_flags_and_paths_are_rejected(self):
         attempts = [
             ["auth", "token"], ["auth", "status", "--show-token"], ["api", "repos/owner/repo"],

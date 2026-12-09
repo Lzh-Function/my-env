@@ -56,7 +56,10 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 NUMBER_RE = re.compile(r"^#?[0-9]+$")
 # git branch names, without leading "-" and without ":" (so no URLs or OWNER:BRANCH)
 BRANCH_RE = re.compile(r"^(?!-)[A-Za-z0-9._/+@-]+$")
-BOOLEAN_FLAGS = {"--draft", "--delete-branch"}
+BOOLEAN_FLAGS = {"--draft", "--delete-branch", "--log", "--log-failed"}
+# gh run list --status values.
+RUN_STATUSES = {"queued", "completed", "in_progress", "requested", "waiting", "pending", "action_required",
+                "cancelled", "failure", "neutral", "skipped", "stale", "startup_failure", "success", "timed_out"}
 # Logged as <n chars> instead of the value.
 UNLOGGED_FLAGS = {"--comment", "--title"}
 
@@ -93,6 +96,16 @@ def check_flag_value(flag: str, value: str) -> str | None:
         return None if BRANCH_RE.match(value) else f"{flag} must be a branch name: {value}"
     if flag == "--state":
         return None if value in ("open", "closed", "merged", "all") else f"--state must be open, closed, merged or all: {value}"
+    if flag == "--branch":
+        return None if BRANCH_RE.match(value) else f"--branch must be a branch name: {value}"
+    if flag == "--commit":
+        return None if re.match(r"^[0-9a-f]{7,40}$", value) else f"--commit must be a commit SHA: {value}"
+    if flag == "--workflow":
+        return None if re.match(r"^[A-Za-z0-9][A-Za-z0-9._ -]*$", value) else f"--workflow must be a workflow name or file name: {value}"
+    if flag == "--status":
+        return None if value in RUN_STATUSES else f"--status must be one of {', '.join(sorted(RUN_STATUSES))}: {value}"
+    if flag == "--job":
+        return None if value.isdigit() else f"--job must be a job ID: {value}"
     if flag == "--limit":
         return None if value.isdigit() else f"--limit must be a number: {value}"
     if flag == "--json":
