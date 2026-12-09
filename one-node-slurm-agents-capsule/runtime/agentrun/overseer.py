@@ -948,6 +948,8 @@ def main(argv: list[str]) -> int:
     is_overseer.add_argument("run_dir", type=Path)
     shared_of = sub.add_parser("shared-of")
     shared_of.add_argument("run_dir", type=Path)
+    group_of = sub.add_parser("group-of", help="the group chat a run was a member of (exit 1: none)")
+    group_of.add_argument("run_dir", type=Path)
     run_serve = sub.add_parser("serve")
     run_serve.add_argument("socket", type=Path)
     run_serve.add_argument("--shared", type=Path, required=True)
@@ -968,6 +970,17 @@ def main(argv: list[str]) -> int:
         return write_marker(options.run_dir)
     if options.action == "is-overseer":
         return 0 if marker(options.run_dir) else 1
+    if options.action == "group-of":
+        # Read as all_sessions.overseer_of reads it: a marker naming a group counts, whatever else it says.
+        try:
+            value = json.loads(safe_files.read_text(options.run_dir / MARKER, options.run_dir, 64 * 1024))
+        except (OSError, ValueError, RecursionError):
+            return 1
+        group = value.get("group") if isinstance(value, dict) else None
+        if not isinstance(group, str) or not group:
+            return 1
+        print(group)
+        return 0
     if options.action == "shared-of":
         value = marker(options.run_dir)
         if not value:

@@ -43,13 +43,17 @@ Usage:
   agentrun stop-all [--yes] [--dry-run] [--wait SECONDS]
                                                   # record every running session and hold job,
                                                   # then stop them (batch runs are not stopped, but those in a hold job end with it)
-  agentrun resume-all [--yes] [--no-attach] [--dry-run] [--from RECORD] [--scan]
+  agentrun resume-all [--yes] [--no-attach] [--dry-run] [--from RECORD] [--scan] [--agent RUN=AGENT]...
                                                   # after it: resume what stop-all recorded (without a record, what an
-                                                  # outage cut off), one tmux window each
+                                                  # outage cut off), one tmux window each; --agent starts that session
+                                                  # (run ID or session name) anew with AGENT, as resume --agent does
   agentrun experiment|campaign [options] PROMPT  # prepare, or batch with --submit
   agentrun resume [RUN_ID|RUN_DIR] [run options] [--no-binds] [--fresh-config] [--overlap JOBID]
   agentrun resume --list
   agentrun resume RUN_ID --preview
+  agentrun resume RUN_ID --agent AGENT [run options]  # another agent: a new conversation with the run's settings
+                                                  # (repository, binds, secrets, resources, name, overseer...);
+                                                  # the conversation is not carried over. AGENT = the run's own: a resume
   agentrun history [RUN_ID|RUN_DIR] [--watch]  # export now, or recover a host-side batch collector
   agentrun history list [--agent A] [--repo TEXT] [--limit N]   # archived conversations, newest first
   agentrun history search WORD... [--agent A] [--repo TEXT] [--limit N]
@@ -67,7 +71,8 @@ Usage:
   agentrun NAME ...                                   # a command a registered extension adds (e.g. agentrun group)
   agentrun shared [set DIR | unset | scan | add FOLDER]  # folder parent and compute nodes see at one path (project list, overseer)
   agentrun overseer [--agent A] [run options]  # interactive session that reads the sessions of every project
-  agentrun overseer resume [RUN_ID] [run options]  # continue an earlier overseer conversation
+  agentrun overseer resume [RUN_ID] [--agent A] [run options]  # continue an earlier overseer conversation
+                                                  # (--agent: another agent, a new conversation with its settings)
   agentrun wizard [options] [PROMPT]         # menus for launching and for every other feature; options skip to launching
   agentrun template list|show NAME|delete NAME [--yes]
   agentrun template save NAME [--mode MODE] [--force] [run options]   # save run options under a name
@@ -1252,7 +1257,7 @@ apptainer_command() {
         esac
     done <<< "$extensions"
     cmd="$(agent_command "$agent" "$mode" "$launch")"
-    if [ -f "$run_dir/session.json" ] && [ -n "${RESUME_SOURCE:-}" ]; then
+    if [ -f "$run_dir/session.json" ] && [ -n "${RESUME_SOURCE:-}" ] && [ -z "${SWITCH_FROM:-}" ]; then
         cmd="$(session_tool command "$run_dir")" || return $?
     elif [ "$mode" = assist ] && [ "$launch" = interactive ]; then
         # The start prompt only asks the agent to wait; session_log.py skips that reply's log line.
@@ -1558,7 +1563,9 @@ write_plan() {
     # Made now so that it is bound read-only in the container (PROTECTED_RUN_FILES).
     mkdir -p "$run_dir/saved_settings" || return $?
     local session_args=(init "$run_dir" "$agent" "$repo" "$mode")
-    [ -z "${RESUME_SOURCE:-}" ] || session_args+=("$RESUME_SOURCE")
+    # A switch (resume --agent) keeps the run's settings, not its conversation.
+    if [ -n "${SWITCH_FROM:-}" ]; then session_args+=(--switched-from "$SWITCH_FROM")
+    elif [ -n "${RESUME_SOURCE:-}" ]; then session_args+=("$RESUME_SOURCE"); fi
     session_tool "${session_args[@]}" || return $?
     generate_container_config "$run_dir" "$agent" "$mode" || return $?
     if [ "$agent" = "claude" ]; then
@@ -3054,8 +3061,15 @@ load_resume_settings() {
 
 resume_summary() {
     local source="$1" bind key
-    printf '\n再開する設定\n  元の実行: %q\n  エージェント / モード: %s / %s\n  作業リポジトリ: %q\n' "$source" "$AGENT" "$mode" "$REPO" >&2
-    [ "${OVERSEER:-0}" -ne 1 ] || printf '  監督セッションとして再開（すべてのプロジェクトの会話の記録を読めます）\n' >&2
+    if [ -n "${SWITCH_FROM:-}" ]; then
+        printf '\n引き継ぐ設定（エージェントを切り替えます）\n  元の実行: %q\n  エージェント / モード: %s → %s / %s\n  作業リポジトリ: %q\n' \
+            "$source" "$SWITCH_FROM_AGENT" "$AGENT" "$mode" "$REPO" >&2
+        printf '  会話は引き継ぎません。%s で新しい会話を始め、ほかの設定は元の実行のまま使います。\n' "$AGENT" >&2
+    else
+        printf '\n再開する設定\n  元の実行: %q\n  エージェント / モード: %s / %s\n  作業リポジトリ: %q\n' "$source" "$AGENT" "$mode" "$REPO" >&2
+    fi
+    [ "${OVERSEER:-0}" -ne 1 ] || printf '  監督セッションとして%s（すべてのプロジェクトの会話の記録を読めます）\n' \
+        "$([ -n "${SWITCH_FROM:-}" ] && printf '起動' || printf '再開')" >&2
     if [ -n "$OVERLAP_JOB" ]; then
         printf '  overlap: %s\n' "$OVERLAP_SUMMARY" >&2
     else
@@ -3067,13 +3081,18 @@ resume_summary() {
     for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do printf '    %q\n' "$bind" >&2; done
     [ "${#EXTRA_BINDS[@]}" -ne 0 ] || printf '    なし\n' >&2
     printf '  目標ファイル: %q\n' "$GOAL" >&2
-    if [ "${RESUME_FRESH_CONFIG:-0}" -eq 1 ]; then printf '  エージェント設定: 現在のリポジトリから生成\n' >&2
+    if [ -n "${SWITCH_FROM:-}" ]; then printf '  エージェント設定: 現在のリポジトリから生成（元のエージェントの設定は引き継ぎません）\n' >&2
+    elif [ "${RESUME_FRESH_CONFIG:-0}" -eq 1 ]; then printf '  エージェント設定: 現在のリポジトリから生成\n' >&2
     else settings_tool describe "$source" >&2 || return $?; fi
     for key in "${REVIEW_ENV_KEYS[@]}"; do
         [ -z "${!key:-}" ] || printf '  %s=%q\n' "$key" "${!key}" >&2
     done
-    if [ -n "$OVERLAP_JOB" ]; then
+    if [ -n "$OVERLAP_JOB" ] && [ -n "${SWITCH_FROM:-}" ]; then
+        printf '  実行中の Slurm job %s に overlap して対話起動します。そのジョブが終わるとこのセッションも終了します。\n' "$OVERLAP_JOB" >&2
+    elif [ -n "$OVERLAP_JOB" ]; then
         printf '  実行中の Slurm job %s に overlap して対話再開します。そのジョブが終わるとこの再開も終了します。\n' "$OVERLAP_JOB" >&2
+    elif [ -n "${SWITCH_FROM:-}" ]; then
+        printf '  新しい Slurm ジョブで対話起動します。/node-scratch は割当先ノードで再確認します。\n' >&2
     else
         printf '  新しい Slurm ジョブで対話再開します。/node-scratch は割当先ノードで再確認します。\n' >&2
     fi
@@ -3187,11 +3206,17 @@ command_resume() {
     local -a RESUME_SAVED_ARGS=()
     remember_review_environment
     local -a overrides=()
-    local resume_name="" resume_name_given=0
+    local resume_name="" resume_name_given=0 wanted_agent=""
+    # Set when --agent names another agent than the run's: a new conversation with the run's settings.
+    local SWITCH_FROM="" SWITCH_FROM_AGENT=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -h|--help) usage; return 0 ;;
             --list) list=1; shift ;;
+            --agent)
+                [ "$#" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; return 2; }
+                require_supported_agent "$2" || return $?
+                wanted_agent="$2"; shift 2 ;;
             --name)
                 [ "$#" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; return 2; }
                 resume_name="$(name_tool clean -- "$2")" || return 2
@@ -3228,9 +3253,22 @@ command_resume() {
     mode="${values[2]}"
     case "$mode" in review|multi-review) printf 'review / multi-review モードは廃止したので、この run は再開できません\n' >&2; return 2 ;; esac
     is_profile "$mode" || { printf '保存された profile が不正です\n' >&2; return 2; }
+    if [ -n "$wanted_agent" ] && [ "$wanted_agent" != "${values[0]}" ]; then
+        # A group chat's member belongs to its group: the group chat extension starts its members.
+        local group
+        if group="$(overseer_tool group-of "$source")"; then
+            printf 'この run はグループチャット（%s）のメンバーなので、エージェントを切り替えられません。グループチャットの拡張（agentrun group）で操作してください\n' "$group" >&2
+            return 2
+        fi
+        # Only an interactive session starts fresh as one: a batch run's mode has no such start.
+        [ "$mode" = assist ] || { printf 'エージェントを切り替えられるのは、対話（assist）と監督セッションの run だけです（この run は %s）\n' "$mode" >&2; return 2; }
+        SWITCH_FROM="$source" SWITCH_FROM_AGENT="${values[0]}"
+        # The settings of the run's agent CLI are not another agent's.
+        RESUME_FRESH_CONFIG=1
+    fi
     [ -t 0 ] || { printf 'resume には端末が必要です。会話の確認は --preview を使ってください\n' >&2; return 2; }
     load_resume_settings "$source" "${overrides[@]}" || return $?
-    AGENT="${values[0]}"
+    AGENT="${wanted_agent:-${values[0]}}"
     [ -d "$REPO" ] || { printf '再開先の repo がありません: %s\n' "$REPO" >&2; return 2; }
     bind_paths_ok "$(dirname "$source")/.resume" "$(cd "$REPO" && pwd)" || return $?
     [ -n "$TIME_LIMIT" ] || TIME_LIMIT="$(profile_time "$mode")"
@@ -3266,21 +3304,36 @@ command_resume() {
     fi
     if [ "${_AGENTRUN_RESUME_CONFIRMED:-0}" -ne 1 ] || [ "$confirm_anyway" -eq 1 ]; then
         # Confirmation precedes run allocation, auth staging, and all scheduler calls.
-        WIZARD_UI=plain wizard_confirm 'この設定を引き継いで再開しますか？' 0 || status=$?
+        local question='この設定を引き継いで再開しますか？'
+        [ -z "$SWITCH_FROM" ] || question="会話は引き継がずに、この設定で $AGENT の新しい会話を始めますか？（$SWITCH_FROM_AGENT の会話は元の実行に残ります）"
+        WIZARD_UI=plain wizard_confirm "$question" 0 || status=$?
         case "$status" in
             0) ;;
             1) printf '再開を中止しました。新しい実行は作成していません。\n'; return 0 ;;
             *) return "$status" ;;
         esac
     fi
-    run_dir="$(mktemp -d "$(dirname "$source")/$(run_id "resume-$mode" "$AGENT")_XXXXXX")" || return $?
+    # A switch is a new conversation: its run is named as a fresh start's is.
+    local kind="resume-$mode"
+    [ -z "$SWITCH_FROM" ] || kind="$mode"
+    run_dir="$(mktemp -d "$(dirname "$source")/$(run_id "$kind" "$AGENT")_XXXXXX")" || return $?
     local RESUME_SOURCE="$source"
     write_plan "$mode" "$AGENT" "$REPO" "$GOAL" "$GPUS" "$TIME_LIMIT" "" "$run_dir" "$PARTITION" interactive || return $?
     report_run_dir "$run_dir" || return $?
-    # A resumed CLI gets no start prompt, so no Stop hook marks it idle: it starts idle, and the
-    # terminal relay (and an inbox message's reply check) may count from now.
-    printf '%s\n' "$(date +%s)" > "$run_dir/live/.agent_stopped_at"
-    printf 'resume: %s → %s\n' "$(basename "$source")" "$(basename "$run_dir")"
+    if [ -n "$SWITCH_FROM" ]; then
+        printf 'エージェントの切り替え: %s（%s）→ %s（%s、新しい会話）\n' \
+            "$(basename "$source")" "$SWITCH_FROM_AGENT" "$(basename "$run_dir")" "$AGENT"
+        # The new conversation keeps the session's name (and, as a name given now, its history title).
+        if [ "$resume_name_given" -eq 0 ]; then
+            resume_name="$(name_tool get "$source" 2>/dev/null || true)"
+            [ -z "$resume_name" ] || resume_name_given=1
+        fi
+    else
+        # A resumed CLI gets no start prompt, so no Stop hook marks it idle: it starts idle, and the
+        # terminal relay (and an inbox message's reply check) may count from now.
+        printf '%s\n' "$(date +%s)" > "$run_dir/live/.agent_stopped_at"
+        printf 'resume: %s → %s\n' "$(basename "$source")" "$(basename "$run_dir")"
+    fi
     # The name given now, else the resumed run's (hold resume and resume-all windows keep theirs).
     SESSION_NAME="$resume_name" SESSION_NAME_GIVEN="$resume_name_given"
     assign_session_name "$run_dir" "$source"
@@ -3590,6 +3643,8 @@ main() {
 IN_TMUX_WINDOW="${_AGENTRUN_IN_WINDOW:-0}"
 [ "$IN_TMUX_WINDOW" = 1 ] || IN_TMUX_WINDOW=0
 unset _AGENTRUN_IN_WINDOW
+# Set only by command_resume (an agent switch): never taken from the caller's environment.
+unset SWITCH_FROM SWITCH_FROM_AGENT
 NO_TMUX=0
 
 [[ "${BASH_SOURCE[0]}" != "${0}" ]] || main "$@"

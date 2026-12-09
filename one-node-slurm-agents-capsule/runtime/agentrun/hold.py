@@ -880,19 +880,23 @@ def resumed_before(folder):
 
 
 def resumed_since(run):
-    """True when a later run continues the same conversation (resumed by hand, or by an earlier hold resume)."""
+    """True when a later run continues the same conversation (resumed by hand, or by an earlier hold resume),
+    or took the run's settings over with another agent (resume --agent: session.json's switched_from)."""
     try:
-        key = sessions.manifest(run)["session_key"]
+        data = sessions.manifest(run)
     except (OSError, ValueError):
         return True  # not resumable
     for sibling in run.parent.iterdir():
         # Real run folders only: `latest` is a link to the newest run.
         if sibling.name > run.name and sibling.is_dir() and not sibling.is_symlink() and not sibling.name.startswith("."):
             try:
-                if sessions.manifest(sibling)["session_key"] == key:
-                    return True
+                other = sessions.manifest(sibling)
             except (OSError, ValueError):
                 continue
+            switched = other.get("switched_from")
+            if other["session_key"] == data["session_key"] or (
+                    isinstance(switched, dict) and switched.get("run_id") == data["run_id"]):
+                return True
     return False
 
 
@@ -962,10 +966,11 @@ def window_facts(run):
     return kind, repo, agent
 
 
-def window_names(runs):
+def window_names(runs, agents=None):
     """The names of the windows RUNS resume in (tmux_windows.window_label, with the name each run
     was given): a folder name another window or run already shows for another repository gets its
-    parent folder; the same name twice gets -2, -3, ..."""
+    parent folder; the same name twice gets -2, -3, ... AGENTS: {str(run): agent} of the runs that
+    start with another agent (agentrun resume-all --agent)."""
     names, used = [], {}
     others = tmux_windows.window_repos()
     for run in runs:
@@ -974,6 +979,7 @@ def window_names(runs):
             base = tmux_windows.clean_name(run.name)
         else:
             kind, repo, agent = facts
+            agent = (agents or {}).get(str(run), agent)
             base = tmux_windows.window_label(repo, agent, kind, run_names.get(run), others)
             if kind == "session":
                 others.append(os.path.realpath(repo))

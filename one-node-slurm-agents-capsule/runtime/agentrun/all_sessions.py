@@ -13,7 +13,8 @@ Batch runs (--submit) are listed and never stopped (a hold job takes the ones in
 `agentrun resume-all` reads the records not resumed yet (oldest first, each thing once) and brings
 everything back: the extensions' items first, inside a hold job like the one they had, then one window per session in
 agentrun's tmux session, as `agentrun hold resume` does (a session of a hold job in a new hold
-job, the others in a job of their own with --no-hold). Without a record (an unplanned outage, or
+job, the others in a job of their own with --no-hold; `--agent RUN=AGENT` starts that session anew with
+another agent, as `agentrun resume RUN --agent AGENT` does). Without a record (an unplanned outage, or
 --scan) it looks for what was cut off: the sessions of ended hold jobs (hold.stranded), the
 registered sessions whose launcher died before it finished (home still there, no exit code, the
 job gone from Slurm) and the extensions' `stranded` items.
@@ -38,6 +39,7 @@ from pathlib import Path
 import common_util
 import extensions
 import hold
+import run_names
 import safe_files
 import sessions
 import tmux_windows
@@ -949,6 +951,96 @@ def narrow(plan):
     return plan
 
 
+def parse_switches(values):
+    """{RUN: AGENT} from the --agent RUN=AGENT options (the last "=" ends RUN: a session name may hold one)."""
+    wanted = {}
+    for value in values:
+        target, sep, agent = value.rpartition("=")
+        if not sep or not target or not agent:
+            raise ValueError(f"--agent は RUN=AGENT の形で指定してください: {value}")
+        if agent not in sessions.MOUNTS:
+            raise ValueError(f"知らないエージェントです: {agent}（使えるのは codex、claude、antigravity）")
+        if wanted.get(target, agent) != agent:
+            raise ValueError(f"--agent で {target} に違うエージェントを指定しています")
+        wanted[target] = agent
+    return wanted
+
+
+def switches_for(plan, wanted):
+    """{str(run): agent} of the planned sessions that start anew with another agent (resume --agent).
+    RUN is the run ID as listed (or the run's folder), or the session's name when one planned session
+    has it. Raises before anything starts when RUN names nothing planned, a group chat's member (or
+    another run an extension resumes), a run that cannot start anew, or a run named twice with different
+    agents; AGENT equal to the run's own leaves a plain resume."""
+    windows = [item["run"] for item in plan.hold + plan.own]
+
+    def ids(run):
+        data = manifest(run) or {}
+        return {run.name, str(run), data.get("run_id")}
+
+    switches, asked = {}, {}
+    for target, agent in wanted.items():
+        found = [run for run in windows if target in ids(run)]
+        if len(found) > 1:
+            raise ValueError(f"{target} に当たるセッションが複数あります。run のフォルダのパスで指定してください: "
+                             + "、".join(str(run) for run in found))
+        if not found:
+            found = [run for run in windows if run_names.get(run) == target]
+            if len(found) > 1:
+                raise ValueError(f"名前が「{target}」のセッションが複数あります。run ID で指定してください: "
+                                 + "、".join(run.name for run in found))
+        if not found:
+            # Group chat members: left out by narrow, or listed in an extension's item (the group chat's).
+            owned = plan.group + [Path(run) for entry in plan.extensions for run in entry["runs"]]
+            for run in owned:
+                if target in ids(run) or run_names.get(run) == target:
+                    if overseer_of(run)[1]:
+                        raise ValueError(f"{target} はグループチャットのメンバーなので、エージェントを切り替えられません"
+                                         "（グループチャットの拡張 agentrun group で操作してください）")
+                    raise ValueError(f"{target} は拡張が再開するセッションなので、エージェントを切り替えられません")
+            raise ValueError(f"--agent の {target} は、再開する対話セッションの一覧にありません"
+                             "（--agent を付けずに agentrun resume-all --dry-run で一覧を見て、"
+                             "run ID かセッションの名前で指定してください）")
+        run = found[0]
+        data = manifest(run)
+        if data is None:
+            raise ValueError(f"{run.name} は再開できる run ではありません")
+        # Every request is remembered, the run's own agent too: a run named twice must get one agent.
+        if asked.setdefault(str(run), agent) != agent:
+            raise ValueError(f"--agent で {run.name} に違うエージェントを指定しています")
+        if agent == data["agent"]:
+            continue  # a plain resume, as agentrun resume --agent with the run's own agent
+        if data["mode"] != "assist":
+            raise ValueError(f"{run.name} は {data['mode']} の run です。エージェントを切り替えられるのは、"
+                             "対話（assist）と監督セッションの run だけです")
+        switches[str(run)] = agent
+    return switches
+
+
+def switchable():
+    """For the wizard: the sessions a plain resume-all would resume now that may start anew with another
+    agent (not group chat members, which narrow leaves out), as "RUN FOLDER\tAGENT\tLISTING" lines."""
+    with contextlib.redirect_stdout(sys.stderr):  # stdout holds the rows only (the wizard reads each line)
+        chosen = open_records()
+        plan = narrow(planned(merge(chosen) if len(chosen) > 1 else chosen[0][1]) if chosen else scanned())
+    for item in plan.hold + plan.own:
+        data = manifest(item["run"])
+        if data is not None and data["mode"] == "assist":
+            print("\t".join((str(item["run"]), data["agent"], label(describe(item["run"])))))
+    return 0
+
+
+def show_switches(plan, switches, names):
+    if not switches:
+        return
+    print(f"エージェントを切り替えるもの {len(switches)} 件（会話は引き継がず、ほかの設定はそのままで新しい会話を始めます）:")
+    for item in plan.hold + plan.own:
+        run = item["run"]
+        if str(run) in switches:
+            before = (manifest(run) or {}).get("agent", "?")
+            print(text(f"  - [{names[str(run)]}] {run.name}: {before} → {switches[str(run)]}"))
+
+
 def show_resume_plan(plan, names):
     if plan.extensions:
         print(f"拡張が再開するもの {len(plan.extensions)} 件（拡張に再開してもらいます）:")
@@ -1033,17 +1125,18 @@ def resume_lock():
         yield
 
 
-def resume_all(choice="", scan=False, yes=False, attach=True, dry_run=False):
+def resume_all(choice="", scan=False, yes=False, attach=True, dry_run=False, switches=None):
+    """SWITCHES: {RUN: AGENT} of resume-all's --agent options (parse_switches)."""
     if not shutil.which("tmux"):
         raise ValueError("tmux が見つかりません。ログインノードに tmux が必要です")
     running_jobs()  # Slurm must answer: what is cut off is judged from it
     if dry_run:
-        rc, first = resume_from(choice, scan, yes, dry_run)
+        rc, first = resume_from(choice, scan, yes, dry_run, switches or {})
     else:
         # Held from before the record is chosen until it says what was resumed: a second resume-all
         # (the wizard, another terminal) waiting at its prompt can never resume the same things again.
         with resume_lock():
-            rc, first = resume_from(choice, scan, yes, dry_run)
+            rc, first = resume_from(choice, scan, yes, dry_run, switches or {})
     if first is None:
         return rc
     if not attach or not sys.stdin.isatty():
@@ -1053,8 +1146,8 @@ def resume_all(choice="", scan=False, yes=False, attach=True, dry_run=False):
     return rc or entered
 
 
-def resume_from(choice, scan, yes, dry_run):
-    """Choose, show, confirm and resume; returns (exit code, first new window or None)."""
+def resume_from(choice, scan, yes, dry_run, wanted):
+    """Choose, show, confirm and resume; returns (exit code, first new window or None). WANTED: {RUN: AGENT}."""
     chosen = []
     if choice:
         path = Path(choice).expanduser().absolute()
@@ -1075,9 +1168,12 @@ def resume_from(choice, scan, yes, dry_run):
               "（計画外の停止のあとなど）。日時を見て確かめてください。")
         plan = scanned()
     plan = narrow(plan)
+    switches = switches_for(plan, wanted)
     windows = plan.hold + plan.own
-    names = dict(zip((str(item["run"]) for item in windows), hold.window_names([item["run"] for item in windows])))
+    names = dict(zip((str(item["run"]) for item in windows),
+                     hold.window_names([item["run"] for item in windows], switches)))
     show_resume_plan(plan, names)
+    show_switches(plan, switches, names)
     if not windows and not plan.extensions:
         print("再開するものはありません。")
         if not dry_run:
@@ -1093,7 +1189,7 @@ def resume_from(choice, scan, yes, dry_run):
     if not confirm("確保ジョブを用意して、上のものを再開しますか？", yes):
         print("再開しませんでした。")
         return 0, None
-    rc, first, results = open_all(plan, names)
+    rc, first, results = open_all(plan, names, switches)
     if rc == 2:
         return 1, None  # no hold job: nothing was opened, the record stays as it was
     now = time.time()
@@ -1138,9 +1234,11 @@ def resumed_meanwhile(run, folder=None):
     return ""
 
 
-def open_all(plan, names):
+def open_all(plan, names, switches=None):
     """Hold jobs, then the extensions' items, then one window per session. Returns (exit code, first
-    window or None, results): 2 when no hold job could be had (nothing was opened)."""
+    window or None, results): 2 when no hold job could be had (nothing was opened). SWITCHES: {str(run):
+    agent} of the sessions that start anew with another agent (switches_for)."""
+    switches = switches or {}
     results, failed = {}, False
     jobs = {}
     if plan.hold or plan.extensions:
@@ -1192,8 +1290,12 @@ def open_all(plan, names):
                                 print(text(f"{run.name} は再開しませんでした: {reason}"))
                                 results[str(run)] = "already resumed"
                                 continue
+                            words = None
+                            if str(run) in switches:
+                                words = lambda _run, job=job, agent=switches[str(run)]: [
+                                    "resume", _run.name, "--overlap", job, "--agent", agent]
                             created = hold.open_resume_windows([run], job, folder=folder, start=index,
-                                                               names=[names[str(run)]], taken=taken)
+                                                               names=[names[str(run)]], taken=taken, words=words)
                             first = first or created[0]
                             index += 1
                             results[str(run)] = "resumed"
@@ -1212,6 +1314,8 @@ def open_all(plan, names):
             # A plain resume, as hold resume's windows: the launcher decides itself whether the run
             # resumes as an overseer, and asks first when it cannot trust what the run's folder says.
             words = ["resume", str(run), "--no-hold"]
+            if str(run) in switches:
+                words += ["--agent", switches[str(run)]]
             try:
                 reason = resumed_meanwhile(run)
                 if reason:
@@ -1263,14 +1367,20 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--from", dest="choice", default="", metavar="RECORD")
     p.add_argument("--scan", action="store_true")
+    p.add_argument("--agent", dest="switches", action="append", default=[], metavar="RUN=AGENT",
+                   help="start that session anew with AGENT (run ID or session name; repeatable)")
+    sub.add_parser("switchable")
     args = parser.parse_args(argv)
+    if args.action == "switchable":
+        return switchable()
     if args.action == "stop":
         if args.wait < 0:
             raise ValueError("--wait には 0 以上の秒数を指定してください")
         return stop_all(args.yes, args.dry_run, args.wait)
     if args.choice and args.scan:
         raise ValueError("--from と --scan は一緒に指定できません")
-    return resume_all(args.choice, args.scan, args.yes, attach=not args.no_attach, dry_run=args.dry_run)
+    return resume_all(args.choice, args.scan, args.yes, attach=not args.no_attach, dry_run=args.dry_run,
+                      switches=parse_switches(args.switches))
 
 
 if __name__ == "__main__":

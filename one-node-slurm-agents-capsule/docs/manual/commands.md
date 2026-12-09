@@ -34,12 +34,13 @@ agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
 agentrun quick-start [--partition P] [--time T] [--overseer AGENT|--no-overseer] [--group|--no-group] [--new|--continue] [--save] [--save-only] [--yes] [--no-attach]
                                      # 確保ジョブ・tmux・監督セッション・グループチャットをまとめて用意する
 agentrun stop-all [--dry-run] [--yes] [--wait SECONDS]            # 動いているセッションを記録して、全部止める
-agentrun resume-all [--dry-run] [--yes] [--no-attach] [--from RECORD] [--scan]   # stop-all で止めたものを、全部再開する
+agentrun resume-all [--dry-run] [--yes] [--no-attach] [--from RECORD] [--scan] [--agent RUN=AGENT]...
+                                     # stop-all で止めたものを、全部再開する（--agent で、そのセッションだけエージェントを切り替える）
 agentrun attach [RUN_ID|RUN_DIR]     # agentrun の tmux に入る（RUN を付けると、そのセッションの窓へ）
 agentrun tmux [on|off|status]        # 対話セッションを tmux の窓で起動するか（既定は on）
 agentrun shared [set DIR | unset | scan | add FOLDER]
 agentrun overseer [--agent NAME] [起動オプション]
-agentrun overseer resume [RUN_ID] [起動オプション]
+agentrun overseer resume [RUN_ID] [--agent NAME] [起動オプション]
 agentrun send RUN... "TEXT" | --all "TEXT" | --project NAME "TEXT" | RUN --file FILE
 agentrun send --list | --status [RUN]
 agentrun send RUN... "TEXT" --wait SECONDS
@@ -51,6 +52,7 @@ agentrun wizard [options] [PROMPT]
 agentrun resume [RUN_ID|RUN_DIR] [起動オプション] [--no-binds] [--fresh-config] [--overlap JOBID]
 agentrun resume --list
 agentrun resume RUN_ID --preview
+agentrun resume RUN_ID --agent NAME [起動オプション]   # エージェントを切り替え、設定はそのままで新しい会話を始める
 agentrun smoke-test [--agent NAME] [--submit]
 agentrun init-goal
 agentrun sync-claude
@@ -88,6 +90,7 @@ agentrun delegations cancel RUN_ID|RUN_DIR ID   # 動いているセッション
 | `--bind SRC:DST[:OPTIONS]` | 追加マウント。複数回指定可能。権限は `ro` または `rw` |
 | `--no-binds` | 保存済みの指定を含む追加マウントをすべて解除 |
 | `--fresh-config` | `resume` 時、保存したエージェント設定を使わずリポジトリから生成 |
+| `--agent NAME`（`resume`） | 元の run と違うエージェントを指定すると、会話は引き継がずに、ほかの設定はそのままで新しい会話を始める（[一括再開でエージェントを切り替える](sessions.md#switch-agent)）。元と同じなら普通の再開 |
 | `--allow-fuse` | `/dev/fuse` を公開し、コンテナ内での追加の FUSE マウントを許可。既定は無効。`AGENTRUN_ALLOW_FUSE=1` でも有効化可能 |
 | `--no-allow-fuse` | 環境変数で有効にしていても、その実行では FUSE を無効化 |
 | `--secrets-file PATH` | `KEY=VALUE` 形式のファイルから環境変数を渡す。既定は `secrets/.env` があれば使用。`AGENTRUN_SECRETS_FILE` でも指定可能 |

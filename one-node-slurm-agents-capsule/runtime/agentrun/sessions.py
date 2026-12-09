@@ -76,12 +76,19 @@ def save(run, data):
     safe_files.write(run / "session.json", json.dumps(data, ensure_ascii=False, indent=2) + "\n", run)
 
 
-def init(run, agent, repo, mode, source=None):
+def init(run, agent, repo, mode, source=None, switched_from=None):
+    """Write RUN's session.json. SOURCE: the run whose conversation RUN resumes. SWITCHED_FROM: the run
+    whose settings RUN keeps while it starts a new conversation with another agent (resume --agent)."""
     if agent not in MOUNTS:
         raise ValueError("Unsupported agent: " + str(agent))
+    if source and switched_from:
+        raise ValueError("source and switched_from exclude each other")
     data = {"version": 1, "run_id": run.name, "session_key": run.name, "created_at": time.time(),
             "agent": agent, "repo": str(Path(repo).resolve()), "mode": mode,
             "launcher_cwd": str(Path.cwd().resolve())}
+    if switched_from:
+        old = manifest(switched_from)
+        data["switched_from"] = {"run_id": old["run_id"], "agent": old["agent"]}
     if source:
         old = manifest(source)
         session = discover(source, old)
@@ -599,10 +606,12 @@ def main():
     parser.add_argument("path", type=Path)
     parser.add_argument("args", nargs="*")
     parser.add_argument("--exit-code", type=int)
+    parser.add_argument("--switched-from", type=Path)
     args = parser.parse_args()
     run = args.path.resolve()
     if args.action == "init":
-        init(run, *args.args[:3], source=Path(args.args[3]).resolve() if len(args.args) > 3 else None)
+        init(run, *args.args[:3], source=Path(args.args[3]).resolve() if len(args.args) > 3 else None,
+             switched_from=args.switched_from.resolve() if args.switched_from else None)
     elif args.action == "mounts":
         data = manifest(run) if (run / "session.json").is_file() else {
             "agent": args.args[0], "session_key": run.name}

@@ -198,7 +198,10 @@ wizard_all_sessions() {
             # The command shows what it will stop and asks on this terminal.
             "$stop") wizard_exec 'セッションを全部止める' wizard_cli stop-all || rc=$? ;;
             "$again")
-                wizard_exec '止めたセッションを全部再開する' wizard_cli resume-all --no-attach || rc=$?
+                local -a WIZARD_SWITCHES=()
+                wizard_resume_all_switches || rc=$?
+                [ "$rc" -ne 0 ] || wizard_exec '止めたセッションを全部再開する' \
+                    wizard_cli resume-all --no-attach "${WIZARD_SWITCHES[@]+"${WIZARD_SWITCHES[@]}"}" || rc=$?
                 if [ "$rc" -eq 0 ] && command -v tmux >/dev/null 2>&1 && tmux has-session -t '=agentrun' 2>/dev/null; then
                     if wizard_confirm 'tmux のセッション agentrun に入りますか？（再開したセッションの窓があります）' 1; then
                         # Entering tmux ends the wizard: the terminal becomes the tmux client.
@@ -211,6 +214,54 @@ wizard_all_sessions() {
         esac
         wizard_menu_rc "$rc" || return $?
     done
+}
+
+# Before resume-all: show what it resumes, then ask (default No) whether some sessions start anew with
+# another agent. Fills WIZARD_SWITCHES with resume-all's --agent RUN=AGENT options. Group chat members
+# are not offered (all_sessions.py switchable leaves them out).
+wizard_resume_all_switches() {
+    WIZARD_SWITCHES=()
+    local run agent label rc=0 choice index
+    local -a runs=() agents=() labels=()
+    while IFS=$'\t' read -r run agent label; do
+        [ -n "$run" ] || continue
+        runs+=("$run") agents+=("$agent") labels+=("$label")
+    done < <(wizard_python all_sessions.py switchable 2>/dev/null)
+    # Nothing to switch: resume-all shows its plan and asks by itself.
+    [ "${#runs[@]}" -gt 0 ] || return 0
+    printf '\n\033[1;35m== 再開するもの ==\033[0m\n'
+    wizard_cli resume-all --dry-run || true
+    # whiptail and dialog draw their boxes over the terminal: the plan is read before the question covers it.
+    case "$WIZARD_UI" in
+        whiptail|dialog)
+            local answer
+            wizard_readline_keys
+            printf '上の一覧を確かめてから進んでください。\n'
+            read -e -r -p 'Enter で進む (:back=戻る, :cancel=キャンセル): ' answer || return 130
+            wizard_navigation "$answer" || return $? ;;
+    esac
+    wizard_confirm 'エージェントを切り替えて始め直すセッションはありますか？（会話は引き継がず、ほかの設定はそのままで新しい会話を始めます。グループチャットのメンバーは選べません）' 0 || {
+        rc=$?; [ "$rc" -eq 1 ] && return 0; return "$rc"; }
+    local finished='選び終わった（再開に進む）'
+    local -A picked=()
+    while :; do
+        local -a options=()
+        for index in "${!runs[@]}"; do
+            options+=("$((index + 1)). ${labels[index]}${picked[$index]:+ → ${picked[$index]}}")
+        done
+        options+=("$finished")
+        choice="$(wizard_select '切り替えるセッションを選んでください（選び直すと変えられます）' "${options[@]}")" || return $?
+        [ "$choice" != "$finished" ] || break
+        index=$((${choice%%.*} - 1))
+        local -a choices=()
+        for agent in "${SUPPORTED_AGENTS[@]}"; do [ "$agent" = "${agents[index]}" ] || choices+=("$agent"); done
+        choices+=("切り替えない（${agents[index]} のまま再開する）")
+        rc=0
+        agent="$(wizard_select "${labels[index]} — どのエージェントで始めますか？" "${choices[@]}")" || rc=$?
+        case "$rc" in 0) ;; 10) continue ;; *) return "$rc" ;; esac
+        if is_supported_agent "$agent"; then picked[$index]="$agent"; else unset "picked[$index]"; fi
+    done
+    for index in "${!picked[@]}"; do WIZARD_SWITCHES+=(--agent "${runs[index]}=${picked[$index]}"); done
 }
 
 # ---------------------------------------------------------------------------
