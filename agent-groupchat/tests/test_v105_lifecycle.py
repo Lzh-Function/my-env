@@ -357,6 +357,28 @@ class StopTest(Base):
         self.assertEqual(group.settings()["tmux"], "")  # never closes a later group's session of that name
         self.assertEqual(group.settings()["job"], "55")
 
+    def test_a_member_still_cleaning_up_keeps_the_tmux_session_until_a_later_stop(self):
+        # v1.0.7: closing the session would hang up the launcher before it saved the conversation
+        # and removed the home with the credentials.
+        group = self.group(tmux="agentrun-group")
+        group.beat()
+        (group.folder / "moderator.step").write_text("55.3\n")
+        run = self.member(group, "claude", step="1")
+        self.step("55", "1", f"agentrun-{run.name}")
+        self.step("55", "3", launch.moderator_step_name(group))
+        self.state["ends"] = {"55.3": {"remove": [str(group.folder / chat.HEARTBEAT)]}, "55.1": {}}
+        self.own_tmux(group, "agentrun-group")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(launch.stop(group, yes=True, wait=1), 0)
+        self.assertNotIn("kill-session -t =agentrun-group", self.log("tmux"))
+        self.assertIn("後片付けが終わるまで閉じません", out.getvalue())
+        self.assertEqual(group.settings()["tmux"], "agentrun-group")
+        (run / "live/session_finished.txt").write_text("done\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(launch.stop(group, yes=True, wait=1), 0)
+        self.assertIn("kill-session -t =agentrun-group", self.log("tmux"))
+        self.assertEqual(group.settings()["tmux"], "")
+
 
 class TmuxNameTest(Base):
     """group.json kept "tmux" after stop, and session_name() gives the first free name out again."""

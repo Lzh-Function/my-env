@@ -610,7 +610,9 @@ def stop_all(yes=False, dry_run=False, wait=900):
     for entry in found["extensions"]:
         if entry["extension"] in ext_ok or entry["job"] in stopped_jobs:
             waiting.extend(resolved(run) for run in entry["runs"])
-    left = wait_cleanup(common_util.unique_runs(Path(run) for run in waiting), wait)
+    waited = common_util.unique_runs(Path(run) for run in waiting)
+    left = wait_cleanup(waited, wait)
+    homes = [run for run in waited if common_util.home_left(run)]
     print()
     print(f"止める前の記録: {path}")
     if failed:
@@ -618,6 +620,9 @@ def stop_all(yes=False, dry_run=False, wait=900):
     if left:
         print("後片付けが終わっていないセッションがあります: " + "、".join(run.name for run in left)
               + "（tmux の窓か agentrun ps で様子を確かめてください）")
+    if homes:
+        print("一時 home を消せなかったセッションがあります（認証情報が残っているので rm -rf で消してください）: "
+              + "、".join(text(str(run / "home")) for run in homes))
     print("agentrun resume-all を実行すると再開します。")
     return 1 if failed or left else 0
 

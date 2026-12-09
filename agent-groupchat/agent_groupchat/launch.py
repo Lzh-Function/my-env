@@ -745,13 +745,21 @@ def stop(group: Group, yes: bool, wait: float = 120) -> int:
     left = [run.name for run in targets if live(run)]
     if left:
         print(f"後片付けが終わっていないセッションがあります: {', '.join(left)}（tmux の窓で確かめてください）")
-    if owns_session(group, name):
-        # The chat window first: one linked into agentrun's session would outlive kill-session there.
+    if left and owns_session(group, name):
+        # Closing the session now would hang up those launchers half-way through their clean-up
+        # (saving the conversation, removing the home with the credentials). group.json keeps the
+        # name: `agentrun group stop` again closes the session once nothing of the group runs.
         close_chat_windows(group)
-        if session_alive(name):
-            tmux("kill-session", "-t", f"={name}")
-        print(f"tmux のセッション {name} を閉じました。")
-    forget_session(group, name)
+        print(f"tmux のセッション {name} は、後片付けが終わるまで閉じません（終わった窓は Enter で閉じます。"
+              "agentrun group stop をもう一度実行しても閉じます）。")
+    else:
+        if owns_session(group, name):
+            # The chat window first: one linked into agentrun's session would outlive kill-session there.
+            close_chat_windows(group)
+            if session_alive(name):
+                tmux("kill-session", "-t", f"={name}")
+            print(f"tmux のセッション {name} を閉じました。")
+        forget_session(group, name)
     remove_environments(group)
     print("グループを止めました。続けるには agentrun group resume を実行します。")
     return 0

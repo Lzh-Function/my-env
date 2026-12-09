@@ -31,7 +31,7 @@ from pathlib import Path
 CLEANUP_FILES = (
     "live/exit_code.txt", "live/status.json", "live/session_finished.txt",
     "live/session_finished.txt.tmp", "live/post_exit.log", "live/history_export.log",
-    "live/home_cleanup.log", "live/stderr.log", "live/slurm_job_id.txt",
+    "live/home_cleanup.log", "live/home_cleanup_failed.txt", "live/stderr.log", "live/slurm_job_id.txt",
     "artifacts/environment.txt", "artifacts/container.txt", "session.json", "session.json.tmp",
 )
 

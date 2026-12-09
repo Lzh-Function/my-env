@@ -99,7 +99,15 @@ def unique_runs(runs):
 
 
 def live(run):
-    return (run / "home").is_dir() and not (run / "live/session_finished.txt").exists()
+    """The session has not ended: its home is there and nothing says it finished. A launcher that
+    could not remove the home says so in live/home_cleanup_failed.txt (the home is left to delete)."""
+    return ((run / "home").is_dir() and not (run / "live/session_finished.txt").exists()
+            and not (run / "live/home_cleanup_failed.txt").exists())
+
+
+def home_left(run):
+    """A home the launcher could not remove after the session ended (it holds credentials)."""
+    return (run / "home").is_dir() and (run / "live/home_cleanup_failed.txt").exists()
 
 
 def replace_text(path, text, temporary, mode=None, encoding="utf-8"):
