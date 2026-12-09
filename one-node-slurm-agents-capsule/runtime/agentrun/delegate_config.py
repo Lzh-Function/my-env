@@ -10,9 +10,11 @@ stays Python 3.7.
 """
 
 import errno
+import hashlib
 import json
 import os
 import shlex
+import stat
 import tempfile
 import threading
 from pathlib import Path
@@ -62,6 +64,20 @@ USER_INSTRUCTIONS = {"claude": (".claude/CLAUDE.md",), "codex": (".codex/AGENTS.
 CLAUDE_SETTINGS = "claude-settings.json"
 EMPTY_MCP = "empty-mcp.json"
 ANTIGRAVITY_SETTINGS = "agy-settings.json"
+
+# The instructions and settings in the delegate's HOME that agentrun writes or removes (delegate_guard's
+# HOME_OWNED), hashed after write() and at the end of the turn (see fingerprint). .claude.json is left out: the
+# Claude Code CLI rewrites it, its own state, on every run.
+HOME_CONFIG = (".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/hooks.json",
+               ".codex/rules", ".codex/prompts", ".codex/skills", ".gemini/GEMINI.md", ".gemini/config",
+               ".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE.md", ".claude/skills")
+# Integrity hashing (fingerprint, and delegate_tree.integrity for the work folder): a regular file larger than
+# INTEGRITY_HASH_LIMIT bytes is compared by its size and mtime instead of its sha256, and at most INTEGRITY_ENTRIES
+# entries are recorded per fingerprint (TRUNCATED then marks it).
+INTEGRITY_HASH_LIMIT = 16 * 1024 * 1024
+INTEGRITY_ENTRIES = 5000
+TRUNCATED = "\0truncated"
+HASH_CHUNK = 1024 * 1024
 
 
 def hooks_dir():
@@ -199,10 +215,25 @@ def claude_settings(hooks):
     }
 
 
+def codex_sandbox(roots):
+    """The Codex settings ("key=TOML value", for -c) of the workspace-write sandbox: writes only to roots (absolute
+    paths), /tmp and TMPDIR, with network access (delegates install packages with uv) and no approval prompts."""
+    roots = [str(root) for root in roots]
+    if not roots or not all(os.path.isabs(root) for root in roots):
+        raise ValueError("Sandbox writable roots must be absolute paths: " + ", ".join(roots))
+    return ['sandbox_mode="workspace-write"', 'approval_policy="never"',
+            "sandbox_workspace_write.writable_roots=" + json.dumps(roots),
+            "sandbox_workspace_write.network_access=true",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=false",
+            "sandbox_workspace_write.exclude_slash_tmp=false"]
+
+
 def codex_config(hooks, home):
+    """config.toml of a Codex delegate: the guard hooks, and no sandbox setting. Every Codex delegation shares the
+    file, so it holds nothing of one delegation: its turn's command line gives the sandbox (or none), and a
+    delegation's fingerprint of the file never changes because another one wrote it."""
     lines = [
         'approval_policy = "never"',
-        'sandbox_mode = "danger-full-access"',
         "sqlite_home = " + json.dumps(str(home / ".codex/sqlite")),
         "",
         "[features]",
@@ -234,7 +265,8 @@ def antigravity_hooks(hooks):
 
 
 def write(provider, home, runtime, directory):
-    """Write the configuration the delegate's CLI reads for its next turn in directory."""
+    """Write the configuration the delegate's CLI reads for its next turn in directory. What is written in the
+    HOME, which every delegation of the provider shares, is the same for all of them."""
     home, runtime, directory = Path(home), Path(runtime), Path(directory)
     if not directory.is_absolute() or not directory.is_dir():
         raise ValueError("The delegate's working folder must be an existing absolute path: " + str(directory))
@@ -265,3 +297,136 @@ def write(provider, home, runtime, directory):
         link_skills(home / ".gemini/config/skills", skills)
     else:
         raise ValueError("Unknown delegate provider: " + str(provider))
+
+
+def signature(folder, name):
+    """What the entry name of the folder descriptor is, never following a link: "dir", "symlink:<sha256 of its
+    target>", "file:<mode>:sha256:<hex>" ("file:<mode>:size:<bytes>:mtime:<ns>" above INTEGRITY_HASH_LIMIT,
+    "file:<mode>:unreadable" when it cannot be opened), "special:<type>", or None when it is not there."""
+    try:
+        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            return "symlink:" + hashlib.sha256(os.fsencode(os.readlink(name, dir_fd=folder))).hexdigest()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    if not stat.S_ISREG(info.st_mode):
+        return "special:" + format(stat.S_IFMT(info.st_mode), "o")
+    mode = format(stat.S_IMODE(info.st_mode), "o")
+    if info.st_size > INTEGRITY_HASH_LIMIT:
+        return "file:{}:size:{}:mtime:{}".format(mode, info.st_size, info.st_mtime_ns)
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:  # unreadable, gone, or replaced by a link since the stat
+        return "file:" + mode + ":unreadable"
+    digest = hashlib.sha256()
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return "file:" + mode + ":unreadable"
+        remaining = INTEGRITY_HASH_LIMIT + 1  # a file that grew since the stat is not read on and on
+        while remaining > 0:
+            chunk = stream.read(min(HASH_CHUNK, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return "file:" + mode + ":sha256:" + digest.hexdigest()
+
+
+def record(entries, key, value):
+    """entries[key] = value unless entries is full (INTEGRITY_ENTRIES keys): then TRUNCATED is set and False."""
+    if len(entries) >= INTEGRITY_ENTRIES:
+        entries[TRUNCATED] = "truncated"
+        return False
+    entries[key] = value
+    return True
+
+
+def hash_into(entries, root, relative, key, hidden=True):
+    """Record the signature of root/relative (a "/"-separated path) in entries under key and, for a folder, of
+    everything below it under key + "/" + its path there. No link is followed, also on the way: a step that is a
+    link or not a folder (root included) records key as "unreachable"; a missing path records nothing. hidden=False
+    leaves out the names starting with "." below the folder. False once entries is full (see record)."""
+    parts = relative.split("/")
+    folder = None
+    try:
+        for part in [str(root)] + parts[:-1]:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder)
+            except FileNotFoundError:
+                return True
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return record(entries, key, "unreachable")
+                raise
+            if folder is not None:
+                os.close(folder)
+            folder = child
+        value = signature(folder, parts[-1])
+        if value is None:
+            return True
+        if not record(entries, key, value):
+            return False
+        if value != "dir":
+            return True
+        # follow_symlinks=False: fwalk descends only into real folders; links among dirs are recorded as links.
+        for top, dirs, files, descriptor in os.fwalk(parts[-1], dir_fd=folder, follow_symlinks=False):
+            if not hidden:
+                dirs[:] = [name for name in dirs if not name.startswith(".")]
+                files = [name for name in files if not name.startswith(".")]
+            dirs.sort()
+            below = os.path.relpath(top, parts[-1])
+            for name in sorted(dirs + files):
+                value = signature(descriptor, name)
+                path = key + "/" + (name if below == "." else below + "/" + name)
+                if value is not None and not record(entries, path, value):
+                    return False
+        return True
+    finally:
+        if folder is not None:
+            os.close(folder)
+
+
+def fingerprint(provider, home, runtime):
+    """Signatures (see signature) of what write() produces for provider in runtime and home, and of the other
+    instructions and settings agentrun owns in home (HOME_CONFIG), keyed by absolute path. Taken right after
+    write() and again at the end of the turn: a difference (changes) means the delegate changed its own guard
+    configuration during the turn. Below the folders of home, names starting with "." are left out: turns that
+    share the HOME make their temporary files and links under such names (replace_text, link_skills), and Codex
+    keeps its own skills in .codex/skills/.system."""
+    names = {"claude": (CLAUDE_SETTINGS, EMPTY_MCP, CLAUDE_PLUGIN), "codex": (EMPTY_MCP,),
+             "antigravity": (ANTIGRAVITY_SETTINGS, EMPTY_MCP)}.get(provider)
+    if names is None:
+        raise ValueError("Unknown delegate provider: " + str(provider))
+    home, runtime = Path(home), Path(runtime)
+    entries = {}
+    for name in names:
+        if not hash_into(entries, runtime, name, str(runtime / name)):
+            return entries
+    for relative in HOME_CONFIG:
+        if not hash_into(entries, home, relative, str(home / relative), hidden=False):
+            return entries
+    return entries
+
+
+def changes(before, after):
+    """[{path, change}] between two fingerprints, by path: added, deleted, type_changed or modified. When either
+    is truncated (TRUNCATED), only the paths both hold are compared, since where each one stopped differs."""
+    truncated = TRUNCATED in before or TRUNCATED in after
+    found = []
+    for path in sorted((set(before) | set(after)) - {TRUNCATED}):
+        old, new = before.get(path), after.get(path)
+        if old == new or (truncated and (old is None or new is None)):
+            continue
+        if old is None:
+            change = "added"
+        elif new is None:
+            change = "deleted"
+        elif old.split(":", 1)[0] != new.split(":", 1)[0]:
+            change = "type_changed"
+        else:
+            change = "modified"
+        # A name that is not UTF-8 stays visible (and JSON-safe) instead of failing.
+        found.append({"path": os.fsencode(path).decode("utf-8", "backslashreplace"), "change": change})
+    return found

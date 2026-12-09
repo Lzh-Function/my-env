@@ -3,32 +3,49 @@
 
 A delegate (`agent-delegate start`, runtime/agentrun/delegate.py) works in a private copy of the
 repository under /runs/delegations/<id>/work; the requesting agent reviews and applies its changes.
+An in_place delegation works in /workspace itself instead: the service sets AGENTRUN_DELEGATE_WORKDIR
+to /workspace (to the work copy otherwise; unset, the work copy is assumed). Its delegate may write in
+/workspace, but not Git's data, agentrun's own files or the settings and instructions agent CLIs read
+(IN_PLACE_PROTECTED, at any depth), may cd within /workspace, and may not run the git commands that
+write the repository's index, objects, refs or settings (IN_PLACE_GIT_DENIED, a branch or reflog that is
+not only listed, checkout TREE-ISH --); every other rule below applies to it alike, with /workspace in
+place of the work copy.
 This hook keeps it from the mistakes that would break that arrangement:
 
 - starting another agent or agentrun service (agent-delegate, agent-review, agentrun, claude,
-  codex, agy), or anything in the background (nohup, setsid, disown, a trailing `&`, tmux, screen,
-  procwatch, Claude's `run_in_background` and Monitor). procwatch, `run` included, starts the command
-  in a session of its own that stopping the delegate's process group does not reach;
+  codex, agy), or anything in the background (nohup, setsid, disown, a trailing `&` also in a script the
+  line runs, coproc, tmux, screen, Claude's `run_in_background` and Monitor). procwatch is allowed only when the session has the procwatch
+  extension, which the service then sets up with this delegation's own records folder (PROCWATCH_DIR is
+  /runs/delegations/<id>/runtime/processes): its run, start, wait, status, tail, list and stop, with
+  procwatch's options written in full, `--log FILE` checked as a write, and the command after `--` checked as
+  any command. What procwatch starts keeps AGENTRUN_DELEGATION_ID, so the service stops it when the turn ends;
+  a line may therefore not set or unset AGENTRUN_DELEGATION_ID, PROCWATCH_DIR or PROCWATCH_NOTIFY_INBOX, nor
+  run a command with an empty environment (env -i, exec -c);
 - git operations that change history, branches or settings (commit, push, checkout <branch>,
   switch, stash but `stash list` / `stash show`, reset, clean, rebase, merge, worktree, update-ref, config,
-  remote, tag, ...),
+  remote, tag, ...), a git alias (a subcommand that is not one of git's commands),
   `gh` and git-remote-agentrun;
 - touching the original repository (`git -C /workspace`, GIT_DIR=/workspace/.git and the other git
   location variables, a tool call whose working directory is under /workspace or /runs) and writing
   under /workspace, /runs (its own work copy and its scratch folder $AGENTRUN_DIR/scratch, where Claude
   Code's scratchpad is, excepted), /home/sandbox (its own HOME excepted, but not the instructions and
-  settings agentrun writes there: HOME_OWNED) or the delegation service's /tmp/agentrun-delegate,
-  through a file tool, a Codex patch, an output redirection or a common file command (cp, mv, tee,
-  sed -i, patch, `cp -t DIR`, `tar -C DIR`, `make -C DIR`, `unzip -d DIR`, ...); removing them
-  (rm, the sources of mv); a link to them (ln, cp -s / -l); find -exec / -execdir / -ok / -okdir /
-  -delete from a starting point in or above them;
-- a cd / pushd / env -C to anything but a literal path outside those protected folders (and not /). The
-  line is followed as bash runs it (_Walk): each relative word is checked against each directory its
-  command may run in. After `cd X &&` the rest of that && chain runs only in X; after `;` or a newline the
-  cd may have failed; ( ) and pipeline elements keep the directory; inside if / case / loops / { } and in a
-  line that defines a function nothing is narrowed. `function NAME { ... }` and `NAME() { ... }` bodies,
-  and the here-string or here-document a shell (also `bash /dev/stdin`) or `source /dev/stdin` runs, are
-  split as commands. env's options are read as getopt_long does (`--ch` = `--chdir`, `-vC DIR`);
+  settings agentrun writes there: HOME_OWNED), the delegation service's /tmp/agentrun-delegate or the session
+  store's /reviewer-sessions (agentrun's records of delegations and the CLIs' conversations; its own CLI's
+  STORE_TOOL_WRITTEN folder excepted), through a file tool, a Codex patch (also the apply_patch helper run
+  from the shell), an output redirection or a common file command (cp, mv, tee, sed -i, patch, `cp -t DIR`
+  and a copy into a folder as DIR/basename(SOURCE), `tar -C DIR`, `make -C DIR`, `unzip -d DIR`, perl -i,
+  `awk -i inplace`, sort -o, curl -o, wget -O / -P, tar -cf, zip, uniq's and split's output, ...); restoring
+  them in place (git restore / checkout -- PATH); removing them (rm, the sources of mv); a link to them (ln, cp -s / -l); find -exec /
+  -execdir / -ok / -okdir / -delete from a starting point in or above them;
+- a cd / pushd / env -C / uv --directory / --project to anything but a literal path outside those protected
+  folders (and not /). The line is followed as bash runs it (_Walk): each relative word is checked against
+  each directory its command may run in. After `cd X &&` the rest of that && chain runs only in X; after
+  `;` or a newline the cd may have failed; ( ) and pipeline elements keep the directory; inside if / case /
+  loops / { } and in a line that defines a function nothing is narrowed. `function NAME { ... }` and
+  `NAME() { ... }` bodies, the here-string or here-document a shell (also `bash /dev/stdin`) or
+  `source /dev/stdin` runs, and the $( ) and `...` of a here-document whose delimiter is not quoted, are split
+  as commands. env's options are read as getopt_long does (`--ch` =
+  `--chdir`, `-vC DIR`);
 - what the guard could not follow: a command word that is not literal (a variable, $( ), `...`, $'...',
   glob or brace), a script built at run time (eval, bash -c, a here-string with $( ), <( )), a shell
   reading its script from a pipe, a process substitution (`< <(...)`) or another descriptor (`<&3`), an
@@ -37,7 +54,8 @@ This hook keeps it from the mistakes that would break that arrangement:
 - reading other processes' environment (/proc/<pid>/environ).
 
 Not followed: scripts in files (`bash x.sh`, `source x.sh`), what programs write by themselves, a
-variable in a path argument (`rm -rf "$d"`), the files find -L reaches through links, and an
+variable in a path argument (`rm -rf "$d"`), the files find -L reaches through links, the files inside a
+folder copied recursively and those of rsync's trailing-slash source, sed's `w` command, and an
 arithmetic `(( $x ))` whose first word is a variable is refused (write `(( x ))`).
 
 The runtime asks the delegate to make `true agentrun-guard-canary-<hex>` its first command. When
@@ -59,6 +77,8 @@ import json
 import os
 import posixpath
 import re
+import shlex
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True  # no __pycache__ beside the hooks (the folder is shared, often read-only)
@@ -71,15 +91,15 @@ from shell_words import (
     COMMAND_START,
     MAX_DEPTH,
     SHELLS,
+    UV_VALUE_OPTIONS,
+    _backquote_end,
     _closing,
     _heredoc_delimiter,
     _join,
-    _shell_script,
     _skip_here_bodies,
     _Splitter,
     _State,
     _unwrap,
-    commands,
     name,
 )
 
@@ -90,6 +110,49 @@ RUNS = "/runs"
 CONTAINER_HOME = "/home/sandbox"
 # The delegation service's socket folder (runtime/agentrun/agent-delegate).
 SERVICE = "/tmp/agentrun-delegate"
+# The session store's reviewers folder: the delegations' persistent copies (delegates/, whose state.json and
+# threads.jsonl continue_from and answers for earlier runs read) and the delegate CLIs' own conversations
+# (delegate-<p>, which the CLI mostly writes itself, not through a tool call; the folders in STORE_TOOL_WRITTEN
+# it fills through its file tools).
+STORE = "/reviewer-sessions"
+# The folders of the delegate's own conversation store that its CLI fills through ordinary file tools (relative
+# to STORE/delegate-<AGENTRUN_AGENT>, which prepare_home links into the delegate's HOME): agy's per-conversation
+# artifacts (task.md, implementation_plan.md, ...; not its generated .system_generated/ records) and Claude
+# Code's plan files.
+STORE_TOOL_WRITTEN = {"antigravity": ".gemini/antigravity-cli/brain", "claude": ".claude/plans"}
+# Where the delegate works, as the service sets it (agent_cli.DELEGATE_WORKDIR): its work copy, or /workspace
+# for an in_place delegation.
+WORKDIR_VARIABLE = "AGENTRUN_DELEGATE_WORKDIR"
+# Names an in_place delegate may not write in /workspace, in any folder: Git's data, agentrun's own files, and
+# the settings and instructions agent CLIs read (Claude Code and Codex read CLAUDE.md / AGENTS.md of subfolders
+# too, Codex repository skills from .agents/, Antigravity workspace rules from .agent/, direnv a .envrc in any
+# folder).
+IN_PLACE_PROTECTED = {".git", ".agentrun.lock", ".agent-runs", ".claude", ".codex", ".gemini", ".agents", ".agent",
+                      ".mcp.json", ".envrc", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md",
+                      "GEMINI.md"}
+# git commands that write the repository's own index, objects, refs, reflogs or settings: in place, that is the
+# requesting agent's /workspace/.git. (apply --index / --cached / --3way / -N / --intent-to-add, restore --staged,
+# checkout TREE-ISH --, a branch that is not only listed and a reflog that is not only shown are refused as well:
+# check_git.)
+IN_PLACE_GIT_DENIED = {"add", "stage", "rm", "mv", "update-index", "read-tree", "fetch", "gc", "prune", "repack",
+                       "notes", "replace", "symbolic-ref", "sparse-checkout", "submodule", "maintenance",
+                       "commit-graph", "multi-pack-index", "pack-refs", "rerere", "lfs", "hash-object", "write-tree",
+                       "commit-tree", "mktree", "mktag", "unpack-objects", "pack-objects", "prune-packed",
+                       "checkout-index", "bisect", "filter-branch", "fast-import", "index-pack", "update-server-info",
+                       "init", "init-db", "subtree", "merge-index", "merge-octopus", "merge-one-file", "merge-ours",
+                       "merge-recursive", "merge-recursive-ours", "merge-recursive-theirs", "merge-resolve",
+                       "merge-subtree"}
+# The options of `git branch` that only list branches (any other word renames, deletes, creates or configures
+# one; a cluster of the short ones, `-avv`, is read as they are), and the prefixes of those written with their value
+# or negated.
+BRANCH_LIST_OPTIONS = {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current",
+                       "-i", "--ignore-case"}
+BRANCH_LIST_PREFIXES = ("--list", "--format=", "--sort=", "--contains", "--merged", "--no-merged", "--points-at",
+                        "--color", "--column", "--abbrev", "--no-color", "--no-column", "--no-abbrev",
+                        "--no-contains")
+# The `git reflog` forms that only read (`git reflog` alone shows HEAD's, and so does one that starts with an
+# option: `git reflog -n 5` is `git reflog show -n 5`).
+REFLOG_READ = ([], ["show"], ["list"], ["exists"])
 
 AGENTS = {"agent-delegate", "agent-review", "agentrun", "claude", "codex", "agy"}
 BACKGROUND = {"nohup", "setsid", "disown", "tmux", "screen"}
@@ -99,6 +162,8 @@ GIT_DENIED = {"commit", "push", "switch", "stash", "reset", "clean", "rebase", "
 GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env",
                      "--super-prefix", "--list-cmds", "--attr-source"}
 GIT_TARGET_OPTIONS = {"-C", "--git-dir", "--work-tree"}
+# git_commands() fills it.
+GIT_COMMANDS: set[str] | None = None
 FORBIDDEN_PROGRAMS = {"gh", "git-remote-agentrun"}
 # For a line with an open quote or $( ) (its split may have swallowed the rest): these programs at any
 # command start of any line, as the other guards search such a line.
@@ -128,6 +193,12 @@ VARIABLES = {
                     "commands the guard does not see. Write the command directly.",
     "BASHOPTS": "Setting BASHOPTS is not allowed for delegated work: it turns on shell options (cdable_vars, "
                 "expand_aliases) that let cd and aliases go where the guard does not see.",
+    "AGENTRUN_DELEGATION_ID": "Setting or unsetting AGENTRUN_DELEGATION_ID is not allowed for delegated work: agentrun "
+                              "finds the processes of your delegation by it, to stop them when your turn ends.",
+    "PROCWATCH_DIR": "Setting PROCWATCH_DIR is not allowed for delegated work: procwatch keeps your delegation's "
+                     "records in the folder agentrun gave it. Use procwatch as it is set up.",
+    "PROCWATCH_NOTIFY_INBOX": "Setting PROCWATCH_NOTIFY_INBOX is not allowed for delegated work: the inbox belongs to "
+                              "the requesting agent's session. Wait for your processes with procwatch wait.",
 }
 # Builtins that set the variables they name, with their options that take a value (letters).
 NAME_SETTERS = {"read": "adinNptu", "mapfile": "dnOsuCc", "readarray": "dnOsuCc", "unset": "", "getopts": ""}
@@ -159,6 +230,10 @@ ENV_LONG_OPTIONS = {"argv0": ("a", "required"), "ignore-environment": ("i", ""),
                     "help": ("", ""), "version": ("", "")}
 # env's short options that take a value (the rest of the word, or the next word), and those that take none.
 ENV_SHORT_VALUES, ENV_SHORT_FLAGS = "aCSu", "iv0"
+EMPTY_ENVIRONMENT = ("Running a command with an empty environment (`env -i`, `env -`, `exec -c`) is not allowed for "
+                     "delegated work: it drops HOME, so ~ and a bare cd would lead somewhere the guard does not check, "
+                     "and AGENTRUN_DELEGATION_ID, by which agentrun finds your delegation's processes to stop them "
+                     "when your turn ends. Unset only the variables you need to.")
 NOT_LITERAL = ("the guard follows a directory change only to a literal path: no variable (other than $HOME), "
                "$( ), `...`, $'...', glob, ~user, `cd -` or `pushd +N`, and not inside a script built from "
                "those. Use an absolute literal path, or paths relative to the current directory without cd.")
@@ -167,6 +242,17 @@ NOT_LITERAL_COMMAND = ("the guard follows only a command word written literally:
 COMPUTED_SCRIPT = ("A script built while the line runs (`eval \"$(...)\"`, `bash -c \"...$(...)...\"`, a here-string "
                    "or <( ) with $( ), or a variable as the script) is not allowed for delegated work: the guard follows "
                    "only literal text. Run the commands directly, or put the script in single quotes.")
+BACKGROUND_AMPERSAND = ("Starting processes in the background (a trailing `&`) is not allowed for delegated work: "
+                        "run commands in the foreground and wait for them.")
+
+# procwatch (the agent-procwatch extension, agent_procwatch/cli.py): the subcommands a delegate may use, and their
+# options as procwatch's argparse defines them, each with whether it takes a value. --log names a file procwatch
+# writes; an abbreviated option (argparse takes `--lo` for --log) is refused rather than guessed.
+PROCWATCH_ACTIONS = {"run", "start", "wait", "status", "tail", "list", "stop"}
+PROCWATCH_OPTIONS = {"--log": True, "--name": True, "--detach-after": True, "--running": False, "-n": True,
+                     "--lines": True, "--timeout": True, "--signal": True, "--grace": True, "-h": False,
+                     "--help": False}
+GLOB_CHARACTERS = re.compile(r"([*?\[\]{}])")
 
 # Tools that only read; any other tool that names a file (Write, Edit, NotebookEdit, agy's write_file,
 # replace_file_content, ...) is treated as writing it.
@@ -175,6 +261,9 @@ READ_TOOLS = {"Read", "Glob", "Grep", "LS", "read_file", "view_file", "view_file
 BACKGROUND_TOOLS = {"Monitor"}
 # Codex apply_patch file headers: "*** Add File: path", "*** Move to: path", ...
 PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
+# A shell command running Codex's apply_patch helper (or its alias applypatch): its patch (a here-document,
+# here-string or argument) names the files it writes.
+PATCH_PROGRAM_RE = re.compile(r"(?<![\w.-])(?:apply_patch|applypatch)(?![\w.-])")
 ENVIRON = re.compile(r"^/proc/[^/]+/environ$")
 
 # File commands whose path arguments are all written, and those that write only their last one.
@@ -197,8 +286,28 @@ PATCH_LONG_VALUES = {"--prefix": "B", "--directory": "d", "--ifdef": "D", "--fuz
                      "--read-only": ""}
 # sed options whose value is the next word (or the rest of the word): -e/-f give the script.
 SED_SCRIPT_OPTIONS, SED_VALUE_OPTIONS = {"e", "f"}, {"e", "f", "l"}
+# Commands that write a file named by an option or an operand (output_files()): the short options of each that take
+# a value (the rest of the word or the next word) and its long options that take the next word as one.
+OUTPUT_PROGRAMS = {
+    "sort": ("kotST", ("--output",)),
+    "curl": ("AbcCdDeEFHKmoPQrtTuUwxXyYz", ("--output",)),
+    "wget": ("aAbBDeiIlOoPQRtTUwX", ("--output-document", "--directory-prefix")),
+    "tar": ("bCfFgHIKLNTVX", ("--file",)),
+    "zip": ("bnOPstZ", ("--output-file",)),
+    "awk": ("eEfFilv", ("--assign", "--exec", "--field-separator", "--file", "--include", "--load", "--source")),
+    "uniq": ("fsw", ("--check-chars", "--skip-chars", "--skip-fields")),
+    "split": ("abClnt", ("--additional-suffix", "--bytes", "--filter", "--line-bytes", "--lines", "--number",
+                         "--separator", "--suffix-length")),
+}
+OUTPUT_PROGRAMS["gawk"] = OUTPUT_PROGRAMS["awk"]
 # Redirections that only read their target (`<`, a here-string, a duplicated input descriptor).
 READ_REDIRECTIONS = {"<", "<<<", "<&"}
+# The uv options whose value names only what uv reads (a requirements file, an interpreter, a wheel, ...), and
+# xargs' options that take their value as the next word (as shell_words._unwrap skips them).
+UV_INPUT_OPTIONS = {"--with", "-w", "--with-editable", "--with-requirements", "--python", "-p", "--env-file",
+                    "--config-file", "--find-links", "-f", "--from"}
+XARGS_VALUE_OPTIONS = {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-lines",
+                       "--max-args", "--max-procs", "--max-chars", "--process-slot-var"}
 HOME_WORDS = ("${HOME}", "$HOME", "~")
 PATH_STARTS = ("/",) + HOME_WORDS
 # Where the file tools put the file they act on (Claude's NotebookEdit says notebook_path).
@@ -225,13 +334,33 @@ def home() -> str:
 
 
 def own_folders() -> tuple[str, ...]:
-    """The places under /runs the delegate may write: its work copy and its scratch folder
+    """The places under /runs the delegate may write: its work copy (not in place) and its scratch folder
     ($AGENTRUN_DIR/scratch, Claude Code's CLAUDE_CODE_TMPDIR; agent_cli.environment). Never the rest
     of its runtime folder (the guard canary is there). Empty when the delegation is unknown."""
     ident = os.environ.get("AGENTRUN_DELEGATION_ID", "")
     if not DELEGATION_ID.fullmatch(ident):
         return ()
-    return f"{RUNS}/delegations/{ident}/work", f"{RUNS}/delegations/{ident}/runtime/scratch"
+    scratch = f"{RUNS}/delegations/{ident}/runtime/scratch"
+    return (scratch,) if in_place() else (f"{RUNS}/delegations/{ident}/work", scratch)
+
+
+def in_place() -> bool:
+    """Whether the delegate works in /workspace itself (WORKDIR_VARIABLE is /workspace). Any other value under
+    /workspace or /runs must be this delegation's own work copy; otherwise the call is refused (RuntimeError)."""
+    value = os.environ.get(WORKDIR_VARIABLE, "")
+    if value == WORKSPACE:
+        return True
+    if value and (not value.startswith("/") or posixpath.normpath(value) != value):
+        raise RuntimeError(f"{WORKDIR_VARIABLE} is not a normalised absolute path: {value!r}")
+    ident = os.environ.get("AGENTRUN_DELEGATION_ID", "")
+    if (under(value, WORKSPACE) or under(value, RUNS)) and value != f"{RUNS}/delegations/{ident}/work":
+        raise RuntimeError(f"{WORKDIR_VARIABLE}={value} is neither this delegation's work copy nor {WORKSPACE}")
+    return False
+
+
+def in_place_protected(path: str) -> str | None:
+    """The name of IN_PLACE_PROTECTED that the absolute, normalised path under /workspace runs through, or None."""
+    return next((part for part in path[len(WORKSPACE):].split("/") if part in IN_PLACE_PROTECTED), None)
 
 
 def under(path: str, root: str) -> bool:
@@ -249,9 +378,22 @@ def absolute(word: str, cwd: str) -> str:
     return posixpath.normpath(word)
 
 
+def store_tool_folder() -> str | None:
+    """The folder of the session store this delegate's CLI fills through its file tools (STORE_TOOL_WRITTEN)."""
+    agent = os.environ.get("AGENTRUN_AGENT", "")
+    return f"{STORE}/delegate-{agent}/{STORE_TOOL_WRITTEN[agent]}" if agent in STORE_TOOL_WRITTEN else None
+
+
 def forbidden_write(path: str) -> str | None:
     """Why a write to this absolute, normalised path is refused; None when it may be written."""
     if under(path, WORKSPACE):
+        if in_place():
+            protected = in_place_protected(path)
+            if protected:
+                return (f"Writing {path} is not allowed: {protected} is Git's data, agentrun's own file or the "
+                        "settings or instructions of an agent CLI, which an in_place delegate leaves as they are. "
+                        "Change the project's other files only.")
+            return None
         return (f"Writing {path} is not allowed: /workspace is the original repository. Work only in the "
                 "current directory (your private copy); the requesting agent reviews and applies your changes.")
     if under(path, RUNS):
@@ -260,6 +402,12 @@ def forbidden_write(path: str) -> str | None:
         return f"Writing {path} is not allowed: /runs belongs to agentrun and the requesting agent."
     if under(path, SERVICE):
         return f"Writing {path} is not allowed: {SERVICE} belongs to the delegation service."
+    if under(path, STORE):
+        own = store_tool_folder()
+        if own and under(path, own) and "/.system_generated" not in path[len(STORE):]:
+            return None
+        return (f"Writing {path} is not allowed: {STORE} holds agentrun's records of delegations and the agent CLIs' "
+                "conversations, which only agentrun and the CLIs themselves write.")
     if under(path, CONTAINER_HOME):
         mine = home()
         if mine and mine != CONTAINER_HOME and under(mine, CONTAINER_HOME) and under(path, mine):
@@ -276,7 +424,9 @@ def protected_roots() -> tuple[str, ...]:
     """The folders and files a write may not reach, also through a glob or by removing what holds them."""
     mine = home()
     owned = tuple(f"{mine}/{item}" for item in HOME_OWNED) if mine and under(mine, CONTAINER_HOME) else ()
-    return (WORKSPACE, RUNS, CONTAINER_HOME, SERVICE) + owned
+    if in_place():  # those at the top of /workspace; deeper ones are seen only when a path names them
+        owned += tuple(f"{WORKSPACE}/{item}" for item in sorted(IN_PLACE_PROTECTED))
+    return (WORKSPACE, RUNS, CONTAINER_HOME, SERVICE, STORE) + owned
 
 
 def check_write(word: str, cwd: str, removes: bool = False) -> None:
@@ -288,7 +438,15 @@ def check_write(word: str, cwd: str, removes: bool = False) -> None:
         if reason:
             raise Denied(reason)
         expands = getattr(word, "expands", False)
+        # A removal in the store's writable folder may take only what is below one of its folders (agy's
+        # brain/<id>/), named literally: brain and brain/<id> also hold the CLI's own records (.system_generated).
+        depth = (store_tool_folder() or STORE).count("/") + 2
+        if removes and under(candidate, STORE) and (expands or candidate.count("/") < depth):
+            raise Denied(f"Removing {word} is not allowed: in {STORE} only a file your tools wrote may be removed, by "
+                         "its own name, not a folder that also holds the CLI's own records.")
         for root in protected_roots():
+            if under(root, WORKSPACE) and root != WORKSPACE and not os.path.lexists(root):
+                continue  # an in_place name that is not there: no glob can expand to it
             parts = root.split("/")
             for folder in ("/".join(parts[:n]) for n in range(2, len(parts) + 1)):  # /tmp, /tmp/agentrun-delegate
                 if (expands and fnmatch.fnmatchcase(folder, candidate)) or (removes and under(folder, candidate)):
@@ -296,8 +454,9 @@ def check_write(word: str, cwd: str, removes: bool = False) -> None:
 
 
 def reaches_protected(path: str) -> bool:
-    """The absolute path is in a folder the delegate may not write, or holds one (/, /tmp, its HOME)."""
-    return bool(forbidden_write(path)) or any(under(root, path) for root in protected_roots())
+    """The absolute path is in a folder the delegate may not write, or holds one (/, /tmp, its HOME); anywhere in
+    the session store (its writable folders hold the CLI's own records too)."""
+    return bool(forbidden_write(path)) or under(path, STORE) or any(under(root, path) for root in protected_roots())
 
 
 def check_read(word: str, cwd: str) -> None:
@@ -309,9 +468,11 @@ def check_read(word: str, cwd: str) -> None:
 # shell commands
 # ---------------------------------------------------------------------------
 
-def background_ampersand(text: str) -> bool:
+def background_ampersand(text: str, *, arithmetic_commands: bool = False) -> bool:
     """A `&` that sends a command to the background, outside quotes, comments and here-documents.
-    `&&`, `|&`, `>&`, `<&`, `&>` and `;&` are not."""
+    `&&`, `|&`, `>&`, `<&`, `&>` and `;&` are not. With arithmetic_commands (bash or zsh runs the text), neither is
+    one in an arithmetic command `(( ))` at the start of a command; elsewhere (sh, dash) `((x & y))` is two
+    subshells, the inner one sending x to the background."""
     i, n = 0, len(text)
     pending: list[tuple[str, bool]] = []
     while i < n:
@@ -333,6 +494,11 @@ def background_ampersand(text: str) -> bool:
             i += 1
         elif c == "$" and text.startswith("$((", i):  # arithmetic: `&` is a bitwise and there
             i = _closing(text, i + 2) + 1
+        elif (arithmetic_commands and c == "(" and text.startswith("((", i)
+              and re.search(r"(?:^|[;&|(\n]|(?:^|[\s;&|(])(?:for|if|elif|while|until|then|do|else|!|\{))\s*$",
+                            text[:i])
+              and _closing(text, i + 2) + 1 == _closing(text, i + 1)):  # bash: `((` whose `))` closes as one pair
+            i = _closing(text, i + 1) + 1
         elif c == "$" and text.startswith("${", i):
             i = _closing(text, i + 2, "{", "}") + 1
         elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
@@ -358,19 +524,6 @@ def background_ampersand(text: str) -> bool:
         else:
             i += 1
     return False
-
-
-def shell_scripts(text: str, depth: int = 0) -> list[str]:
-    """The text and the scripts it hands a shell (`bash -c '...'`), for the `&` search."""
-    found = [text]
-    if depth >= 4:
-        return found
-    for argv in commands(text):
-        if name(argv[0]) in SHELLS:
-            script = _shell_script(argv)
-            if script:
-                found.extend(shell_scripts(script, depth + 1))
-    return found
 
 
 def git_subcommand(argv: list[str]) -> tuple[str, list[str], list[str]]:
@@ -414,7 +567,9 @@ def check_git_location(shown: str, word: str, cwd: str) -> None:
     delegate's own folders."""
     path = absolute(word, cwd)
     for candidate in {path, posixpath.normpath(os.path.realpath(path))}:
-        if under(candidate, WORKSPACE):
+        if under(candidate, WORKSPACE) and in_place() and forbidden_write(candidate):
+            raise Denied(f"git on {candidate} is not allowed ({shown}): run git in /workspace itself.")
+        if under(candidate, WORKSPACE) and not in_place():
             raise Denied(f"git on the original repository (/workspace) is not allowed ({shown}): use the "
                          "current directory, your private copy.")
         if under(candidate, RUNS) and forbidden_write(candidate):
@@ -422,16 +577,97 @@ def check_git_location(shown: str, word: str, cwd: str) -> None:
                          "requesting agent. Use the current directory, your private copy.")
 
 
+def git_commands() -> set[str]:
+    """git's own commands and the git-* programs on PATH (git --list-cmds), once per process. Aliases (from -c,
+    --config-env, GIT_CONFIG_* or any config file) are not among them."""
+    global GIT_COMMANDS
+    if GIT_COMMANDS is None:
+        listed = subprocess.run(["git", "--list-cmds=main,others"], capture_output=True, text=True, check=True)
+        GIT_COMMANDS = set(listed.stdout.split())
+    return GIT_COMMANDS
+
+
+def in_place_git_writes(subcommand: str, args: list[str]) -> bool:
+    """A git command that writes /workspace/.git beyond IN_PLACE_GIT_DENIED: a branch that is not only listed, a
+    reflog that is not only shown, and a checkout with a tree-ish before `--` (it writes the index as well)."""
+    if subcommand == "branch":
+        return any(a not in BRANCH_LIST_OPTIONS and not a.startswith(BRANCH_LIST_PREFIXES)
+                   and not re.fullmatch(r"-[arvli]+", a) for a in args)
+    if subcommand == "reflog":
+        return args[:1] not in REFLOG_READ and not args[0].startswith("-")
+    if subcommand == "checkout" and "--" in args:
+        return any(not a.startswith("-") for a in args[:args.index("--")])
+    return False
+
+
+def git_option_given(args: list[str], longs: tuple[str, ...], shorts: str, value_shorts: str) -> bool:
+    """Whether args give one of the long options (or a prefix of one, as git's parse-options accepts) or one of
+    the short flags, alone or in a cluster (a short option in value_shorts takes the rest of the word)."""
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            option = a[2:].split("=", 1)[0]
+            if option and any(full.startswith(option) for full in longs):
+                return True
+        elif a.startswith("-") and len(a) > 1:
+            for c in a[1:]:
+                if c in shorts:
+                    return True
+                if c in value_shorts:
+                    break
+    return False
+
+
+def in_place_restored(subcommand: str, args: list[str], cwd: str) -> None:
+    """In place: refuse a `git restore` / `git checkout -- PATH` that rewrites a protected name (CLAUDE.md,
+    .claude/settings.json, ...) or a folder that holds one at the top of /workspace (`.`). A checkout here has
+    `--` and no tree-ish (check_git refused the others)."""
+    dash = args.index("--") if "--" in args else len(args)
+    paths = list(args[dash + 1:])
+    if subcommand == "restore":
+        skip = False
+        for a in args[:dash]:
+            if skip:
+                skip = False
+            elif a in ("-s", "--source"):
+                skip = True
+            elif a.startswith("--pathspec-from-file"):
+                raise Denied("`git restore --pathspec-from-file` is not allowed in an in_place delegation: name the "
+                             "files to restore.")
+            elif not a.startswith("-"):
+                paths.append(a)
+    for path in paths:
+        if path.startswith(":") or any(c in path for c in "*?["):
+            raise Denied(f"`git {subcommand} {path}` is not allowed in an in_place delegation: name the files to "
+                         "restore literally, without a pathspec glob or magic.")
+        check_write(path, cwd, removes=True)  # a protected name, and `.` or a folder holding one at the top
+
+
 def check_git(argv: list[str], cwd: str) -> None:
     subcommand, args, targets = git_subcommand(argv)
+    if subcommand and subcommand not in git_commands():
+        raise Denied(f"`git {subcommand}` is not a git command: git aliases are not allowed for delegated work, "
+                     "since they hide which command runs. Write the git command itself.")
     for target in targets:
         check_git_location(f"git -C / --git-dir / --work-tree {target}", target, cwd)
     if subcommand in GIT_DENIED and not (subcommand == "stash" and args[:1] in (["list"], ["show"])):
         raise Denied(f"`git {subcommand}` is not allowed for delegated work: leave commits, branches, "
                      "remotes and settings to the requesting agent. Just change the files.")
-    if subcommand == "checkout" and "--" not in args:
+    # A checkout restores files only with a path after `--`: git switches, creates or detaches a branch with none.
+    if subcommand == "checkout" and ("--" not in args or args[-1] == "--"):
         raise Denied("`git checkout <branch>` is not allowed for delegated work. To restore files use "
                      "`git checkout -- PATH` or `git restore PATH`.")
+    staging = (subcommand == "apply" and git_option_given(args, ("index", "cached", "3way", "intent-to-add"), "3N",
+                                                          "pC")) or (
+        subcommand == "restore" and git_option_given(args, ("staged",), "S", "s"))
+    if in_place() and (subcommand in IN_PLACE_GIT_DENIED or staging or in_place_git_writes(subcommand, args)):
+        raise Denied(f"`git {subcommand}` is not allowed in an in_place delegation: /workspace/.git belongs to the "
+                     "requesting agent, so do not stage, fetch, move branches or otherwise change it. Change the files "
+                     "only (plain rm and mv instead of git rm and git mv; `git checkout -- PATH` or `git restore PATH` "
+                     "to restore a file; `git branch` and `git reflog` only to list).")
+    if in_place() and subcommand in ("restore", "checkout"):
+        in_place_restored(subcommand, args, cwd)
 
 
 def sed_in_place(argv: list[str]) -> bool:
@@ -526,6 +762,122 @@ def patch_files(argv: list[str]) -> tuple[str | None, list[str], list[str]]:
     return directory, written + operands[:1], read + operands[1:2]
 
 
+def command_options(argv: list[str], value_shorts: str, value_longs: tuple[str, ...],
+                    permute: bool = True) -> tuple[list[tuple[str, str | None]], list[str]]:
+    """(each option as (`-x` or `--name`, its value or None), the operands) of a command read as getopt_long does:
+    a short option in value_shorts takes the rest of its word or the next word, a long option `=VALUE` or, when it
+    is one of value_longs or a prefix of one, the next word. Options may follow operands unless not permute (then
+    they end at the first operand); `--` ends them."""
+    options: list[tuple[str, str | None]] = []
+    operands, i = [], 1
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        if arg == "--":
+            operands += argv[i:]
+            break
+        if arg.startswith("--"):
+            option, equals, _value = arg.partition("=")
+            if equals:
+                options.append((option, _slice(arg, len(option) + 1)))
+            elif any(full.startswith(option) for full in value_longs):
+                options.append((option, argv[i] if i < len(argv) else ""))
+                i += 1
+            else:
+                options.append((option, None))
+        elif arg.startswith("-") and arg != "-":
+            for position, letter in enumerate(arg[1:], 2):
+                if letter in value_shorts:
+                    if position < len(arg):
+                        options.append((f"-{letter}", _slice(arg, position)))
+                    else:
+                        options.append((f"-{letter}", argv[i] if i < len(argv) else ""))
+                        i += 1
+                    break
+                options.append((f"-{letter}", None))
+        else:
+            operands.append(arg)
+            if not permute:
+                operands += argv[i:]
+                break
+    return options, operands
+
+
+def given(options: list[tuple[str, str | None]], shorts: str, longs: tuple[str, ...]) -> list[tuple[str, str | None]]:
+    """The options that are one of the short letters or one of the long options (or a prefix of one)."""
+    return [(option, value) for option, value in options
+            if (not option.startswith("--") and option[1:] in shorts)
+            or (option.startswith("--") and any(full.startswith(option) for full in longs))]
+
+
+def perl_in_place_files(argv: list[str]) -> list[str]:
+    """The files `perl -i` (also -pi, -i.bak, -pie) rewrites: its operands after the script (an -e / -E value,
+    else the first operand). Options end at the first operand or `--`."""
+    in_place, scripted, i = False, False, 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            i += 1
+            break
+        if not arg.startswith("-") or arg == "-":
+            break
+        i += 1
+        j = 1
+        while j < len(arg):
+            letter = arg[j]
+            j += 1
+            if letter == "i":
+                in_place = True
+                break  # the rest of the word is the backup extension
+            if letter in "eEI":
+                scripted = scripted or letter != "I"
+                i += j == len(arg)  # the value is the next word unless it follows the letter
+                break
+            if letter in "l0C":  # digits follow (-l0, -0777, -0x1F, -C7)
+                j += re.match(r"x[0-9a-fA-F]*|[0-9]*" if letter == "0" else r"[0-9]*", arg[j:]).end()
+            elif letter in "MmxdDFV":
+                break  # the rest of the word is its value
+    if not in_place:
+        return []
+    return argv[i:] if scripted else argv[i + 1:]
+
+
+def output_files(argv: list[str]) -> list[str]:
+    """The files (or folders) a command of OUTPUT_PROGRAMS (or perl -i) writes as named on its command line: sort
+    -o, curl -o, wget -O / -P, tar -f when it creates or changes the archive, zip's archive and -O, the files of
+    `awk -i inplace`, uniq's OUTPUT and split's PREFIX."""
+    program = name(argv[0])
+    if program == "perl":
+        return perl_in_place_files(argv)
+    if program not in OUTPUT_PROGRAMS:
+        return []
+    value_shorts, value_longs = OUTPUT_PROGRAMS[program]
+    options, operands = command_options(argv, value_shorts, value_longs, permute=program not in ("awk", "gawk"))
+    if program in ("sort", "curl"):
+        return [value for _, value in given(options, "o", ("--output",))]
+    if program == "wget":
+        return [value for _, value in given(options, "OP", ("--output-document", "--directory-prefix"))]
+    if program == "zip":
+        return operands[:1] + [value for _, value in given(options, "O", ("--output-file",))]
+    if program == "tar":
+        old = len(argv) > 1 and not argv[1].startswith("-")  # `tar cf ARCHIVE ...`: each value letter takes a word
+        letters = argv[1] if old else ""
+        values = [letter for letter in letters if letter in value_shorts]
+        if old:
+            options += [(f"-{letter}", None) for letter in letters if letter not in value_shorts]
+            options += [(f"-{letter}", argv[2 + k] if 2 + k < len(argv) else "") for k, letter in enumerate(values)]
+        changes = given(options, "cruA", ("--create", "--append", "--update", "--catenate", "--concatenate",
+                                          "--delete"))
+        return [value for _, value in given(options, "f", ("--file",))] if changes else []
+    if program in ("awk", "gawk"):
+        includes = [value for _, value in given(options, "i", ("--include",))]
+        if not any(value in ("inplace", "inplace.awk") for value in includes):
+            return []
+        scripted = given(options, "efE", ("--source", "--file", "--exec"))
+        return [word for word in (operands if scripted else operands[1:]) if not ASSIGNMENT.match(word)]
+    return operands[1:2]  # uniq INPUT OUTPUT, split INPUT PREFIX
+
+
 def _slice(word: str, start: int) -> str:
     """word[start:], keeping what the splitter noted about the word (computed, where; expands)."""
     part = shell_words.Word(word[start:])
@@ -608,6 +960,51 @@ def env_options(extra: list[str]) -> list[tuple[str, str | None]]:
     return found
 
 
+def uv_directories(extra: list[str]) -> list[tuple[str, str]]:
+    """The folders each uv / uvx among the words dropped before the program names with --directory (where uv runs
+    the command) or --project (whose environment it makes or syncs), as (option, folder)."""
+    found: list[tuple[str, str]] = []
+    for index, word in enumerate(extra):
+        if name(word) not in ("uv", "uvx"):
+            continue
+        i = index + 1
+        while i < len(extra):
+            arg = extra[i]
+            option, equals, _value = arg.partition("=")
+            if option in ("--directory", "--project"):
+                if equals:
+                    found.append((option, _slice(arg, len(option) + 1)))
+                elif i + 1 < len(extra):
+                    found.append((option, extra[i + 1]))
+            if arg in UV_VALUE_OPTIONS:
+                i += 2
+            elif arg.startswith("-") or arg in ("run", "tool"):
+                i += 1
+            else:
+                break
+    return found
+
+
+def input_values(extra: list[str]) -> set[int]:
+    """The indexes in extra (the words dropped before the program) of option values that only name what a wrapper
+    reads: those of uv's UV_INPUT_OPTIONS (`uv run --with-requirements FILE`, ...) and of xargs -a / --arg-file."""
+    found: set[int] = set()
+    for index, word in enumerate(extra):
+        if name(word) in ("uv", "uvx"):
+            i = index + 1
+            while i < len(extra) and (extra[i].startswith("-") or extra[i] in ("run", "tool")):
+                if extra[i] in UV_INPUT_OPTIONS:
+                    found.add(i + 1)
+                i += 2 if extra[i] in UV_VALUE_OPTIONS else 1
+        elif name(word) == "xargs":
+            i = index + 1
+            while i < len(extra) and extra[i].startswith("-") and extra[i] != "--":
+                if extra[i] in ("-a", "--arg-file"):
+                    found.add(i + 1)
+                i += 2 if extra[i] in XARGS_VALUE_OPTIONS else 1
+    return found
+
+
 def env_long_option(option: str) -> str:
     """The GNU env long option `--NAME` (or a prefix of it) stands for, as getopt_long reads it."""
     word = option[2:]
@@ -623,11 +1020,13 @@ def env_long_option(option: str) -> str:
 
 
 def env_arguments(words: list[str]) -> tuple[list[str], int]:
-    """The options of an env (the words after it) rewritten in the forms shell_words reads: `-C DIR`, `-u NAME`
-    and `-S STRING` as two words, `--argv0=NAME`, a flag as `-i`, `-v`, `-0` or its full long name; and how many
+    """The options of an env (the words after it) rewritten in the forms shell_words reads: `-C DIR` and
+    `-u NAME` as two words, `--argv0=NAME`, a flag as `-i`, `-v`, `-0` or its full long name; and how many
     words they took. Read as getopt_long does: an unambiguous prefix of a long option stands for it, a short
     option that takes a value takes the rest of its word or the next word (`-vC DIR`), and options end at `--`,
-    `-` or the first other word. An unknown or ambiguous option is refused (env would fail)."""
+    `-` or the first other word. An unknown or ambiguous option is refused (env would fail). The string of
+    `-S STRING` is split into the words env reads in its place (`env -S'-i make' x` is `env -i make x`), so its
+    options and its command are read as any other."""
     out: list[str] = []
     i = 0
     while i < len(words):
@@ -668,6 +1067,21 @@ def env_arguments(words: list[str]) -> tuple[list[str], int]:
                     raise Denied(f"`env -{letter}` is an unknown env option: env would fail.")
                 pairs.append((letter, None))
         for letter, value in pairs:
+            if letter == "S":
+                if getattr(value, "computed", False):
+                    raise Denied(COMPUTED_SCRIPT)
+                # env reads `\_` as a word separator and `\c`, `\t`, ... as its own escapes; shlex does not.
+                if re.search(r"\\[^\\\"'$#]", value):
+                    raise Denied(f"`env -S {value}` uses a backslash escape (`\\_` and the like) the guard does not "
+                                 "split as env does: write the words with spaces.")
+                try:
+                    split = [shell_words.Word(word) for word in shlex.split(value)]
+                except ValueError as error:
+                    raise Denied(f"`env -S {value}` cannot be split ({error}): env would fail.") from None
+                rest, used = env_arguments(split + words[i:])
+                if used >= len(split):
+                    return out + rest, i + used - len(split)
+                return out + rest + split[used:], i  # the command starts in the string
             if letter == "a":
                 out.append(shell_words.Word(f"--argv0={value}"))
             elif value is not None:
@@ -722,7 +1136,12 @@ def check_assignments(argv: list[str], extra: list[str], cwd: str) -> None:
         if letter == "u":
             targets.append(value or "")
         elif letter == "i":
-            raise Denied(VARIABLES["HOME"])  # env -i clears HOME: ~ is then the account's home folder
+            raise Denied(EMPTY_ENVIRONMENT)
+    for index, word in enumerate(extra):
+        if name(word) == "exec":  # exec -c runs the command with an empty environment
+            options, _ = option_values(extra[index:], "a")
+            if ("c", None) in options:
+                raise Denied(EMPTY_ENVIRONMENT)
     if program in DECLARE:
         options, operands = option_values(argv, "")
         targets += operands
@@ -826,6 +1245,12 @@ def check_find(argv: list[str], cwd: str) -> None:
         for folder in folders:
             for candidate in dict.fromkeys((folder, posixpath.normpath(os.path.realpath(folder)))):
                 if reaches_protected(candidate):
+                    if in_place() and candidate == WORKSPACE:
+                        raise Denied(f"`find {candidate} ... -exec/-execdir/-ok/-okdir/-delete` is not allowed in an "
+                                     "in_place delegation: from there it can reach /workspace/.git and the files of "
+                                     "agentrun and the agent CLIs, which the guard cannot tell apart in a find "
+                                     "expression. Start the find from a subfolder (`find src ...`), or list the files "
+                                     "with -print and name them in the next command.")
                     raise Denied(f"`find {candidate} ... -exec/-execdir/-ok/-okdir/-delete` is not allowed for delegated "
                                  f"work: {candidate} is in or holds a folder you may not change (/workspace, /runs, "
                                  "another HOME, the delegation service). Run such a find in your private copy, or "
@@ -845,7 +1270,72 @@ def check_find(argv: list[str], cwd: str) -> None:
             if any(getattr(w, "computed", False) for w in command):
                 raise Denied(COMPUTED_SCRIPT)
             for folder in (folders if word in ("-execdir", "-okdir") else [cwd]):
-                check_shell(_join(command), folder)
+                check_shell(shell_text(command), folder)
+
+
+def procwatch_dir() -> str:
+    """The procwatch records folder of this delegation ($AGENTRUN_DIR/processes as the service sets it); "" when
+    the delegation is unknown."""
+    ident = os.environ.get("AGENTRUN_DELEGATION_ID", "")
+    return f"{RUNS}/delegations/{ident}/runtime/processes" if DELEGATION_ID.fullmatch(ident) else ""
+
+
+def shell_text(words: list[str]) -> str:
+    """words written back as one shell line that splits into the same words: each quoted, except the glob
+    characters of a word the shell expands (`expands`), so that it is still checked as one that may expand."""
+    parts = []
+    for word in words:
+        if getattr(word, "expands", False):
+            parts.append("".join(piece if GLOB_CHARACTERS.fullmatch(piece) else shlex.quote(piece)
+                                 for piece in GLOB_CHARACTERS.split(word) if piece))
+        else:
+            parts.append(shlex.quote(word))
+    return " ".join(parts)
+
+
+def check_procwatch(argv: list[str], cwd: str) -> None:
+    """procwatch only with this delegation's own records folder (the service sets PROCWATCH_DIR to it when the
+    session has the procwatch extension), only PROCWATCH_ACTIONS and PROCWATCH_OPTIONS written in full, `--log`
+    checked as a write, and the command after `--` (procwatch runs it in the same directory) checked as a line of
+    its own."""
+    expected = procwatch_dir()
+    if not expected or os.environ.get("PROCWATCH_DIR") != expected:
+        raise Denied("`procwatch` is not available for this delegated work (the session has no procwatch extension, "
+                     "or this delegation has no procwatch records folder of its own). Run the command directly in "
+                     "the foreground and wait for it to end; agentrun sets no time limit on it.")
+    words, command = list(argv[1:]), []
+    if "--" in words:  # as procwatch reads its arguments: the command is everything after the first --
+        index = words.index("--")
+        words, command = words[:index], words[index + 1:]
+    if not words or words[0] not in PROCWATCH_ACTIONS:
+        raise Denied(f"`procwatch {words[0] if words else ''}` is not allowed for delegated work: use procwatch "
+                     f"{', '.join(sorted(PROCWATCH_ACTIONS))} only.")
+    i = 1
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if not word.startswith("-") or word == "-":
+            continue  # a process name
+        option, equals, value = word.partition("=")
+        if option.startswith("-n") and not option.startswith("--") and len(option) > 2:
+            option, equals, value = "-n", "", word[2:]  # -n5
+        if option not in PROCWATCH_OPTIONS:
+            raise Denied(f"`procwatch ... {option}` is not an option the guard knows for delegated work: write "
+                         f"procwatch's options in full ({', '.join(sorted(PROCWATCH_OPTIONS))}). Its records "
+                         "folder is the one agentrun set up.")
+        takes = PROCWATCH_OPTIONS[option]
+        if equals and not takes:
+            raise Denied(f"`procwatch ... {word}`: {option} takes no value.")
+        if takes and not equals and not value:
+            value, i = (words[i] if i < len(words) else ""), i + 1
+        if option == "--log":
+            check_write(_slice(word, len(option) + 1) if equals else value, cwd)
+    if command:
+        if words[0] not in ("run", "start"):
+            raise Denied(f"`procwatch {words[0]}` runs no command: only procwatch run and start take one after --.")
+        if any(getattr(word, "computed", False) for word in command):
+            raise Denied(COMPUTED_SCRIPT)
+        check_shell(shell_text(command), cwd)
 
 
 def shell_input(argv: list[str]) -> tuple[str, str | None]:
@@ -939,13 +1429,14 @@ def check_command(argv: list[str], extra: list[str], cwd: str) -> None:
     # the redirection targets. A path there is checked as written (`> /runs/live/x`, `> ../../x`, and a
     # bare `> AGENTS.md`, which a cd may have moved), unless it is the target of an input redirection
     # (`< /workspace/data.txt`), which only reads it.
-    for word in extra:
+    inputs = input_values(extra)
+    for index, word in enumerate(extra):
         if name(word) in ("nohup", "setsid"):
             raise Denied(f"Starting processes in the background ({name(word)}) is not allowed for delegated "
                          "work: run commands in the foreground and wait for them.")
         if word.startswith(PATH_STARTS) or not ASSIGNMENT.match(word):
             check_read(word, cwd)
-            if not getattr(word, "reads", False):
+            if not getattr(word, "reads", False) and index not in inputs:
                 check_write(word, cwd)
     check_assignments(argv, extra, cwd)
     if argv and not getattr(argv[0], "not_program", False) and not literal_program(argv[0]):
@@ -962,9 +1453,7 @@ def check_command(argv: list[str], extra: list[str], cwd: str) -> None:
         raise Denied(f"Starting processes in the background ({program}) is not allowed for delegated work: "
                      "run commands in the foreground and wait for them.")
     if program == "procwatch":
-        raise Denied("`procwatch` (start and run alike) is not allowed for delegated work: it runs the command "
-                     "in a session of its own, which keeps running when your work is stopped. Run the command "
-                     "directly in the foreground and wait for it to end; agentrun sets no time limit on it.")
+        check_procwatch(argv, cwd)
     if program == "git":
         check_git(argv, cwd)
         for target in git_output_files(argv):
@@ -994,6 +1483,16 @@ def check_command(argv: list[str], extra: list[str], cwd: str) -> None:
             check_write(path, cwd)
     elif program in WRITE_LAST and len(paths) >= 2 and not directories:
         check_write(paths[-1], cwd)
+    if program in WRITE_LAST and (directories or len(paths) >= 2):
+        # Into a folder (-t DIR, or a last operand that may be one), each source lands as DIR/basename(SOURCE).
+        places = directories or [paths[-1]]
+        for source in without(paths, directories) if directories else paths[:-1]:
+            base = posixpath.basename(posixpath.normpath(source))
+            if base not in ("", ".", ".."):
+                for place in places:
+                    landed = shell_words.Word(posixpath.join(place, base))
+                    landed.expands = getattr(source, "expands", False) or getattr(place, "expands", False)
+                    check_write(landed, cwd)
     if program == "mv":  # mv removes its sources: every operand but the destination
         for path in without(paths, directories) if directories else paths[:-1]:
             check_write(path, cwd, removes=True)
@@ -1003,6 +1502,8 @@ def check_command(argv: list[str], extra: list[str], cwd: str) -> None:
         for arg in argv[1:]:
             if arg.startswith("of="):
                 check_write(arg[3:], cwd)
+    for path in output_files(argv):
+        check_write(path, cwd)
     for arg in argv[1:]:
         check_read(arg, cwd)
 
@@ -1035,7 +1536,9 @@ class _RedirectSplitter(_Splitter):
     word the first one is. Every word of a command whose standard input is redirected (`<`, `<<<`, a
     here-document) gets `stdin_given = True`; a here-document's body is noted on the first word of its
     command (`heredocs`), for _split to split when that command runs what comes on its standard input. Every
-    redirection target notes its operator (`operator`: `<`, `<&`, `>`, ...; None when not known).
+    redirection target notes its operator (`operator`: `<`, `<&`, `>`, ...; None when not known). bash runs the
+    $( ) and `...` of a here-document body whose delimiter is not quoted (`<<EOF`) whatever the command: they are
+    split as scripts of their own (`literal`: per pending here-document, whether its delimiter is quoted).
 
     `tokens` lists, in order, each command (its index in `commands`) and each separator character that ended one
     (`;`, `&`, `|`, `(`, `)` or a newline, with its index in the text), for _split to see how the commands are
@@ -1048,6 +1551,7 @@ class _RedirectSplitter(_Splitter):
         self.substituted = False
         self.computed_at: int | None = None
         self.given = False
+        self.literal: list[bool] = []
         super().__init__(_Text(text), depth, state)
         self.text.owner = self
 
@@ -1087,6 +1591,12 @@ class _RedirectSplitter(_Splitter):
         computed = self.substituted or self.text.ansi
         at = self.computed_at or 0
         words, targets = len(self.words), len(self.targets)
+        if heredoc:
+            if self.text.at is None or not str.startswith(self.text, "<<", self.text.at):
+                raise RuntimeError("the guard lost a here-document's operator; it cannot follow the line")
+            start = self.text.at + (3 if self.heredoc else 2)  # the splitter asked about `<<<` at the `<<`
+            _, end = _heredoc_delimiter(self.text, start)
+            self.literal.append(any(c in str(self.text[start:end]) for c in "'\"\\"))
         super().end_word()
         self.substituted = self.text.ansi = False
         self.computed_at = None
@@ -1146,12 +1656,41 @@ class _RedirectSplitter(_Splitter):
                     break
                 body_end = i
             body = str(text[start:body_end])
+            if not self.literal.pop(0):
+                self.body_substitutions(body)
             if words:
                 words[0].heredocs = [*getattr(words[0], "heredocs", []), body]
             elif self.depth < MAX_DEPTH:
                 self.nested.extend(_split(body, self.depth + 1, self.state))
         self.pending = []
         return min(i, n)
+
+    def body_substitutions(self, body: str) -> None:
+        """Split the $( ), $(( )) and `...` of a here-document body as bash expands them (quotes are text there)."""
+        i, n = 0, len(body)
+        while i < n:
+            if body[i] == "\\":
+                i += 2
+                continue
+            if body.startswith("$(", i):
+                end = _closing(body, i + 2)
+                inner = body[i + 2:end]
+            elif body[i] == "`":
+                end = _backquote_end(body, i + 1)
+                inner = body[i + 1:end]
+            else:
+                i += 1
+                continue
+            if end >= n:
+                self.state.unclosed = True
+            if self.depth < MAX_DEPTH:
+                outer = getattr(self.state, "arithmetic", False)
+                self.state.arithmetic = inner.startswith("(")  # $(( )): an arithmetic expression, not a command
+                try:
+                    self.nested.extend(_split(inner, self.depth + 1, self.state))
+                finally:
+                    self.state.arithmetic = outer
+            i = end + 1
 
 
 def function_body(words: list[str]) -> list[str]:
@@ -1219,7 +1758,8 @@ def _split(text: str, depth: int, state: _State) -> _Script:
     the word that holds it is, or (eval, env -S, watch: their words are joined) any word of its command;
     such a script is refused (COMPUTED_SCRIPT). The here-string or here-document a shell (or `source
     /dev/stdin`) reads is split as a script, right after that command. The first word of an arithmetic
-    `$(( ))`, a `[[ ]]`, a `case` subject or a lone word inside a `case` (a pattern) is marked `not_program`.
+    `$(( ))`, a `[[ ]]` (each part of it the splitter cut at `&&`, `||`, `|`, `(` or `)`), a `case` subject or a
+    lone word inside a `case` (a pattern) is marked `not_program`.
     Each script split while this one is (`state.collector`) is noted as a child of the step that runs it or as
     floating; a function definition (`function NAME`, `NAME ()`) is noted on the state (`functions`)."""
     outer = getattr(state, "computed", False)
@@ -1227,16 +1767,24 @@ def _split(text: str, depth: int, state: _State) -> _Script:
     parent = getattr(state, "collector", None)
     if outer or getattr(text, "computed", False):
         raise Denied(COMPUTED_SCRIPT)
+    # A script the line runs (bash -c, eval, watch, env -S, $( ), the here-string or here-document a shell reads)
+    # may not send a command to the background either; check_shell searches the line itself.
+    # Only the script of `bash -lc SCRIPT` given as an argv (decide()) is known to be bash's.
+    if depth and not arithmetic and background_ampersand(
+            text, arithmetic_commands=depth == 1 and getattr(state, "bash_argv", False)):
+        raise Denied(BACKGROUND_AMPERSAND)
     state.arithmetic = False
     script = _Script()
     splitter = _RedirectSplitter(text, depth, state)
     found = []
     cases = 0  # `case` commands open at this level
+    in_test = False  # inside a `[[ ]]` whose `&&`, `||`, `|`, `(` or `)` the splitter took for an operator
     try:
         state.collector = script.floating
         commands = splitter.run()
         for token in operators(splitter.tokens):
             if isinstance(token, str):
+                in_test = in_test and token != ";"  # a `;` or newline cannot be inside `[[ ]]`
                 script.items.append(token)
                 continue
             words, targets = commands[token]
@@ -1248,8 +1796,14 @@ def _split(text: str, depth: int, state: _State) -> _Script:
             while lead < len(words) and words[lead] in shell_words.RESERVED:
                 lead += 1
             reserved = words[:lead]
+            if "coproc" in reserved:
+                raise Denied("`coproc` is not allowed for delegated work: it starts the command in the background. "
+                             "Run commands in the foreground and wait for them.")
             cases += reserved.count("case")
-            test = arithmetic or "[[" in reserved or "case" in reserved or (cases > 0 and len(words) - lead == 1)
+            test = (arithmetic or in_test or "[[" in reserved or "case" in reserved
+                    or (cases > 0 and len(words) - lead == 1))
+            if in_test or "[[" in reserved:
+                in_test = "]]" not in words
             cases = max(0, cases - reserved.count("esac"))
             state.computed = any(getattr(word, "computed", False) for word in words)
             step = _Step(reserved, words[lead] if lead < len(words) else "")
@@ -1342,12 +1896,13 @@ def change_directory(argv: list[str], cwds: list[str]) -> list[str]:
         path = absolute(target, cwd)
         real = posixpath.normpath(os.path.realpath(path))
         for candidate in dict.fromkeys((path, real)):
-            if under(candidate, WORKSPACE):
+            if under(candidate, WORKSPACE) and not in_place():
                 raise Denied("Working in the original repository (/workspace) is not allowed: stay in the current "
                              "directory, your private copy.")
             if candidate == "/" or forbidden_write(candidate):
+                place = WORKSPACE if in_place() else "your private copy"
                 raise Denied(f"`{shown}` is not allowed: {candidate} is outside the folders you may "
-                             "work in. Change directory only within your private copy, your scratch folder, your "
+                             f"work in. Change directory only within {place}, your scratch folder, your "
                              "HOME or /tmp, or use paths relative to the current directory.")
             found.append(candidate)
     return found
@@ -1523,8 +2078,11 @@ class _Walk:
         return self.settle(success, failure)
 
 
-def check_shell(text: str, cwd: str) -> None:
+def check_shell(text: str, cwd: str, bash_argv: bool = False) -> None:
+    """Refuse the line (Denied). bash_argv: the text is the argv `bash -lc SCRIPT` (or zsh's) joined, so bash
+    runs SCRIPT; the line itself is a Bash tool's, which bash or zsh runs."""
     state = _State()
+    state.bash_argv = bash_argv
     script = split(text, state)
     flow = _Flow(cwd, state)
     flow.script(script, [cwd])
@@ -1539,15 +2097,17 @@ def check_shell(text: str, cwd: str) -> None:
                 option = shell_words.Word("env -C")
                 for directory in change_directory([option, target], directories):
                     check_command(argv, [], directory)
+        for option, target in uv_directories(extra):  # checked like env -C DIR
+            for directory in change_directory([shell_words.Word(f"uv {option}"), target], directories):
+                check_command(argv, [], directory)
         if id(argv) in flow.refusals:
             raise flow.refusals[id(argv)]
     found = FALLBACK_RE.search(text) if state.unclosed else None
     if found:
         raise Denied(f"`{found.group(1)}` is not allowed for delegated work (in a line with an unclosed quote "
                      "or $( ), where it may start another agent or a background process).")
-    if any(background_ampersand(script) for script in shell_scripts(text)):
-        raise Denied("Starting processes in the background (a trailing `&`) is not allowed for delegated work: "
-                     "run commands in the foreground and wait for them.")
+    if background_ampersand(text, arithmetic_commands=True):
+        raise Denied(BACKGROUND_AMPERSAND)
 
 
 # ---------------------------------------------------------------------------
@@ -1581,8 +2141,9 @@ def working_directory(tool_input: dict, cwd: str) -> str:
         cwd = absolute(value, cwd)
     for candidate in {cwd, posixpath.normpath(os.path.realpath(cwd))}:
         if (under(candidate, WORKSPACE) or under(candidate, RUNS)) and forbidden_write(candidate):
-            raise Denied(f"Running a command in {candidate} is not allowed: stay in your private copy of the "
-                         "repository (the directory you started in) and use paths relative to it.")
+            place = WORKSPACE if in_place() else "your private copy of the repository"
+            raise Denied(f"Running a command in {candidate} is not allowed: stay in {place} (the directory you "
+                         "started in) and use paths relative to it.")
     return cwd
 
 
@@ -1601,6 +2162,7 @@ def decide(payload: dict) -> None:
                      "foreground and wait for them.")
     command = tool_input.get("command", "")
     readings = [command]
+    bash_argv = False
     if isinstance(command, list):
         # The words of a line, or an argv (["bash", "-lc", "cd .. && ..."]): both readings are checked.
         words = list(map(str, command))
@@ -1608,6 +2170,7 @@ def decide(payload: dict) -> None:
         readings = [command, _join(words)]
         if len(words) == 3 and name(words[0]) in SHELLS and re.fullmatch(r"-[a-z]*c", words[1]):
             readings = [_join(words)]  # an argv (bash -lc SCRIPT): its words joined with spaces mean nothing
+            bash_argv = name(words[0]) in ("bash", "zsh")
     if not isinstance(command, str):
         raise ValueError("tool_input.command is not text")  # noqa: TRY004 -- invalid hook input
     if tool == "apply_patch" or command.lstrip().startswith("*** Begin Patch"):
@@ -1616,7 +2179,10 @@ def decide(payload: dict) -> None:
     elif command:
         record_canary(command)
         for reading in readings:
-            check_shell(reading, cwd)
+            if PATCH_PROGRAM_RE.search(reading):  # the patch body is file content the shell checks do not read
+                for path in PATCH_PATH_RE.findall(reading):
+                    check_write(path.strip(), cwd)
+            check_shell(reading, cwd, bash_argv)
     for key in FILE_KEYS:
         path = tool_input.get(key)
         if path is None or path == "":

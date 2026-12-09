@@ -11,7 +11,8 @@ REVIEW_ENV_KEYS=(AGENT_REVIEW_CODEX_MODEL AGENT_REVIEW_CODEX_EFFORT AGENT_REVIEW
     AGENT_REVIEW_ANTIGRAVITY_MODEL AGENT_REVIEW_ANTIGRAVITY_EFFORT AGENT_REVIEW_ACTIVE_TIMEOUT)
 # The launcher's own settings passed on to the container with --env when they are set.
 PASSED_ENV_KEYS=(AGENTRUN_TIMEZONE AGENTRUN_SESSION_LOG_INTERVAL AGENTRUN_TERMINAL_RELAY AGENTRUN_INBOX_QUIET
-    AGENTRUN_RELAY_IDLE_AFTER_ENTER AGENTRUN_RELAY_OUTPUT_QUIET)
+    AGENTRUN_RELAY_IDLE_AFTER_ENTER AGENTRUN_RELAY_OUTPUT_QUIET AGENTRUN_DELEGATE_MIN_FREE_MB
+    AGENTRUN_DELEGATE_CODEX_SANDBOX)
 
 usage() {
     cat <<'USAGE'
@@ -58,6 +59,10 @@ Usage:
   agentrun history rename RUN_ID NEW NAME | RUN_ID --clear  # name a conversation (ID from history list)
   agentrun history host [set NAME | unset]  # machine name for exported notes (host, host/NAME tag)
   agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]  # read cross-review dialogues
+  agentrun delegations [RUN_ID|RUN_DIR]          # work the session delegated to another agent CLI (agent-delegate),
+                                                  # with earlier runs' delegations kept across resumes
+  agentrun delegations show RUN_ID|RUN_DIR ID     # one delegation: runtime fields and result.md
+  agentrun delegations cancel RUN_ID|RUN_DIR ID   # ask the running session's delegation service to stop it
   agentrun extension list | add FOLDER | remove NAME  # tools outside agentrun that new sessions use (agentrun-extension.json)
   agentrun NAME ...                                   # a command a registered extension adds (e.g. agentrun group)
   agentrun shared [set DIR | unset | scan | add FOLDER]  # folder parent and compute nodes see at one path (project list, overseer)
@@ -754,6 +759,18 @@ bind_paths_ok() {
                 return 2 ;;
         esac
     done
+    # The delegation service (delegate.py) reads these when it starts and refuses to start on any other value.
+    if [ -n "${AGENTRUN_DELEGATE_MIN_FREE_MB:-}" ] && ! [[ "$AGENTRUN_DELEGATE_MIN_FREE_MB" =~ ^[0-9]+$ ]]; then
+        printf '環境変数 AGENTRUN_DELEGATE_MIN_FREE_MB は 0 以上の整数（MiB 単位、0 で確認しない）にしてください: %s\n' \
+            "$AGENTRUN_DELEGATE_MIN_FREE_MB" >&2
+        return 2
+    fi
+    case "${AGENTRUN_DELEGATE_CODEX_SANDBOX:-auto}" in
+        auto|off) ;;
+        *) printf '環境変数 AGENTRUN_DELEGATE_CODEX_SANDBOX は auto か off にしてください: %s\n' \
+               "$AGENTRUN_DELEGATE_CODEX_SANDBOX" >&2
+           return 2 ;;
+    esac
 }
 
 # --repo must be a folder and --goal a file, before anything is prepared or submitted.
@@ -1194,6 +1211,27 @@ command_reviews() {
     run_dir="$(session_tool resolve "$PWD/.agent-runs" "$target")" || return $?
     # The viewer is the last step; exec so Ctrl+C and its exit code reach Python directly.
     exec python3 "$ROOT_DIR/runtime/agentrun/review_view.py" "$run_dir" ${review:+"$review"} "${options[@]+"${options[@]}"}"
+}
+
+command_delegations() {
+    local action=list run_dir
+    case "${1:-}" in
+        show|cancel) action="$1"; shift ;;
+    esac
+    local -a positional=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --*) printf 'delegations に知らないオプションです: %s\n' "$1" >&2; return 2 ;;
+            *) positional+=("$1"); shift ;;
+        esac
+    done
+    if [ "$action" = list ]; then
+        [ "${#positional[@]}" -le 1 ] || { printf '使い方: agentrun delegations [RUN_ID|RUN_DIR]\n' >&2; return 2; }
+    else
+        [ "${#positional[@]}" -eq 2 ] || { printf '使い方: agentrun delegations %s RUN_ID|RUN_DIR ID\n' "$action" >&2; return 2; }
+    fi
+    run_dir="$(session_tool resolve "$PWD/.agent-runs" "${positional[0]:-$PWD/.agent-runs/latest}")" || return $?
+    python3 "$ROOT_DIR/runtime/agentrun/delegations_view.py" "$action" "$run_dir" ${positional[1]:+"${positional[1]}"}
 }
 
 apptainer_command() {
@@ -2222,6 +2260,47 @@ check_gh_broker() {
     return 0
 }
 
+# Delegation (agent-delegate) is optional, so nothing here fails the doctor run. A delegate can be any
+# supported agent: each needs its login (or, for claude and codex, an API key in the secrets file,
+# which reaches the container's environment).
+check_delegate_auth() {
+    local agent="$1" store_root rel missing="" key keys="" secrets="${AGENTRUN_SECRETS_FILE:-$DEFAULT_SECRETS_FILE}"
+    store_root="$(auth_store_root)/$agent"
+    while IFS= read -r rel; do
+        [ -f "$store_root/$rel" ] || [ -f "$HOME/$rel" ] || missing="${missing:+$missing }$rel"
+    done < <(auth_files "$agent" required)
+    if [ -z "$missing" ]; then
+        printf '[OK] delegate:%s - ログインの情報があります。委任先に使えます\n' "$agent"
+        return 0
+    fi
+    case "$agent" in
+        claude) keys="ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN" ;;
+        codex) keys="OPENAI_API_KEY CODEX_API_KEY" ;;
+    esac
+    for key in $keys; do
+        if [ -f "$secrets" ] && file_sets_key "$secrets" "$key"; then
+            printf '[OK] delegate:%s - 秘密情報のファイルに %s があります。委任先に使えます\n' "$agent" "$key"
+            return 0
+        fi
+    done
+    printf '[WARN] delegate:%s - ログインの情報（%s）がないので、委任先に使えません（agentrun auth login --agent %s）\n' \
+        "$agent" "$missing" "$agent"
+    return 0
+}
+
+# The containers run the hooks from this repository's common/hooks (shared_config_bind_specs). Without
+# delegate_guard.py there, every delegated turn stops as guards_inactive.
+check_delegate_guard() {
+    local guard="$ROOT_DIR/common/hooks/delegate_guard.py"
+    if [ -f "$guard" ] && [ ! -L "$guard" ]; then
+        printf '[OK] delegate:guard - %s\n' "$guard"
+    else
+        printf '[WARN] delegate:guard - %s がありません。委任した作業はガードが動かず guards_inactive で止まります。git -C %q pull で agentrun を更新してください\n' \
+            "$guard" "$ROOT_DIR"
+    fi
+    return 0
+}
+
 command_doctor() {
     local agent="$DEFAULT_AGENT" all=0 gpus=0 failed=0
     while [ "$#" -gt 0 ]; do
@@ -2268,6 +2347,13 @@ command_doctor() {
     check_fuse_support || true
     check_secrets_file || true
     check_gh_broker || true
+    local delegate
+    for delegate in "${SUPPORTED_AGENTS[@]}"; do
+        check_delegate_auth "$delegate" || true
+    done
+    check_delegate_guard || true
+    python3 "$ROOT_DIR/runtime/agentrun/delegations_view.py" canary "$PWD/.agent-runs" || \
+        printf '[WARN] delegate:canary - 委任の記録を調べられませんでした\n'
     check_line "writable:$PWD/.agent-runs" test -w "$PWD" || failed=1
     if [ "$gpus" -gt 0 ]; then
         if command -v nvidia-smi >/dev/null 2>&1; then
@@ -2699,6 +2785,10 @@ run_interactive_session() {
                 printf '警告: 会話履歴の保存に失敗しました（exit=%s）。元の履歴は残っています。詳細: %s\n' "$history_rc" "$run_dir/live/history_export.log" >&2
             fi
             agent_started=0
+        fi
+        # Delegations the container's end of session interrupted (RUN/delegations/session_end.json).
+        if [ "$announce" -eq 1 ]; then
+            timeout --kill-after=1s 5s python3 "$ROOT_DIR/runtime/agentrun/delegations_view.py" session-end "$run_dir" 200>&- || true
         fi
         # 会話の保存後に一時HOMEを削除する。子processにはロックFDを渡さない。
         [ "$announce" -eq 0 ] || _post_step_begin "一時 home を削除しています（最大 15 秒）"
@@ -3466,6 +3556,7 @@ main() {
         ps) python3 "$ROOT_DIR/runtime/agentrun/active.py" "$@" ;;
         send) python3 "$ROOT_DIR/runtime/agentrun/inbox.py" send "$@" ;;
         reviews) command_reviews "$@" ;;
+        delegations) command_delegations "$@" ;;
         wizard) command_wizard "$@" ;;
         template|templates) command_template "$@" ;;
         skill-install) command_skill_install "$@" ;;

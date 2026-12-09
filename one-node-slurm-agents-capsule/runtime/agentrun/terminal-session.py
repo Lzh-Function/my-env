@@ -470,7 +470,8 @@ def detect_agent(run_dir, command):
             return agent
     except (OSError, ValueError, AttributeError):
         pass
-    words = " ".join(command)
+    # The program names only: a folder on a path (/scratch/claude/x/cli.py) does not say which CLI runs.
+    words = re.sub(r"\S*/", "", " ".join(command))
     found = [name for name, pattern in (("claude", r"\bclaude\b"), ("codex", r"\bcodex\b"),
                                         ("antigravity", r"\b(agy|antigravity)\b")) if re.search(pattern, words)]
     return found[0] if len(found) == 1 else None
@@ -495,6 +496,7 @@ class Messages:
     """Deliver the inbox through the input box; any failure turns this off, never the session."""
 
     def __init__(self, run_dir, agent, write):
+        self.run_dir = run_dir
         self.live = run_dir / "live"
         self.agent = agent
         self.write = write  # bytes to the CLI
@@ -607,7 +609,7 @@ class Messages:
         messages = self.inbox.take(self.live, "terminal")
         if not messages:
             return  # a hook delivered them first
-        text = pasteable(self.inbox.render(messages))
+        text = pasteable(self.inbox.render(messages, delegated=self.delegated(messages)))
         if not text:
             self.log("届ける本文がありませんでした: " + ", ".join(str(m.get("id")) for m in messages))
             return
@@ -615,6 +617,15 @@ class Messages:
         self.typed_ids = [str(m.get("id")) for m in messages]
         self.enter_at = time.monotonic() + SUBMIT_DELAY
         self.log("入力欄で届けました: " + ", ".join(str(m.get("id")) for m in messages))
+
+    def delegated(self, messages):
+        """Whether these messages get the note that a delegated agent could have written them; a failed
+        check is logged and means no note, never a lost delivery (they are already claimed)."""
+        try:
+            return self.inbox.delegation_note_due(self.run_dir, messages)
+        except Exception as error:  # noqa: BLE001
+            self.log(f"委任の状態を確かめられませんでした（注記なしで届けます）: {type(error).__name__}: {error}")
+            return False
 
     def ready(self, now):
         keys = self.keys

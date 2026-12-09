@@ -1,4 +1,4 @@
-"""Git and file helpers for delegations: snapshot, private work copy, diff, apply and collect.
+"""Git and file helpers for delegations: snapshot, private work copy, ignored files, diff, apply and collect.
 
 Nothing here writes to the parent repository's `.git` (no objects, no index, no refs): a snapshot
 stores its objects in a separate object directory that borrows the parent's objects through
@@ -7,27 +7,33 @@ commit (HEAD tracks a private path, or HEAD is unborn) copies every object it ne
 directory, and its work copy does not borrow the parent's objects at all (see snapshot()).
 
 Patches carry raw bytes. snapshot() and diff() hash file contents with `--no-filters`; the work
-copy and the temporary Git directory apply() runs `git apply` with both have an info/attributes
-that turns off every filter, end-of-line and encoding conversion. So snapshot, checkout, diff and
-apply never run a clean or smudge filter configured by the repository, and files hold exactly the
-snapshot's bytes. (fingerprint() runs `git status` in the parent, which may run the parent's own
-clean filter on files whose stat data changed, as any `git status` there does.)
+copy and the temporary Git directory in which apply() applies the patch to the base both have an
+info/attributes that turns off every filter, end-of-line and encoding conversion, and apply() writes
+the files itself (three-way, see apply()). So snapshot, checkout, diff and apply never run a clean
+or smudge filter configured by the repository, and files hold exactly the snapshot's bytes.
+(fingerprint() runs `git status` in the parent, which may run the parent's own clean filter on files
+whose stat data changed, as any `git status` there does.)
 
 Paths that cross-review's snapshot never copies (credentials, agent state, caches:
 review_snapshot.private) never enter the work copy, never enter a patch, and are refused by apply().
 """
 
+import contextlib
 import errno
 import fnmatch
 import hashlib
+import json
 import os
+import posixpath
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 
+import delegate_config
 import review_snapshot
 
 # Never copied into the work copy, never part of a patch (agentrun's own files in the workspace).
@@ -74,17 +80,35 @@ MODE_HEADER = re.compile(
     rb"|^index [0-9a-f]+\.\.[0-9a-f]+ ([0-7]+)$"
 )
 SOURCE_HEADER = re.compile(rb"^(?:rename|copy) (?:from|to) (.+)$")
-SUBPROJECT_LINE = re.compile(rb"^[ +-]Subproject commit ")
+
+# apply(): the modes of the files it writes, the prefix of the temporary files and backups it keeps beside
+# them while it runs, the bytes Git searches for NUL to call a file binary (buffer_is_binary), and how many
+# conflicting paths its message names (TreeError.paths has them all).
+REGULAR_MODES = ("100644", "100755")
+APPLY_TEMPORARY = ".agentrun-apply-"
+BINARY_PROBE = 8000
+CONFLICTS_LISTED = 50
+# What is in the working tree where apply() expects a file (or nothing), and in the path of a file.
+OURS_KINDS = {"missing": "missing", "file": "a different file", "link": "a symbolic link", "folder": "a folder",
+              "special": "a special file"}
+BLOCKERS = {"file": "a file", "link": "a symbolic link", "special": "a special file"}
+UNSTABLE = "it changed while the runtime read it, or cannot be read"
+# The names apply() gives its temporary files, the backups of the files it replaces and the folders it sets
+# aside (_place, _set_aside). One left in a working tree is what an apply interrupted by a crash left behind:
+# never part of a snapshot, a work copy, a patch or a fingerprint, and apply() refuses to run beside one.
+LEFTOVER = re.compile(re.escape(APPLY_TEMPORARY).encode() + rb"[0-9a-f]{12}\.(?:tmp|orig|dir)")
 
 
 class TreeError(ValueError):
-    """A delegation tree operation failed; `kind` is one of KINDS."""
+    """A delegation tree operation failed; `kind` is one of KINDS. `paths` lists the conflicting paths of a
+    conflict (apply())."""
 
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, paths=None):
         if kind not in KINDS:
             raise ValueError("Unknown TreeError kind: " + repr(kind))
         super().__init__(message)
         self.kind = kind
+        self.paths = paths
 
 
 def _environment(**extra):
@@ -211,6 +235,11 @@ def _is_excluded(path, prefixes):
     return any(path == p or path.startswith(p + b"/") for p in prefixes)
 
 
+def _leftover(path):
+    """Whether a part of `path` (bytes) is the name of an apply leftover (LEFTOVER)."""
+    return any(LEFTOVER.fullmatch(part) for part in path.split(b"/"))
+
+
 def _private(path):
     """The leading part of `path` (bytes) that cross-review's snapshot never copies because it
     names credentials, agent state or a cache (review_snapshot.private), or None. The work copy is
@@ -266,10 +295,10 @@ def _cunquote(value):
     return bytes(out)
 
 
-def _stage(top, env, prefixes, kind):
+def _stage(top, env, prefixes, kind, ignored=frozenset()):
     """Make the temporary index (GIT_INDEX_FILE in env, already holding the base tree) match the
-    working tree: tracked and untracked non-ignored files, minus the excluded prefixes and the
-    private paths (_private). Writes the blobs to the object directory in env. Submodules keep
+    working tree: tracked and untracked non-ignored files, minus the excluded prefixes, the
+    private paths (_private) and the untracked paths in `ignored` (bytes). Writes the blobs to the object directory in env. Submodules keep
     their recorded commit. Returns (private, tracked): the private paths left out, and those of
     them that the base tree (the index's starting content) holds, each as its leading private part
     (_private), so a whole folder is listed once."""
@@ -291,7 +320,8 @@ def _stage(top, env, prefixes, kind):
             private.add(hidden)
             if path in cached:
                 tracked.add(hidden)
-        if hidden is not None or _is_excluded(path, prefixes):
+        if hidden is not None or _is_excluded(path, prefixes) or _leftover(path) \
+                or (path not in cached and path in ignored):
             if path in cached:
                 removed.append(path)
             continue
@@ -333,7 +363,7 @@ def _stage(top, env, prefixes, kind):
     return sorted(private), sorted(tracked)
 
 
-def snapshot(repo, objects, excluded=None):
+def snapshot(repo, objects, excluded=None, private=None):
     """Commit (sha) of HEAD's tree plus the current working tree, including untracked files that
     are not ignored, minus EXCLUDED, private paths (credentials, agent state and caches, as in
     cross-review's snapshot; tracked ones too) and every mount point inside `repo`. Objects are
@@ -350,9 +380,12 @@ def snapshot(repo, objects, excluded=None):
     anyone with the repository.
 
     With `excluded` (a list), the leading private paths (_private) of the files in HEAD's tree that
-    the snapshot left out are appended to it, sorted and once each."""
-    if excluded is not None and not isinstance(excluded, list):
-        raise TypeError("excluded must be a list or None")
+    the snapshot left out are appended to it, sorted and once each. With `private` (a list), so are
+    those of every file it left out, untracked ones included (what diff() of the working tree itself
+    would list as "excluded" right now)."""
+    for value, label in ((excluded, "excluded"), (private, "private")):
+        if value is not None and not isinstance(value, list):
+            raise TypeError(label + " must be a list or None")
     repo = _toplevel(repo)
     parent_objects = _object_directory(repo)
     git_dir = _git_directory(repo)
@@ -371,7 +404,7 @@ def snapshot(repo, objects, excluded=None):
             GIT_ALTERNATE_OBJECT_DIRECTORIES=os.fsdecode(_cquote(os.fsencode(parent_objects))),
         )
         _git(repo, ["read-tree", head] if head else ["read-tree", "--empty"], "snapshot_failed", env=env)
-        _, tracked = _stage(repo, env, prefixes, "snapshot_failed")
+        left_out, tracked = _stage(repo, env, prefixes, "snapshot_failed")
         tree = _git(repo, ["write-tree"], "snapshot_failed", env=env).stdout.decode().strip()
         parents = ["-p", head] if head and not tracked else []
         commit = _git(repo, ["commit-tree", "--no-gpg-sign", *parents,
@@ -381,6 +414,8 @@ def snapshot(repo, objects, excluded=None):
             _self_contained(repo, env, objects, commit)
     if excluded is not None:
         excluded.extend(tracked)
+    if private is not None:
+        private.extend(left_out)
     return commit
 
 
@@ -456,47 +491,82 @@ def checkout(repo, objects, base, work):
                 "checkout", "-q", "--detach", base], "snapshot_failed", env=env)
 
 
-def diff(work, base, patch_file=None):
+def diff(work, base, patch_file=None, objects=None, unless=None, ignored=frozenset()):
     """Changes in `work` relative to `base`: untracked non-ignored files included, EXCLUDED
-    excluded. Private paths the delegate created are left out of the patch and listed under
+    excluded, and so are the untracked paths in `ignored` (bytes: those copy_ignored() copied into
+    the work copy, which a changed .gitignore there would otherwise make look added). Private paths the delegate created are left out of the patch and listed under
     "excluded" (apply() refuses them; the base never holds one). Uses a temporary index; work's
     own index is not touched.
+
+    With `objects` (the snapshot's object directory), `work` is the repository the snapshot was
+    taken of (an in_place delegation): the base is read from `objects`, the blobs of the working
+    tree are written there, the temporary index lives beside it, and mount points are left out as
+    snapshot() leaves them out, so nothing is written to that repository's `.git`.
 
     The patch holds every new binary file base85-encoded, so Git writes it to a file, never to a
     pipe read into memory. With `patch_file`, the patch is written there (through a ".tmp" file
     beside it, then renamed) and the result has "patch_file", "patch_sha256" and "patch_size"
     instead of "patch", so the caller never holds it in memory; without it, the file is read back
-    once and returned as "patch" (bytes)."""
+    once and returned as "patch" (bytes).
+
+    With `unless` (a tree ID, or "base" for the tree of base), nothing is written when the working
+    tree, staged as above, is that tree: the result is then only {"tree": tree, "unchanged": True}
+    (the periodic partial patch of a running turn is written only when the tree changed). Its blobs
+    and tree go to a temporary object directory, removed afterwards (the object stores above are
+    read as alternates): each version of a growing file would otherwise stay there for good, and the
+    tree ID is only ever compared with the next one."""
     work = _toplevel(work)
     base = _commit_id(base, "diff_failed")
-    base = _git(work, ["rev-parse", "--verify", base + "^{commit}"], "diff_failed").stdout.decode().strip()
-    git_dir = _git_directory(work)
+    if objects is None:
+        stores, prefixes, scratch = {}, _excluded_prefixes(), _git_directory(work)
+    else:
+        objects = Path(os.path.abspath(objects))
+        if not objects.is_dir():
+            raise TreeError("diff_failed", f"Snapshot object directory not found: {objects}")
+        stores = {"GIT_OBJECT_DIRECTORY": str(objects),
+                  "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.fsdecode(_cquote(os.fsencode(_object_directory(work))))}
+        prefixes, scratch = _excluded_prefixes(mount_points(work)), objects.parent
+    base = _git(work, ["rev-parse", "--verify", base + "^{commit}"], "diff_failed",
+                env=_environment(**stores)).stdout.decode().strip()
     common = ["diff-tree", "-r", "-M", "--no-ext-diff", "--no-textconv", "--no-color"]
-    with tempfile.TemporaryDirectory(prefix="agentrun-diff-", dir=git_dir) as temporary:
-        env = _environment(GIT_INDEX_FILE=str(Path(temporary) / "index"))
+    with tempfile.TemporaryDirectory(prefix="agentrun-diff-", dir=scratch) as temporary:
+        if unless is not None:
+            readable = ([objects] if objects is not None else []) + [_object_directory(work)]
+            stores = {"GIT_OBJECT_DIRECTORY": str(Path(temporary) / "objects"),
+                      "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.fsdecode(b":".join(_cquote(os.fsencode(path))
+                                                                               for path in readable))}
+            os.mkdir(stores["GIT_OBJECT_DIRECTORY"])
+        env = _environment(GIT_INDEX_FILE=str(Path(temporary) / "index"), **stores)
         _git(work, ["read-tree", base], "diff_failed", env=env)
-        excluded, _ = _stage(work, env, _excluded_prefixes(), "diff_failed")
+        excluded, _ = _stage(work, env, prefixes, "diff_failed", ignored)
         tree = _git(work, ["write-tree"], "diff_failed", env=env).stdout.decode().strip()
+        if unless is not None:
+            if unless == "base":
+                unless = _git(work, ["rev-parse", "--verify", base + "^{tree}"], "diff_failed",
+                              env=env).stdout.decode().strip()
+            if tree == unless:
+                return {"tree": tree, "unchanged": True}
         patch_args = [*common, "-p", "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
                       base, tree]
         if patch_file is None:
             output = Path(temporary) / "patch"
             with open(output, "wb") as stream:
-                _git(work, patch_args, "diff_failed", stdout=stream)
+                _git(work, patch_args, "diff_failed", env=env, stdout=stream)
             patch = {"patch": output.read_bytes()}
         else:
-            patch = _write_patch(work, patch_args, Path(patch_file))
-    raw = _git(work, [*common, "-z", "--raw", base, tree], "diff_failed").stdout
-    numstat = _git(work, [*common, "-z", "--numstat", base, tree], "diff_failed").stdout
+            patch = _write_patch(work, patch_args, Path(patch_file), env)
+        env = _environment(**stores)
+        raw = _git(work, [*common, "-z", "--raw", base, tree], "diff_failed", env=env).stdout
+        numstat = _git(work, [*common, "-z", "--numstat", base, tree], "diff_failed", env=env).stdout
     return {**patch, "files": _changed_files(raw, numstat), "tree": tree, "excluded": excluded}
 
 
-def _write_patch(work, args, target):
+def _write_patch(work, args, target, env):
     """Write the output of `git diff-tree` args to target (through target.tmp); its sha256 and size."""
     temporary = target.with_name(target.name + ".tmp")
     try:
         with open(temporary, "wb") as stream:
-            _git(work, args, "diff_failed", stdout=stream)
+            _git(work, args, "diff_failed", env=env, stdout=stream)
         digest, size = hashlib.sha256(), 0
         with open(temporary, "rb") as stream:
             for chunk in iter(lambda: stream.read(COPY_CHUNK), b""):
@@ -546,6 +616,81 @@ def _changed_files(raw, numstat):
     return files
 
 
+# The repository's own instruction files passed to a delegate (project_rules), never the user's global ones.
+PROJECT_RULES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
+PROJECT_RULES_LIMIT = 32 * 1024  # bytes of each passed on
+LINK_HOPS = 8  # symbolic links followed (inside the snapshot's tree) to reach one
+
+
+def _tree_entry(repo, env, base, path):
+    """(mode, blob id) of path in the tree of base, or None when the tree has no such entry (no link on the
+    way is followed: a path below a symbolic link is not in the tree)."""
+    listing = _git(repo, ["ls-tree", "-z", "--full-tree", base, "--", path], "snapshot_failed", env=env).stdout
+    for record in filter(None, listing.split(b"\0")):
+        info, name = record.split(b"\t", 1)
+        if name == os.fsencode(path):
+            mode, _, sha = info.decode().split(" ")
+            return mode, sha
+    return None
+
+
+def _blob_head(repo, env, sha, limit):
+    """(the first limit bytes of blob sha, its size in bytes), never holding more than that in memory."""
+    size = int(_git(repo, ["cat-file", "-s", sha], "snapshot_failed", env=env).stdout)
+    with subprocess.Popen([*GIT, "-C", str(repo), "cat-file", "blob", sha], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as process:
+        head = process.stdout.read(limit)
+        process.stdout.close()
+        code = process.wait()
+    if len(head) != min(size, limit) or (size <= limit and code):
+        raise TreeError("snapshot_failed", f"git cat-file could not read blob {sha} in {repo}")
+    return head, size
+
+
+def project_rules(repo, objects, base, names=PROJECT_RULES, limit=PROJECT_RULES_LIMIT):
+    """The instruction files `names` (paths in the repository) as the snapshot `base` holds them: read from its
+    tree in `objects` (and the parent's object store, its alternate), never from a working tree, so a private
+    path the snapshot left out is never among them. A list, in the order of names, of {"path", "source" (the
+    path read: path itself, or where its symbolic links lead), "size" (bytes), "text" (at most limit bytes,
+    UTF-8 with replacement characters), "truncated", "same_as" (the earlier path with the same content, whose
+    text is then None)}.
+
+    A symbolic link is followed only inside the tree: a relative target that stays in the repository, at most
+    LINK_HOPS of them. A name that is missing, not a regular file (a folder, a submodule) or a link that leads
+    outside the repository, through another link or to nothing is left out."""
+    repo = _toplevel(repo)
+    base = _commit_id(base, "snapshot_failed")
+    objects = Path(os.path.abspath(objects))
+    if not objects.is_dir():
+        raise TreeError("snapshot_failed", f"Snapshot object directory not found: {objects}")
+    env = _environment(GIT_OBJECT_DIRECTORY=str(objects), GIT_LITERAL_PATHSPECS="1",
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=os.fsdecode(_cquote(os.fsencode(_object_directory(repo)))))
+    found, first = [], {}
+    for name in names:
+        source, item = name, _tree_entry(repo, env, base, name)
+        for _ in range(LINK_HOPS):
+            if item is None or item[0] != MODE_SYMLINK:
+                break
+            target = os.fsdecode(_blob_head(repo, env, item[1], 4096)[0])
+            source = posixpath.normpath(posixpath.join(posixpath.dirname(source), target))
+            if target.startswith("/") or source in (".", "..") or source.startswith("../"):
+                item = None
+                break
+            item = _tree_entry(repo, env, base, source)
+        if item is None or item[0] not in ("100644", "100755"):
+            continue
+        sha = item[1]
+        entry = {"path": name, "source": source, "size": None, "text": None, "truncated": False,
+                 "same_as": first.get(sha)}
+        head, entry["size"] = _blob_head(repo, env, sha, limit)
+        if entry["same_as"] is None:
+            first[sha] = name
+            entry["text"] = head.decode("utf-8", "replace")
+            entry["truncated"] = entry["size"] > limit
+        found.append(entry)
+    return found
+
+
 def fingerprint(repo):
     """sha256 over HEAD, `git status` (untracked and ignored files listed one by one) and the size
     and mtime of every listed path; .git, EXCLUDED and mount points are left out. Does not write
@@ -567,7 +712,8 @@ def fingerprint(repo):
     digest.update((head.stdout.strip() if not head.returncode else b"unborn") + b"\0")
     # The pathspec does not drop a nested repository's folder (`?? sub/` or `!! sub/`), so a mount
     # point holding a repository is left out here.
-    records = [r for r in status.split(b"\0") if r and not _is_excluded(r[3:].rstrip(b"/"), prefixes)]
+    records = [r for r in status.split(b"\0")
+               if r and not _is_excluded(r[3:].rstrip(b"/"), prefixes) and not _leftover(r[3:].rstrip(b"/"))]
     for record in records:
         try:
             info = os.lstat(os.path.join(os.fsencode(repo), record[3:]))
@@ -589,7 +735,7 @@ def _unsafe_path(path, points):
         return "'..' in path"
     if any(part.lower() == b".git" for part in parts):
         return "path inside .git"
-    if _is_excluded(path, _excluded_prefixes()):
+    if _is_excluded(path, _excluded_prefixes()) or _leftover(path):
         return "agentrun's own files"
     if _private(path) is not None:
         return "a private path (credentials, agent state or a cache; never copied to a delegate)"
@@ -614,10 +760,45 @@ def _patch_paths(repo, patch):
     return paths
 
 
-def apply(repo, patch):
-    """Apply `patch` to repo's working tree, all or nothing (no index, no commit). Patches that
-    touch .git, EXCLUDED, a private path (see _private), a mount point, a symlink or a submodule,
-    or an absolute or '..' path, are refused (unsafe_patch)."""
+def apply(repo, patch, base, objects, tree=None):
+    """Apply a delegation's `patch` (diff() of its work copy against `base`, the snapshot commit whose
+    objects are in `objects`) to repo's working tree, all or nothing, with a three-way decision for
+    each file (no index, no commit). Patches that touch .git, EXCLUDED, a private path (see _private),
+    a mount point, a symlink or a submodule, or an absolute or '..' path, are refused (unsafe_patch).
+
+    What gets applied is the patch applied to `base` in a temporary index (never the work copy, which
+    may have changed since); with `tree`, that result must be the tree diff() recorded for the patch.
+    For each changed path, with base = the file in `base`, theirs = the file in that result and ours =
+    the file in repo now (read without following symbolic links):
+      - ours == theirs: nothing to do; ours == base: theirs is written (or the file is deleted);
+      - otherwise a text file that both changed, without a change of mode by the delegate, is merged
+        with `git merge-file` (merged); overlapping changes are a conflict;
+      - anything else is a conflict: a binary file, a mode change, a deletion or an addition (a
+        rename is both) whose path changed in repo, and a symbolic link, a folder or another file in
+        the way (a folder the delegate replaced with a file is no conflict when the patch's deletions
+        leave nothing in it). A folder (or a file not deleted by the patch) in a path, or a symbolic link
+        in it, is a conflict, so nothing is written through a link.
+    With any conflict, nothing is written: TreeError("conflict") whose `paths` lists them all.
+
+    Files hold exactly the bytes of theirs or of the merge of the raw bytes: no filter, end-of-line or
+    encoding conversion runs (git merge-file does none; nothing reads the repository's config).
+
+    Writing: each new file is first written to a temporary file in its own folder. Right before it
+    takes the place of a file, that file is checked again against what was decided on (identity,
+    size, modification time and mode, then its bytes); a file that changed, or one that appeared where none was,
+    stops the apply (conflict). A replaced or deleted file is kept as a hard link beside it until the
+    end, so that on any error everything already done is undone (files restored, folders made
+    removed, files added removed) and the error raised; when undoing fails too, apply_failed names
+    what could not be restored. Afterwards folders the deletions emptied are removed, as git apply
+    does. Modes are kept (permission bits of the replaced file; the delegate's executable bit where
+    it changed it; new files get the umask's).
+
+    Windows that remain: a write to a file between its last check and its replacement (microseconds)
+    is lost, as is one made through a descriptor opened before the check; a crash of the process
+    midway leaves the files written so far applied, with APPLY_TEMPORARY files (temporary files and
+    the hard links of the originals, in a folder set aside when one became a file) beside them.
+
+    Returns {"applied": True, "files": every changed path (both of a rename), "merged": those merged}."""
     if not isinstance(patch, bytes):
         raise TypeError("patch must be bytes")
     repo = _toplevel(repo)
@@ -627,8 +808,6 @@ def apply(repo, patch):
         mode = MODE_HEADER.match(line)
         if mode and (mode.group(1) or mode.group(2)).decode() in (MODE_SYMLINK, MODE_GITLINK):
             raise TreeError("unsafe_patch", "The patch changes a symlink or a submodule: " + _text(line))
-        if SUBPROJECT_LINE.match(line):
-            raise TreeError("unsafe_patch", "The patch changes a submodule: " + _text(line))
     named = [_cunquote(m.group(1)) for m in map(SOURCE_HEADER.match, patch.splitlines()) if m]
     paths = _patch_paths(repo, patch)
     points = [os.fsencode(p) for p in mount_points(repo)]
@@ -636,26 +815,557 @@ def apply(repo, patch):
         reason = _unsafe_path(path, points)
         if reason:
             raise TreeError("unsafe_patch", f"The patch touches {reason}: {_text(path)}")
+    base = _commit_id(base, "apply_failed")
+    if tree is not None and (not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree)):
+        raise TreeError("apply_failed", f"Not a full tree id: {tree!r}")
+    objects = Path(os.path.abspath(objects))
+    if not objects.is_dir():
+        raise TreeError("apply_failed", f"Snapshot object directory not found: {objects}")
     object_format = _git(repo, ["rev-parse", "--show-object-format"], "apply_failed").stdout.decode().strip()
-    options = ["apply", "--binary", "--whitespace=nowarn"]
-    with tempfile.TemporaryDirectory(prefix="agentrun-apply-") as temporary:
-        # The patch holds the raw bytes that snapshot() and diff() hash with --no-filters. A plain
-        # `git apply` would pass the files it reads through the repository's clean filter and eol
-        # conversion (and the result through the smudge filter), so it runs in repo's working tree
-        # with an empty, temporary Git directory whose info/attributes turns every conversion off;
-        # info/attributes overrides .gitattributes, and the parent's config (filter commands) is
-        # not read. Nothing is written to the parent's .git.
-        neutral = _neutral_repository(Path(temporary) / "neutral", object_format, "apply_failed")
-        env = _environment(GIT_DIR=str(neutral), GIT_WORK_TREE=str(repo))
-        check = _git(repo, [*options, "--check", "-"], "conflict", env=env, input=patch, check=False)
-        if check.returncode:
-            raise TreeError("conflict", _text(check.stderr).strip() or "git apply --check failed")
-        _git(repo, [*options, "-"], "apply_failed", env=env, input=patch)
+    stores = _cquote(os.fsencode(objects)) + b":" + _cquote(os.fsencode(_object_directory(repo)))
+    with tempfile.TemporaryDirectory(prefix="agentrun-apply-", dir=objects.parent) as temporary:
+        temporary = Path(temporary)
+        # An empty repository whose info/attributes turns every conversion off; the snapshot's objects
+        # and the parent's are read as alternates, new ones are written to it. Nothing is written to the
+        # parent's .git or to the snapshot.
+        neutral = _neutral_repository(temporary / "neutral", object_format, "apply_failed")
+        env = _environment(GIT_DIR=str(neutral), GIT_INDEX_FILE=str(temporary / "index"),
+                           GIT_ALTERNATE_OBJECT_DIRECTORIES=os.fsdecode(stores))
+        result = _result_tree(temporary, env, base, patch)
+        if tree is not None and result != tree:
+            raise TreeError("apply_failed", f"The patch applied to {base} gives the tree {result}, not {tree} "
+                                            "that the runtime recorded for it; not applying it")
+        changes = _tree_changes(temporary, env, base, result, points)
+        leftovers = _leftovers(os.fsencode(repo), changes)
+        if leftovers:
+            listed = "; ".join(json.dumps(_text(path)) for path in leftovers[:CONFLICTS_LISTED])
+            more = len(leftovers) - CONFLICTS_LISTED
+            raise TreeError("apply_failed", f"{len(leftovers)} file(s) or folder(s) left by an earlier apply that "
+                                            f"was interrupted are beside files the patch changes in {repo}: "
+                                            f"{listed}" + (f"; and {more} more" if more > 0 else "") + ". A "
+                                            f"{APPLY_TEMPORARY}*.orig file is the original of a file beside it that "
+                                            "was replaced or deleted, a .tmp file new content not yet in place, a "
+                                            ".dir folder a folder that was replaced with a file. Restore or remove "
+                                            "them first; nothing was written")
+        plan, merged, conflicts = _plan(repo, changes, env, temporary / "staged", object_format)
+        if conflicts:
+            listed = "; ".join(json.dumps(_text(path)) + ": " + reason for path, reason in conflicts[:CONFLICTS_LISTED])
+            more = len(conflicts) - CONFLICTS_LISTED
+            raise TreeError("conflict", f"{len(conflicts)} file(s) changed in {repo} in a way the patch cannot be "
+                                        f"applied over; nothing was written: {listed}"
+                                        + (f"; and {more} more" if more > 0 else ""),
+                            paths=[_text(path) for path, _ in conflicts])
+        _write_plan(os.fsencode(repo), plan, object_format)
+    return {"applied": True, "files": [_text(path) for path, _, _ in changes],
+            "merged": [_text(path) for path in merged]}
+
+
+def _leftovers(root, changes):
+    """The apply leftovers (LEFTOVER) in the folders of the paths in `changes` (_tree_changes) under root
+    (bytes), as sorted paths; a folder that is missing or not reachable without a symbolic link has none."""
+    folders = {}
+    for path, _, _ in changes:
+        parts = tuple(path.split(b"/"))
+        folders.setdefault(parts[:-1], parts)
+    found = []
+    for parent, parts in sorted(folders.items()):
+        folder, _, _ = _parent(root, parts)
+        if folder is None:
+            continue
+        try:
+            names = [os.fsencode(name) for name in os.listdir(folder)]
+        finally:
+            os.close(folder)
+        found += [b"/".join(parent + (name,)) for name in names if LEFTOVER.fullmatch(name)]
+    return sorted(found)
+
+
+def _result_tree(cwd, env, base, patch):
+    """The tree of `patch` applied to `base` in env's temporary index (env's repository is neutral)."""
+    _git(cwd, ["read-tree", base], "apply_failed", env=env)
+    applied = _git(cwd, ["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], "apply_failed", env=env,
+                   input=patch, check=False)
+    if applied.returncode:
+        raise TreeError("apply_failed", f"The patch does not apply to its base snapshot {base}: "
+                                        + (_text(applied.stderr).strip() or f"exit code {applied.returncode}"))
+    return _git(cwd, ["write-tree"], "apply_failed", env=env).stdout.decode().strip()
+
+
+def _tree_changes(cwd, env, base, result, points):
+    """[(path, base entry, result entry)] of every file that differs between the trees (a rename is a
+    deletion and an addition), sorted by path; an entry is (mode, object id) or None where there is
+    no file. Only regular files: anything else, and an unsafe path, is refused (unsafe_patch)."""
+    raw = _git(cwd, ["diff-tree", "-r", "--no-renames", "--no-abbrev", "-z", "--raw", base, result],
+               "apply_failed", env=env).stdout
+    fields = raw.split(b"\0")
+    changes = []
+    for index in range(0, len(fields) - 1, 2):
+        old_mode, new_mode, old_id, new_id, code = fields[index].lstrip(b":").decode().split(" ")
+        path = fields[index + 1]
+        reason = _unsafe_path(path, points)
+        if reason:
+            raise TreeError("unsafe_patch", f"The patch touches {reason}: {_text(path)}")
+        entries = []
+        for mode, sha in ((old_mode, old_id), (new_mode, new_id)):
+            if mode == "000000":
+                entries.append(None)
+            elif mode in REGULAR_MODES:
+                entries.append((mode, sha))
+            else:
+                raise TreeError("unsafe_patch", f"The patch makes {_text(path)} a symlink or a submodule")
+        if code not in ("A", "D", "M"):
+            raise TreeError("unsafe_patch", f"Unexpected change {code} of {_text(path)}")
+        changes.append((path, *entries))
+    return changes
+
+
+def _kind(folder, name):
+    """What folder/name is, not following a symbolic link: missing, link, folder, file or special."""
+    try:
+        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode):
+        return "link"
+    if stat.S_ISDIR(info.st_mode):
+        return "folder"
+    return "file" if stat.S_ISREG(info.st_mode) else "special"
+
+
+def _parent(root, parts, create=None):
+    """A descriptor of the folder of root/parts..., each step opened without following symbolic links;
+    or (None, index, kind) when step parts[index] is not a folder (kind: missing, link, file or special).
+    With `create` (a list), missing steps are made (mode 0o777 less the umask, as Git makes them) and
+    appended to it as tuples of parts."""
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for index, part in enumerate(parts[:-1]):
+            if create is not None and _kind(directory, part) == "missing":
+                os.mkdir(part, 0o777, dir_fd=directory)
+                create.append(tuple(parts[:index + 1]))
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                    raise
+                kind = _kind(directory, part)
+                if kind == "folder":
+                    raise
+                os.close(directory)
+                return None, index, kind
+            os.close(directory)
+            directory = child
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory, None, None
+
+
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode)
+
+
+def _blob_id(stream, size, object_format):
+    """The Git object id of the `size` bytes left in stream, or None when it holds another number."""
+    digest = hashlib.new(object_format)
+    digest.update(b"blob %d\0" % size)
+    read = 0
+    for chunk in iter(lambda: stream.read(COPY_CHUNK), b""):
+        digest.update(chunk)
+        read += len(chunk)
+    return digest.hexdigest() if read == size else None
+
+
+def _ours(root, parts, object_format):
+    """repo's entry at parts (root and parts as bytes), never following a symbolic link:
+    {"kind": "missing"}, {"kind": "blocked", "at": index, "by": kind} (parts[index], a step of its
+    folder, is a link, a file or special), {"kind": "link" | "folder" | "special" | "unstable"
+    (changed while read)}, or {"kind": "file", "mode", "perms", "id" (its Git blob id), "stat"}."""
+    folder, index, kind = _parent(root, parts)
+    if folder is None:
+        return {"kind": "missing"} if kind == "missing" else {"kind": "blocked", "at": index, "by": kind}
+    try:
+        kind = _kind(folder, parts[-1])
+        if kind != "file":
+            return {"kind": kind}
+        try:
+            descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+        except OSError:
+            return {"kind": "unstable"}
+    finally:
+        os.close(folder)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return {"kind": "unstable"}
+        sha = _blob_id(stream, info.st_size, object_format)
+        if sha is None or _identity(os.fstat(descriptor)) != _identity(info):
+            return {"kind": "unstable"}
+    return {"kind": "file", "mode": "100755" if info.st_mode & 0o100 else "100644",
+            "perms": stat.S_IMODE(info.st_mode), "id": sha, "stat": _identity(info)}
+
+
+def _read_ours(root, parts, expected, object_format):
+    """The bytes of repo's file at parts, or None when it is no longer the one `expected` describes."""
+    folder, _, _ = _parent(root, parts)
+    if folder is None:
+        return None
+    try:
+        descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:
+        return None
+    finally:
+        os.close(folder)
+    with os.fdopen(descriptor, "rb") as stream:
+        if _identity(os.fstat(descriptor)) != expected["stat"]:
+            return None
+        content = stream.read()
+    digest = hashlib.new(object_format)
+    digest.update(b"blob %d\0" % len(content) + content)
+    return content if digest.hexdigest() == expected["id"] else None
+
+
+def _same(ours, entry):
+    """Whether repo's entry `ours` (_ours) holds what the tree entry (mode, id) or None holds."""
+    if entry is None:
+        return ours["kind"] == "missing"
+    return ours["kind"] == "file" and (ours["mode"], ours["id"]) == entry
+
+
+def _plan(repo, changes, env, staged, object_format):
+    """(plan, merged paths, conflicts [(path, reason)]) for writing `changes` (_tree_changes) to repo; the
+    content to write is staged in files under `staged` (outside repo). A step of the plan is {"path",
+    "parts", "write": staged file or None to delete, "exec", "perms" (None for a new file), "ours"}; "ours" is
+    {"kind": "emptied"} for a folder the delegate replaced with a file once the plan's deletions empty it."""
+    root = os.fsencode(repo)
+    staged.mkdir()
+    deleted = {path for path, _, theirs in changes if theirs is None}
+    plan, merged, conflicts, replaced = [], [], [], []
+    for number, (path, base, theirs) in enumerate(changes):
+        parts = path.split(b"/")
+        ours = _ours(root, parts, object_format)
+        if ours["kind"] == "blocked" and ours["by"] == "file" and b"/".join(parts[:ours["at"] + 1]) in deleted:
+            ours = {"kind": "missing"}  # a file the patch deletes, where it puts a folder
+        if _same(ours, theirs):
+            continue
+        if ours["kind"] == "blocked":
+            conflicts.append((path, BLOCKERS[ours["by"]] + " is in its path"))
+            continue
+        if ours["kind"] == "unstable":
+            conflicts.append((path, UNSTABLE))
+            continue
+        step = {"path": path, "parts": parts, "write": None, "exec": theirs is not None and theirs[0] == "100755",
+                "perms": ours.get("perms"), "ours": ours}
+        if ours["kind"] == "folder" and base is None and theirs is not None \
+                and any(other.startswith(path + b"/") for other in deleted):
+            step["write"] = _stage_blob(env, staged, number, theirs[1])
+            replaced.append(step)  # decided below, once every deletion is planned
+            continue
+        if _same(ours, base):
+            if theirs is not None:
+                step["write"] = _stage_blob(env, staged, number, theirs[1])
+                if ours["kind"] == "file" and theirs[0] != base[0]:
+                    step["perms"] = _with_exec(ours["perms"], step["exec"])
+            plan.append(step)
+            continue
+        if base is None or theirs is None or ours["kind"] != "file":
+            reason = ("the delegate added it, and " + OURS_KINDS[ours["kind"]] + " is here" if base is None
+                      else "the delegate deleted it, and it changed here" if theirs is None
+                      else "the delegate changed it, and here it is " + OURS_KINDS[ours["kind"]])
+            conflicts.append((path, reason))
+            continue
+        if theirs[0] != base[0]:
+            conflicts.append((path, "the delegate changed its mode, and it changed here too"))
+            continue
+        content = _merge(repo, env, staged, number, path, parts, base, theirs, ours, object_format)
+        if isinstance(content, str):
+            conflicts.append((path, content))
+            continue
+        step["write"] = content
+        plan.append(step)
+        merged.append(path)
+    removed = {step["path"] for step in plan if step["write"] is None}
+    for step in replaced:
+        if _emptied_by(root, step["parts"], removed):
+            step["ours"] = {"kind": "emptied"}
+            plan.append(step)
+        else:
+            conflicts.append((step["path"], ("the delegate replaced this folder with a file, and the folder here "
+                                             "holds more than the files the patch deletes")))
+    conflicts.sort(key=lambda conflict: conflict[0])
+    return plan, merged, conflicts
+
+
+def _holds_only(directory, prefix, paths):
+    """Whether the folder open as `directory` (its path prefix + b"/" is `prefix`) holds nothing but regular
+    files in `paths` and folders holding the same, never following a symbolic link."""
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            name = os.fsencode(entry.name)
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+                try:
+                    if not _holds_only(child, prefix + name + b"/", paths):
+                        return False
+                finally:
+                    os.close(child)
+            elif not (stat.S_ISREG(info.st_mode) and prefix + name in paths):
+                return False
+    return True
+
+
+def _emptied_by(root, parts, paths):
+    """Whether the folder root/parts... holds nothing but the files `paths` and folders (_holds_only)."""
+    folder, _, _ = _parent(root, parts)
+    if folder is None:
+        return False
+    try:
+        directory = os.open(parts[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:
+        return False
+    finally:
+        os.close(folder)
+    try:
+        return _holds_only(directory, b"/".join(parts) + b"/", paths)
+    finally:
+        os.close(directory)
+
+
+def _stage_blob(env, staged, number, sha):
+    """Write the blob sha to a new file in staged (streamed, never in memory); its path."""
+    target = staged / str(number)
+    with open(target, "wb") as stream:
+        _git(staged, ["cat-file", "blob", sha], "apply_failed", env=env, stdout=stream)
+    return target
+
+
+def _with_exec(perms, executable):
+    """perms with the executable bits set where it is readable (as Git sets them), or cleared."""
+    return perms | (perms & 0o444) >> 2 if executable else perms & ~0o111
+
+
+def _merge(repo, env, staged, number, path, parts, base, theirs, ours, object_format):
+    """The staged file holding the three-way merge of the text file at path (git merge-file of ours, base and
+    theirs), or why it cannot be merged (a str: binary, overlapping changes, or changed while read)."""
+    content = _read_ours(os.fsencode(repo), parts, ours, object_format)
+    if content is None:
+        return UNSTABLE
+    sides = {"ours": content}
+    for name, entry in (("base", base), ("theirs", theirs)):
+        sides[name] = _git(staged, ["cat-file", "blob", entry[1]], "apply_failed", env=env).stdout
+    if any(b"\0" in side[:BINARY_PROBE] for side in sides.values()):
+        return "a binary file that both the delegate and this workspace changed"
     files = []
-    for path in [*named, *paths]:
-        if _text(path) not in files:
-            files.append(_text(path))
-    return {"applied": True, "files": files}
+    for name in ("ours", "base", "theirs"):
+        files.append(staged / (str(number) + "." + name))
+        files[-1].write_bytes(sides[name])
+    result = _git(staged, ["merge-file", "-p", *map(str, files)], "apply_failed", env=env, check=False)
+    if 0 < result.returncode < 128:
+        return "the delegate's changes overlap those made here"
+    if result.returncode:
+        raise TreeError("apply_failed", f"git merge-file failed for {_text(path)}: "
+                                        + (_text(result.stderr).strip() or f"exit code {result.returncode}"))
+    for file in files:
+        file.unlink()
+    target = staged / (str(number) + ".merged")
+    target.write_bytes(result.stdout)
+    return target
+
+
+def _write_plan(root, plan, object_format):
+    """Carry out the plan (_plan) in root (bytes): deletions first, then the files written in path order. On
+    any error, what was done is undone (_undo) and the error raised (a conflict as such; another as
+    apply_failed). Then the backups are removed and folders the deletions emptied are removed (a folder
+    replaced with a file was set aside under an APPLY_TEMPORARY name holding its backups: it is removed)."""
+    done = []
+    try:
+        for step in sorted(plan, key=lambda step: (step["write"] is not None, step["path"])):
+            _place(root, step, done, object_format)
+    except BaseException as error:
+        failures = _undo(root, done)
+        if failures:
+            raise TreeError("apply_failed", "Applying stopped (" + type(error).__name__ + ": " + str(error) + ") "
+                            "and undoing it failed, so the workspace holds part of the patch: "
+                            + "; ".join(failures)) from error
+        if isinstance(error, (TreeError, KeyboardInterrupt, SystemExit)):
+            raise
+        raise TreeError("apply_failed", "Applying stopped and nothing was changed: " + type(error).__name__ + ": "
+                        + str(error)) from error
+    try:
+        asides = [record for record in done if record[0] == "aside"]
+        for record in done:
+            # The backups in a folder set aside go with it.
+            if record[0] == "restore" and not any(record[1][:len(aside[1])] == aside[1] for aside in asides):
+                _unlink(root, record[1][:-1] + (record[2],))
+        for step in plan:
+            if step["write"] is None:
+                _prune(root, tuple(step["parts"][:-1]))
+        for record in asides:
+            folder, _, _ = _parent(root, record[1])
+            if folder is None:
+                raise OSError(errno.ENOENT, "the folder of " + _text(b"/".join(record[1])) + " is gone")
+            try:
+                shutil.rmtree(record[2], dir_fd=folder)  # never follows a link inside it
+            finally:
+                os.close(folder)
+    except OSError as error:
+        raise TreeError("apply_failed", "The patch was applied, but removing the backups (" + APPLY_TEMPORARY
+                        + "*) or emptied folders failed: " + str(error)) from error
+
+
+def _place(root, step, done, object_format):
+    """Delete or write one file of the plan, recording in `done` what _undo needs: ("folder", parts) for a
+    folder made, ("restore", parts, backup) for a file replaced or deleted (backup: its hard link beside it),
+    ("added", parts, (device, inode)) for a file added, ("temporary", parts) for a temporary file, ("aside",
+    parts, name) for a folder the deletions emptied, renamed beside it to make room for the file."""
+    parts, ours, name = tuple(step["parts"]), step["ours"], step["parts"][-1]
+    made = []
+    try:
+        folder, index, kind = _parent(root, parts, create=None if step["write"] is None else made)
+    finally:
+        done.extend(("folder", folder_parts) for folder_parts in made)
+    if folder is None:
+        raise TreeError("conflict", f"{_text(b'/'.join(parts[:index + 1]))}, in the path of {_text(step['path'])}, "
+                                    f"is no longer a folder; nothing was changed", paths=[_text(step["path"])])
+    try:
+        temporary = None
+        if step["write"] is not None:
+            temporary = APPLY_TEMPORARY.encode() + secrets.token_hex(6).encode() + b".tmp"
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o777 if step["exec"] else 0o666, dir_fd=folder)
+            done.append(("temporary", parts[:-1] + (temporary,)))
+            with os.fdopen(descriptor, "wb") as output, open(step["write"], "rb") as source:
+                shutil.copyfileobj(source, output, COPY_CHUNK)
+                if step["perms"] is not None:
+                    os.fchmod(output.fileno(), step["perms"])
+        if ours["kind"] == "file":
+            if not _unchanged(folder, name, ours, object_format):
+                raise TreeError("conflict", f"{_text(step['path'])} changed after it was checked; nothing was "
+                                            "changed", paths=[_text(step["path"])])
+            backup = APPLY_TEMPORARY.encode() + secrets.token_hex(6).encode() + b".orig"
+            os.link(name, backup, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+            done.append(("restore", parts, backup))
+            if _identity(os.stat(backup, dir_fd=folder, follow_symlinks=False))[:2] != ours["stat"][:2]:
+                raise TreeError("conflict", f"{_text(step['path'])} changed after it was checked; nothing was "
+                                            "changed", paths=[_text(step["path"])])
+            if temporary is None:
+                os.unlink(name, dir_fd=folder)
+            else:
+                os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
+        else:
+            # Nothing was here (or the patch's deletions emptied this folder path): link() never replaces
+            # what appeared since the check.
+            if ours["kind"] == "emptied":
+                _set_aside(folder, step, done)
+            try:
+                os.link(temporary, name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+            except FileExistsError:
+                raise TreeError("conflict", f"{_text(step['path'])} appeared after it was checked; nothing was "
+                                            "changed", paths=[_text(step["path"])]) from None
+            info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            done.append(("added", parts, (info.st_dev, info.st_ino)))
+            os.unlink(temporary, dir_fd=folder)
+    finally:
+        os.close(folder)
+
+
+def _set_aside(folder, step, done):
+    """Rename the folder step["parts"] (in `folder`), which the deletions done so far emptied of all but their
+    backups and empty folders, to an APPLY_TEMPORARY name beside it, recording it in `done`."""
+    parts = tuple(step["parts"])
+    backups = {b"/".join(record[1][:-1] + (record[2],)) for record in done if record[0] == "restore"}
+    try:
+        directory = os.open(parts[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:
+        directory = None
+    try:
+        emptied = directory is not None and _holds_only(directory, b"/".join(parts) + b"/", backups)
+    finally:
+        if directory is not None:
+            os.close(directory)
+    if not emptied:
+        raise TreeError("conflict", f"{_text(step['path'])} changed after it was checked; nothing was changed",
+                        paths=[_text(step["path"])])
+    aside = APPLY_TEMPORARY.encode() + secrets.token_hex(6).encode() + b".dir"
+    os.rename(parts[-1], aside, src_dir_fd=folder, dst_dir_fd=folder)
+    done.append(("aside", parts, aside))
+
+
+def _unchanged(folder, name, ours, object_format):
+    """Whether folder/name is still the regular file `ours` (_ours) describes: the same identity, size,
+    modification time and mode, and the same bytes."""
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:
+        return False
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(descriptor)
+        return _identity(info) == ours["stat"] and _blob_id(stream, info.st_size, object_format) == ours["id"]
+
+
+def _undo(root, done):
+    """Undo the records of _place, newest first; a description of each that failed (none: all undone)."""
+    failures = []
+    for record in reversed(done):
+        kind, parts = record[0], record[1]
+        try:
+            folder, _, _ = _parent(root, parts)
+            if folder is None:
+                raise OSError(errno.ENOENT, "its folder is gone")
+            try:
+                if kind == "restore":
+                    # Its original inode takes its name back (a no-op, leaving the backup, when the name
+                    # still holds it).
+                    os.replace(record[2], parts[-1], src_dir_fd=folder, dst_dir_fd=folder)
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(record[2], dir_fd=folder)
+                elif kind == "added":
+                    info = os.stat(parts[-1], dir_fd=folder, follow_symlinks=False)
+                    if (info.st_dev, info.st_ino) != record[2]:
+                        raise OSError(errno.EEXIST, "another file took its place")
+                    os.unlink(parts[-1], dir_fd=folder)
+                elif kind == "temporary":
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(parts[-1], dir_fd=folder)
+                elif kind == "aside":
+                    os.rename(record[2], parts[-1], src_dir_fd=folder, dst_dir_fd=folder)
+                else:
+                    os.rmdir(parts[-1], dir_fd=folder)
+            finally:
+                os.close(folder)
+        except OSError as error:
+            failures.append(_text(b"/".join(parts)) + " (" + kind + "): " + str(error))
+    return failures
+
+
+def _unlink(root, parts):
+    """Remove root/parts... (a backup the apply made), never through a symbolic link."""
+    folder, _, _ = _parent(root, parts)
+    if folder is None:
+        raise OSError(errno.ENOENT, "the folder of " + _text(b"/".join(parts)) + " is gone")
+    try:
+        os.unlink(parts[-1], dir_fd=folder)
+    finally:
+        os.close(folder)
+
+
+def _prune(root, parts):
+    """Remove the folder root/parts... and then each folder above it while they are empty (as git apply does
+    after deleting a file), never through a symbolic link; root stays."""
+    while parts:
+        folder, _, _ = _parent(root, parts)
+        if folder is None:
+            return
+        try:
+            os.rmdir(parts[-1], dir_fd=folder)
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT, errno.ENOTDIR):
+                return
+            raise
+        finally:
+            os.close(folder)
+        parts = parts[:-1]
 
 
 def _pattern_parts(pattern):
@@ -683,6 +1393,14 @@ def _matches(parts, pattern):
     return bool(parts) and fnmatch.fnmatchcase(parts[0], pattern[0]) and _matches(parts[1:], pattern[1:])
 
 
+def matches(path, patterns):
+    """Whether the relative file path (text) matches any of the glob patterns, as collect() matches
+    them ('*' within one component, '**' across any number of them)."""
+    compiled = [_pattern_parts(p) for p in patterns]
+    parts = PurePosixPath(path).parts
+    return any(_matches(parts, p) for p in compiled)
+
+
 def _open_nofollow(root, parts):
     """root/parts... opened for binary reading, every component opened without following
     symlinks; None when it is not a regular file."""
@@ -702,11 +1420,12 @@ def _open_nofollow(root, parts):
     return stream
 
 
-def collect(work, patterns, dest):
+def collect(work, patterns, dest, pruned=()):
     """Copy the regular files in `work` that match any relative glob pattern into `dest`, keeping
-    their relative paths. Symlinks are skipped and never followed; .git and EXCLUDED are never
-    collected. Each file is streamed from the descriptor opened without following symlinks, never
-    read whole into memory. Returns the relative paths copied."""
+    their relative paths. Symlinks are skipped and never followed; .git, EXCLUDED and the folders
+    `pruned` names (relative paths, such as mount points) are never collected. Each file is
+    streamed from the descriptor opened without following symlinks, never read whole into memory.
+    Returns the relative paths copied."""
     if isinstance(patterns, str) or not isinstance(patterns, (list, tuple)):
         raise ValueError("collect patterns must be a list of strings")  # noqa: TRY004 -- caller input, as for a bad pattern
     compiled = [_pattern_parts(p) for p in patterns]
@@ -724,7 +1443,7 @@ def collect(work, patterns, dest):
         # os.walk does not descend into symlinked directories; prune Git's and agentrun's folders.
         directories[:] = sorted(
             d for d in directories
-            if d != ".git" and not (not relative and d in EXCLUDED)
+            if d != ".git" and not (not relative and d in EXCLUDED) and "/".join((*relative, d)) not in pruned
         )
         for name in sorted(names):
             parts = (*relative, name)
@@ -753,3 +1472,213 @@ def collect(work, patterns, dest):
                     raise
             copied.append("/".join(parts))
     return copied
+
+
+# Paths named in the result of copy_ignored() (the count covers them all).
+IGNORED_LISTED = 50
+
+
+def _folder(root, parts, create=False):
+    """A descriptor of root/parts..., every step opened without following symbolic links (and made
+    first with create); OSError when a step is a link, not a folder or missing."""
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=directory)
+                except FileExistsError:
+                    pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory
+
+
+def copy_ignored(repo, work, cancelled=None, room=None):
+    """Copy the untracked files Git ignores in `repo` (.gitignore, info/exclude, the global excludes
+    file) into its work copy `work` at the same relative paths: the data and build outputs a checkout
+    lacks. Left out: EXCLUDED, mount points, nested repositories and private paths (_private, as for
+    tracked files: credentials, agent state and caches such as .venv, node_modules and __pycache__).
+
+    No symbolic link is followed: each source and each destination folder is opened step by step
+    without following links, and each file is streamed. A symbolic link is copied (as a link) only
+    when its target, resolved from its place in the work copy, lies inside the work copy. Links that
+    lead elsewhere, special files, unreadable or vanished files and files whose folder in the work copy
+    is a link or a file are skipped. `cancelled` (a threading.Event) stops the copy between files
+    (InterruptedError). `room` is called with each file's size before it is copied and may raise to stop
+    the copy.
+
+    Returns {"files", "bytes", "skipped", "skipped_paths", "paths"}: files and links copied, bytes
+    copied, the number of entries skipped (a private folder counts once, by its leading part), the
+    first IGNORED_LISTED of them as {"path", "reason"}, and the relative path (bytes) of every file and
+    link copied, which diff() leaves out of the patches of this work copy (its `ignored`)."""
+    repo = _toplevel(repo)
+    work = Path(os.path.abspath(work))
+    if not work.is_dir() or work.is_symlink():
+        raise ValueError(f"The work copy is not a directory: {work}")
+    prefixes = _excluded_prefixes(mount_points(repo))
+    listing = _git(repo, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", *_pathspec(prefixes)],
+                   "snapshot_failed").stdout
+    result = {"files": 0, "bytes": 0, "skipped": 0, "skipped_paths": [], "paths": []}
+    private, links = set(), []
+
+    def skip(path, reason):
+        result["skipped"] += 1
+        if len(result["skipped_paths"]) < IGNORED_LISTED:
+            result["skipped_paths"].append({"path": _text(path), "reason": reason})
+
+    for path in sorted(p for p in listing.split(b"\0") if p):
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError("Delegation cancelled")
+        if path.endswith(b"/"):
+            skip(path.rstrip(b"/"), "nested repository")
+            continue
+        if _is_excluded(path, prefixes) or _leftover(path):
+            continue
+        hidden = _private(path)
+        if hidden is not None:
+            if hidden not in private:
+                private.add(hidden)
+                skip(os.fsencode(hidden), "private path (credentials, agent state or a cache)")
+            continue
+        parts = os.fsdecode(path).split("/")
+        try:
+            source_folder = _folder(repo, parts[:-1])
+        except OSError:
+            skip(path, "a folder on its path is a symbolic link or gone")
+            continue
+        try:
+            info = os.stat(parts[-1], dir_fd=source_folder, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                links.append((path, parts, os.readlink(parts[-1], dir_fd=source_folder)))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                skip(path, "not a regular file")
+                continue
+            source = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=source_folder)
+        except FileNotFoundError:
+            skip(path, "gone")
+            continue
+        except PermissionError:
+            skip(path, "cannot be read")
+            continue
+        finally:
+            os.close(source_folder)
+        with os.fdopen(source, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                skip(path, "not a regular file")
+                continue
+            if room is not None:
+                room(info.st_size)
+            copied = _copy_into(work, parts, stream, info)
+        if copied is None:
+            skip(path, "its folder in the work copy is a symbolic link or a file, or it exists there")
+            continue
+        result["files"] += 1
+        result["bytes"] += copied
+        result["paths"].append(path)
+    root = os.path.realpath(work)
+    for path, parts, target in links:
+        place = os.path.join(root, *parts[:-1])
+        resolved = os.path.realpath(os.path.join(place, os.fsdecode(target)))
+        if not (resolved == root or resolved.startswith(root + "/")):
+            skip(path, "symbolic link to a place outside the work copy")
+            continue
+        try:
+            folder = _folder(work, parts[:-1], create=True)
+        except OSError as error:
+            if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+                raise
+            skip(path, "its folder in the work copy is a symbolic link or a file")
+            continue
+        try:
+            os.symlink(target, parts[-1], dir_fd=folder)
+        except FileExistsError:
+            skip(path, "already in the work copy")
+            continue
+        finally:
+            os.close(folder)
+        result["files"] += 1
+        result["paths"].append(path)
+    return result
+
+
+def _copy_into(work, parts, stream, info):
+    """Stream the open source file into work/parts... (a new file with the source's permission bits
+    and times); the bytes written, or None when its folder in the work copy is a link or a file or
+    the file exists there already."""
+    try:
+        folder = _folder(work, parts[:-1], create=True)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            return None
+        raise
+    try:
+        try:
+            descriptor = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=folder)
+        except FileExistsError:
+            return None
+    finally:
+        os.close(folder)
+    with os.fdopen(descriptor, "wb") as output:
+        shutil.copyfileobj(stream, output, COPY_CHUNK)
+        output.flush()  # before the times are set: a later write would change them
+        os.fchmod(output.fileno(), stat.S_IMODE(info.st_mode))
+        os.utime(output.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+        return output.tell()
+
+
+# Paths in the folder a delegate works in that are hashed at the start and the end of each turn (integrity()):
+# what Git, direnv and the agent CLIs read there as configuration, hooks, history or instructions. A folder is
+# hashed with everything below it.
+INTEGRITY_PATHS = (".git/config", ".git/hooks", ".git/info", ".git/HEAD", ".git/packed-refs", ".git/refs",
+                   ".gitattributes", ".gitmodules", ".claude", ".mcp.json", ".codex", ".gemini", ".agents", ".agent",
+                   ".github/workflows")
+# Instruction files (and direnv's .envrc) that are read in any folder: hashed wherever they are.
+INTEGRITY_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".envrc")
+# Entries (files and folders) the search for INTEGRITY_NAMES looks at, at most.
+INTEGRITY_WALK = 1_000_000
+
+
+def integrity(work, pruned=()):
+    """Signatures (delegate_config.signature) of INTEGRITY_PATHS and of every INTEGRITY_NAMES entry in `work`,
+    keyed by relative path; no symbolic link is followed. Compared with delegate_config.changes, two of them
+    show what changed there between the start and the end of a turn.
+
+    The search for INTEGRITY_NAMES skips .git folders (nested repositories too), EXCLUDED, the folders `pruned`
+    names (relative paths, such as mount points) and private folders (review_snapshot.private: caches such as
+    .venv and node_modules, whose packages may ship such files, and the agent folders, which INTEGRITY_PATHS
+    covers at the top). It costs one walk of the names in `work`, which stops after INTEGRITY_WALK entries, and
+    one read of each file recorded, up to delegate_config.INTEGRITY_HASH_LIMIT bytes; at most
+    delegate_config.INTEGRITY_ENTRIES entries are recorded. Either limit sets delegate_config.TRUNCATED."""
+    work = os.path.abspath(work)
+    entries = {}
+    for relative in INTEGRITY_PATHS:
+        if not delegate_config.hash_into(entries, work, relative, relative):
+            return entries
+    seen = 0
+    root = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for top, dirs, files, folder in os.fwalk(".", dir_fd=root, follow_symlinks=False):
+            seen += len(dirs) + len(files)
+            if seen > INTEGRITY_WALK:
+                entries[delegate_config.TRUNCATED] = "truncated"
+                return entries
+            below = os.path.normpath(top)
+            prefix = "" if below == "." else below + "/"
+            for name in sorted(n for n in dirs + files if n in INTEGRITY_NAMES):
+                value = delegate_config.signature(folder, name)
+                if value is not None and not delegate_config.record(entries, prefix + name, value):
+                    return entries
+            dirs[:] = sorted(d for d in dirs if d != ".git" and not review_snapshot.private(d)
+                             and prefix + d not in pruned and not (not prefix and d in EXCLUDED))
+    finally:
+        os.close(root)
+    return entries

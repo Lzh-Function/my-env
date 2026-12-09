@@ -51,6 +51,9 @@ NEXT = {
                  "--response-json '{\"responses\":[...]}' (no findings: leave out --response-json)",
     "failed": "see error and recovery; agent-review retry REVIEW_ID --request-id NEW_ID when recovery says so",
     "timeout": "agent-review retry REVIEW_ID --request-id NEW_ID",
+    # agent-review wait ended at its --timeout (it exits 0 then): the review goes on.
+    "prepared": "still running: agent-review wait REVIEW_ID --timeout 540 again",
+    "running": "still running: agent-review wait REVIEW_ID --timeout 540 again",
 }
 
 
@@ -175,7 +178,13 @@ def main():
     result = call(action, {k: v for k, v in params.items() if v is not None})
 
     def await_result(state):
-        return follow(state) if wait else state
+        if not wait:
+            return state
+        followed = follow(state)
+        # Only the start response carries the in_place delegation warning; keep it.
+        if "warning" in state:
+            followed["warning"] = state["warning"]
+        return followed
 
     if "reviews" in result:
         result = {"reviews": [await_result(item) for item in result["reviews"]]}

@@ -82,6 +82,7 @@ tmux のキーは、`Ctrl-b` を押して離してから、次のキーを押し
 | 3 つのモデルに話し合わせる | `agentrun group` |
 | 全部止める・あとで全部再開する | `agentrun stop-all`・`agentrun resume-all` |
 | 会話を探す・書き出す | `agentrun history list`・`agentrun history search 語`・`agentrun history export-md DIR` |
+| 別のエージェントに任せた作業を見る・止める | `agentrun delegations`・`agentrun delegations cancel RUN_ID ID` |
 
 すべてのコマンドとオプションは [コマンドとオプションの一覧](docs/manual/commands.md) にあります。
 
@@ -101,7 +102,7 @@ tmux のキーは、`Ctrl-b` を押して離してから、次のキーを押し
 | 伝言 | 動いているセッションに外から一言伝える | [伝言を送る](docs/manual/overseer.md#messages) |
 | グループチャット | あなたと 3 つのモデルで話し合い、代表が結論を返す（拡張 agent-groupchat） | [グループチャット](docs/manual/overseer.md#group-chat) |
 | 相互監査 | 作業中のエージェントの成果を、別のエージェントに監査させる | [エージェント同士で監査する](docs/manual/cross-review.md) |
-| 作業の委任 | 作業の一部を別のエージェントに任せ、その変更を確かめてから取り込む（`agent-delegate`） | [作業を別のエージェントに任せる](docs/manual/delegation.md) |
+| 作業の委任 | 作業の一部を別のエージェントに任せ、その変更を確かめてから取り込む（`agent-delegate`）。変えてよい範囲の指定、パッチの自動の相互監査、セッションを再開したあとの続きの依頼、ホストからの確認と中止（`agentrun delegations`）もできる | [作業を別のエージェントに任せる](docs/manual/delegation.md) |
 | 会話履歴 | 会話を自動で保存し、一覧・検索・Obsidian への書き出しができる | [会話履歴を残す・探す](docs/manual/history.md) |
 | 拡張 | agentrun の外のツール（procwatch など）を、セッションやコマンドに足す | [スキル・拡張・道具を足す](docs/manual/extending.md) |
 
@@ -165,5 +166,5 @@ docs/                     利用マニュアル（docs/manual/）と設計・引
 | [docs/SESSION_MESSAGES_DESIGN.md](docs/SESSION_MESSAGES_DESIGN.md) | セッションへの伝言と端末の中継の設計 |
 | [docs/GROUP_CHAT_DESIGN.md](docs/GROUP_CHAT_DESIGN.md) | グループチャットの設計 |
 | [docs/CROSS_AGENT_REVIEW_DESIGN.md](docs/CROSS_AGENT_REVIEW_DESIGN.md) | 相互監査の設計 |
-| [docs/DELEGATION_DESIGN.md](docs/DELEGATION_DESIGN.md) | 作業の委任の設計（Phase 1 実装済み、未リリース） |
+| [docs/DELEGATION_DESIGN.md](docs/DELEGATION_DESIGN.md) | 作業の委任の設計（Phase 1〜3 実装済み、未リリース） |
 | [docs/RUNTIME_BACKPORTS.md](docs/RUNTIME_BACKPORTS.md) | 上流から取り込んだ修正の記録 |

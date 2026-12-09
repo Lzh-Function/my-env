@@ -4,6 +4,7 @@ session_log.py holding a batch run while delegated work is running (docs/DELEGAT
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,8 @@ class Base(unittest.TestCase):
         self.runtime = self.root / "runtime"
         self.env = dict(os.environ, AGENTRUN_ROLE="delegate", AGENTRUN_DIR=str(self.runtime), HOME=DELEGATE_HOME,
                         AGENTRUN_DELEGATION_ID=DELEGATION, AGENTRUN_AGENT="codex", SLURM_JOB_ID="7")
+        for key in ("PROCWATCH_DIR", "PROCWATCH_NOTIFY_INBOX"):  # the session's own, when it has the extension
+            self.env.pop(key, None)
 
     def run_hook(self, args, payload, **env):
         data = payload if isinstance(payload, str) else json.dumps(payload)
@@ -71,6 +74,14 @@ class GuardTests(Base):
         tool("Read", file_path="/workspace/a.py"),
         tool("write_file", file_path=f"{DELEGATE_HOME}/x"),
         tool("apply_patch", command="*** Begin Patch\n*** Add File: src/x.py\n+a\n*** End Patch"),
+        tool("Bash", command=["bash", "-lc", "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: src/x.py\n+a\n"
+                                             "*** End Patch\nEOF"]),
+        # array literals: the elements are words, not a subshell's commands
+        bash("files=( *.py ); ruff check \"${files[@]}\""), bash("arr=( $(ls) )"), bash("declare -a a=( $(ls) )"),
+        bash("tools=(claude codex)"), bash("arr+=( *.py )"),
+        # bash's arithmetic command: `&` is a bitwise and there
+        bash("(( n & 1 )) && echo odd"), bash("if (( mask & 4 )); then echo set; fi"), bash("(( a & b ))"),
+        tool("Bash", command=["bash", "-lc", "(( n & 1 )) && echo odd"]),
     )
     DENIED = (
         # nested agents and services
@@ -86,10 +97,24 @@ class GuardTests(Base):
         (bash("sleep 100 &"), "background"),
         (bash("python a.py > log 2>&1 & echo started"), "background"),
         (bash("bash -c 'sleep 5 &'"), "background"),
+        (bash("eval 'sleep 600 &'"), "background"),
+        (bash("bash <<< 'sleep 600 &'"), "background"),
+        (bash("bash <<'EOF'\nsleep 600 &\nEOF"), "background"),
+        (bash("sh -s <<'EOF'\npython t.py &\nEOF"), "background"),
+        (bash("source /dev/stdin <<< 'sleep 600 &'"), "background"),
+        (bash("watch -n 1 'sleep 600 &'"), "background"),
+        (bash("bash -c 'eval \"sleep 600 &\"'"), "background"),
+        (bash("coproc sleep 600"), "coproc"),
+        (bash("coproc { sleep 600; }"), "coproc"),
         (bash("nohup python x.py"), "nohup"),
         (bash("env X=1 setsid y"), "setsid"),
         (bash("disown %1"), "disown"),
         (bash("tmux new -d 'x'"), "tmux"),
+        (bash("sh -c '((yes & 1))'"), "background"),  # sh: two subshells, the inner one backgrounds `yes`
+        (tool("Bash", command=["sh", "-c", "((yes & 1))"]), "background"),
+        (bash("((sleep 1) &)"), "background"),
+        (bash("arr=( $(claude -p hi) )"), "claude"),
+        (bash("BASH_ALIASES=([ls]=x)"), "BASH_ALIASES"),
         (bash("screen -dm x"), "screen"),
         (bash("procwatch start train -- python t.py"), "procwatch"),
         (bash("procwatch run -- uv run pytest"), "foreground"),
@@ -102,6 +127,13 @@ class GuardTests(Base):
         (bash("git -c user.name=x push origin HEAD"), "git push"),
         (bash("git checkout main"), "git checkout"),
         (bash("git checkout -b feature"), "git checkout"),
+        # with no path after `--`, git switches, creates or detaches a branch
+        (bash("git checkout main --"), "git checkout"),
+        (bash("git checkout -bnew --"), "git checkout"),
+        (bash("git checkout --detach --"), "git checkout"),
+        (bash("git checkout --orphan=x --"), "git checkout"),
+        (bash("git checkout - --"), "git checkout"),
+        (bash("git checkout --pathspec-from-file=F --"), "git checkout"),
         (bash("git switch -c x"), "git switch"),
         (bash("git stash"), "git stash"),
         (bash("git reset --hard"), "git reset"),
@@ -129,6 +161,9 @@ class GuardTests(Base):
         (tool("write_file", file_path="/home/sandbox/.claude/settings.json"), "own HOME"),
         (tool("apply_patch", command="*** Begin Patch\n*** Update File: /workspace/a.py\n@@\n-a\n+b\n*** End Patch"),
          "/workspace/a.py"),
+        # Codex's apply_patch helper run from the shell: the patch names the files it writes
+        (tool("Bash", command=["bash", "-lc", "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: /workspace/x.py\n"
+                                              "+a\n*** End Patch\nEOF"]), "/workspace/x.py"),
     )
 
     def test_allowed_calls(self):
@@ -394,7 +429,12 @@ class GuardTests(Base):
                     (bash("rm -rf ~/.codex"), ".codex"),
                     (bash("rm -f ~/.codex/*"), ".codex"),
                     (bash("rm -rf ~"), DELEGATE_HOME),
-                    (bash("cd ~/.codex && echo x >> AGENTS.md"), "AGENTS.md")))
+                    (bash("cd ~/.codex && echo x >> AGENTS.md"), "AGENTS.md"),
+                    # a copy into a folder lands as FOLDER/basename(SOURCE)
+                    (bash("cp x/config.toml ~/.codex/"), ".codex/config.toml"),
+                    (bash("cp -t ~/.codex x/config.toml"), ".codex/config.toml"),
+                    (bash("mv x/AGENTS.md ~/.codex/"), ".codex/AGENTS.md"),
+                    (bash("cp tmpl/* ~/.codex/"), ".codex")))
 
     def decisions(self, line):
         """(provider, exit status, reason) for one shell line in the three providers' shapes: Claude Code's
@@ -481,8 +521,14 @@ class GuardTests(Base):
                      "case $x in *.py) echo py;; \"$y\") echo y;; *) echo other;; esac",
                      "\"$HOME/.local/bin/uv\" run pytest", "~/.local/bin/uv run pytest", "\\ls -la",
                      "bash -c 'make -j$(nproc)'", "x=$(git rev-parse HEAD) && echo \"$x\" > rev.txt",
-                     "for f in $(ls *.py); do python \"$f\"; done", "diff <(sort a) <(sort b) > d.txt"),
+                     "for f in $(ls *.py); do python \"$f\"; done", "diff <(sort a) <(sort b) > d.txt",
+                     # `&&`, `||`, `|`, `(` and `)` inside [[ ]] belong to the test
+                     "[[ \"$x\" == a && \"$y\" == b ]] && echo both",
+                     "[[ -z \"$CUDA_VISIBLE_DEVICES\" || \"$CUDA_VISIBLE_DEVICES\" == \"\" ]] && echo cpu",
+                     "if [[ \"$f\" == *.py || \"$f\" == *.pyi ]]; then echo py; fi", "[[ $(nproc) -gt 4 && $x == 1 ]]",
+                     "[[ $x =~ ^(a|b)$ ]] && echo match", "[[ $name =~ ^test_(.*)\\.py$ ]]"),
             denied=(("c=cd; $c /runs/artifacts && touch x", "literal"),
+                    ("[[ $x == 1 ]] && $y", "literal"),
                     ("c=cd; ${c} /runs/artifacts && touch x", "literal"),
                     ("{cd,/runs/artifacts}; touch x", "literal"),
                     ("cd${IFS}/runs/artifacts; touch x", "literal"),
@@ -696,6 +742,435 @@ class GuardTests(Base):
         self.assertEqual(result.returncode, 2)
         self.assertIn("/workspace/a.py", json.loads(result.stdout)["reason"])
 
+    def test_the_session_store_is_not_written(self):
+        # The delegations' persistent copies (state.json and threads.jsonl, which continue_from and answers for
+        # earlier runs read) and the CLIs' conversations; the CLI writes those itself, never through a tool call.
+        store = "/reviewer-sessions"
+        self.assert_shapes(
+            allowed=(f"cat {store}/delegates/threads.jsonl", f"ls {store}/delegates/{DELEGATION}"),
+            denied=((f"echo x >> {store}/delegates/threads.jsonl", f"{store}/delegates/threads.jsonl"),
+                    (f"cp forged.json {store}/delegates/{DELEGATION}/state.json", "state.json"),
+                    (f"rm -rf {store}/delegate-codex/.codex/sessions", store),
+                    ("rm -rf /rev*", store), (f"cd {store} && touch delegates/x", store),
+                    (f"find . -exec cp x {store}/delegates/y \\;", store)))
+        self.assert_calls(
+            allowed=(tool("Read", file_path=f"{store}/delegates/{DELEGATION}/state.json"),),
+            denied=((tool("Write", file_path=f"{store}/delegates/{DELEGATION}/result.md"), store),
+                    (tool("apply_patch", command=f"*** Begin Patch\n*** Add File: {store}/delegates/x\n+a\n"
+                                                 "*** End Patch"), store)))
+        # The delegate's HOME holds its conversations through links into the store: writes there are refused.
+        home = self.root / "home"
+        (home / ".codex").mkdir(parents=True)
+        (home / ".codex/sessions").symlink_to(f"{store}/delegate-codex/.codex/sessions")
+        result = self.guard(bash("echo {} > ~/.codex/sessions/rollout.jsonl"), HOME=str(home))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"{store}/delegate-codex/.codex/sessions/rollout.jsonl", json.loads(result.stdout)["reason"])
+
+    def test_the_delegates_own_tool_written_store_folders_are_writable(self):
+        # agy writes its per-conversation artifacts into brain/<id>/ with its file tools; the HOME links brain into
+        # the store. Only those (and Claude Code's plans) are writable there; agy's own records are not.
+        store = "/reviewer-sessions"
+        home = self.root / "home"
+        (home / ".gemini/antigravity-cli").mkdir(parents=True)
+        (home / ".gemini/antigravity-cli/brain").symlink_to(
+            f"{store}/delegate-antigravity/.gemini/antigravity-cli/brain")
+        brain = home / ".gemini/antigravity-cli/brain/abc"
+        quoted = shlex.quote(str(brain))
+        env = dict(HOME=str(home), AGENTRUN_AGENT="antigravity")
+        allowed = (tool("Write", file_path=f"{brain}/task.md"), bash(f"echo x > {quoted}/walkthrough.md"),
+                   bash(f"rm {quoted}/task.md"))
+        denied = ((tool("Write", file_path=f"{brain}/.system_generated/logs/transcript.jsonl"), ".system_generated"),
+                  (bash(f"rm -rf {quoted}"), "Removing"), (bash(f"rm -f {quoted}/*"), "Removing"),
+                  (bash(f"find {quoted} -delete"), store),
+                  (tool("Write", file_path=f"{store}/delegates/threads.jsonl"), f"{store}/delegates"),
+                  (tool("Write", file_path=f"{store}/delegate-codex/.gemini/antigravity-cli/brain/x.md"), store),
+                  (tool("Write", file_path=f"{store}/delegate-antigravity/.gemini/antigravity-cli/cache/x"), store))
+        for payload in allowed:
+            with self.subTest(payload=payload):
+                result = self.guard(payload, **env)
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        for payload, words in denied:
+            with self.subTest(payload=payload):
+                result = self.guard(payload, **env)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(words, json.loads(result.stdout)["reason"])
+        # Another agent's delegate gets nothing of it.
+        result = self.guard(tool("Write", file_path=f"{brain}/task.md"), HOME=str(home), AGENTRUN_AGENT="codex")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+    def test_the_delegations_identity_stays_in_every_environment(self):
+        # The service finds the delegation's leftover processes by AGENTRUN_DELEGATION_ID in /proc/<pid>/environ.
+        self.assert_shapes(
+            allowed=("env -u TMPVAR make", "exec make", "exec -a name make", "exec -a -c make",
+                     "env -S 'make -j2' all", "env -S'-v' make", "unset TMPVAR; make"),
+            denied=(("env -u AGENTRUN_DELEGATION_ID make", "AGENTRUN_DELEGATION_ID"),
+                    ("env --unset=AGENTRUN_DELEGATION_ID make", "AGENTRUN_DELEGATION_ID"),
+                    ("unset AGENTRUN_DELEGATION_ID; make", "AGENTRUN_DELEGATION_ID"),
+                    ("unset -v AGENTRUN_DELEGATION_ID", "AGENTRUN_DELEGATION_ID"),
+                    ("export -n AGENTRUN_DELEGATION_ID; make", "AGENTRUN_DELEGATION_ID"),
+                    ("AGENTRUN_DELEGATION_ID= make", "AGENTRUN_DELEGATION_ID"),
+                    ("env AGENTRUN_DELEGATION_ID= make", "AGENTRUN_DELEGATION_ID"),
+                    ("env -i make", "empty environment"), ("env --ignore-environment make", "empty environment"),
+                    ("env -vi make", "empty environment"), ("nice env -i make", "empty environment"),
+                    ("exec -c make", "empty environment"), ("exec -lc make", "empty environment"),
+                    ("exec -a name -c make", "empty environment"),
+                    ("find . -exec env -i rm {} \\;", "empty environment"),
+                    # env -S splits its string into words that stand where it was: options in it are env's.
+                    ("env -S'-i make'", "empty environment"), ("env -vS '-i make'", "empty environment"),
+                    ("env --split-string='-u AGENTRUN_DELEGATION_ID make'", "AGENTRUN_DELEGATION_ID"),
+                    ("env -S '' -u AGENTRUN_DELEGATION_ID make", "AGENTRUN_DELEGATION_ID"),
+                    ("env -S'AGENTRUN_DELEGATION_ID= make'", "AGENTRUN_DELEGATION_ID"),
+                    ("env -S \"open 'quote\"", "cannot be split"),
+                    # env reads `\_` as a separator, which shlex does not: such escapes are refused.
+                    ("env -S'git\\_commit\\_-m\\_x'", "backslash"), ("env -S'touch\\_/workspace/x'", "backslash")))
+
+    def test_git_aliases_are_refused(self):
+        # An alias hides which git command runs: only git's own commands (and git-* programs) are allowed.
+        self.assert_shapes(
+            allowed=("git status", "git -c core.quotepath=off diff", "git --no-pager log -1"),
+            denied=(("git -c alias.c=commit c -m x", "not a git command"),
+                    ("git --config-env=alias.p=X p", "not a git command"),
+                    ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.a GIT_CONFIG_VALUE_0=add git a -A",
+                     "not a git command")))
+
+    def test_uv_run_is_seen_through(self):
+        # `uv run CMD` / `uvx CMD` run CMD: it is checked as any command, and --directory / --project as a cd.
+        self.assert_shapes(
+            allowed=("uv run pytest -q", "uv run --with x python a.py", "uv run -m pytest", "uv sync",
+                     "uv run --directory sub make", "uvx ruff check .", "uv run -w pkg python x.py",
+                     # the values of options that only name what uv (or xargs) reads are not writes
+                     "uv run --with-requirements /workspace/requirements.txt python x.py",
+                     "uv run --with /home/sandbox/wheels/x.whl python x.py",
+                     "uv run --python /workspace/.venv/bin/python pytest", "xargs -a /workspace/list.txt echo"),
+            denied=(("uv run git commit -m x", "git commit"), ("uv run claude -p hi", "claude"),
+                    ("uvx rm -rf /workspace/x", "/workspace/x"), ("uv run nohup sleep 9", "nohup"),
+                    ("uv tool run --from x rm -rf /runs/live", "/runs/live"),
+                    ("uv run --directory /workspace make", "/workspace"),
+                    ("uv run --cache-dir /workspace/c pytest", "/workspace/c"),
+                    # options that take a value hide nothing (-w is --with; uvx's -c / --torch-backend)
+                    ("uv run -w x git push", "git push"), ("uv run --no-extra gpu git push", "git push"),
+                    ("uvx --torch-backend cpu git push", "git push"), ("uvx -c c.txt git push", "git push"),
+                    ("uv run --upgrade-group dev claude -p hi", "claude"),
+                    ("uv run --directory /tmp rm -rf agentrun-delegate", "/tmp/agentrun-delegate"),
+                    ("uv run --project=/tmp rm -rf agentrun-delegate", "/tmp/agentrun-delegate")))
+
+    def test_find_exec_commands_keep_their_globs(self):
+        # A glob in the command of -exec / -execdir is checked as one the shell expands, not as a literal name.
+        self.assert_shapes(
+            allowed=("find . -name '*.o' -exec rm -f {} +", "find . -exec rm -rf /tmp/mine* \\;"),
+            denied=(("find . -exec rm -rf /tm* \\;", "/tmp/agentrun-delegate"),
+                    ("find . -execdir rm -rf /w* \\;", "/workspace"),
+                    ("find . -exec rm -rf /run? \\;", "/runs")))
+
+    def test_here_document_bodies_run_their_substitutions(self):
+        # With an unquoted delimiter bash runs the $( ) and `...` of the body, whatever command reads it.
+        self.assert_shapes(
+            allowed=("cat > a.txt <<EOF\ndate: $(date) `whoami` $((1 + 2)) \\$(git push)\nEOF",
+                     "cat > a.txt <<'EOF'\n$(git commit -am x)\nEOF", "cat > a.txt <<\"EOF\"\n`claude -p hi`\nEOF",
+                     "cat > a.txt <<\\EOF\n$(sleep 600 &)\nEOF"),
+            denied=(("cat > a.txt <<EOF\n$(git commit -am x)\nEOF", "git commit"),
+                    ("cat <<EOF\n$(touch /workspace/a)\nEOF", "/workspace/a"),
+                    ("cat <<EOF\n`claude -p hi`\nEOF", "claude"),
+                    ("cat <<EOF\n'$(git push)' ${x:-$(git push)}\nEOF", "git push"),
+                    ("cat <<-EOF\n\t$(sleep 600 &)\n\tEOF", "background")))
+
+    def test_in_place_editors_and_output_options_are_writes(self):
+        self.assert_calls(
+            allowed=(bash("perl -ne 'print' /workspace/a"), bash("perl -le 'print 1' /workspace/a"),
+                     bash("perl -pi -e s/a/b/ src/a.py"), bash("sort -o out.txt /workspace/a"),
+                     bash("tar -xf /workspace/x.tar"), bash("tar -czf out.tgz /workspace/src"),
+                     bash("tar tf /workspace/x.tar"), bash("curl -sSL -o out.html https://example.org"),
+                     bash("awk '{print}' /workspace/a"), bash("gawk -f p.awk /workspace/a"),
+                     bash("uniq -c /workspace/a out.txt"), bash("split -l 10 /workspace/a part_")),
+            denied=tuple((bash(line), "/workspace/a") for line in (
+                "perl -pi -e s/a/b/ /workspace/a", "perl -i.bak -pe s/a/b/ /workspace/a",
+                "perl -pie s/a/b/ /workspace/a", "sort -o /workspace/a a", "sort -uo/workspace/a a",
+                "sort a --output=/workspace/a", "tar -cf /workspace/a src", "tar czf /workspace/a src",
+                "tar -rf /workspace/a x", "zip -r /workspace/a src", "curl -o /workspace/a URL",
+                "curl -sSLo /workspace/a URL", "wget -O /workspace/a URL", "wget -P /workspace/a URL",
+                "awk -i inplace '{print}' /workspace/a", "gawk -iinplace -f p.awk /workspace/a",
+                "uniq a /workspace/a", "split a /workspace/a")))
+
+
+def here(command, **extra):
+    """A shell call of an in_place delegate, which runs in /workspace."""
+    return dict(bash(command, **extra), cwd="/workspace")
+
+
+class InPlaceGuardTests(Base):
+    """An in_place delegation (AGENTRUN_DELEGATE_WORKDIR=/workspace) works in /workspace itself, but not in Git's
+    data, agentrun's files or the agent CLIs' settings and instructions, and does not stage or fetch."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["AGENTRUN_DELEGATE_WORKDIR"] = "/workspace"
+
+    assert_calls = GuardTests.assert_calls
+
+    def test_writes_in_the_workspace_are_allowed(self):
+        self.assert_calls(
+            allowed=(here("echo x > out.txt && sed -i s/a/b/ src/x.py"), here("cd src && make && cd .."),
+                     here("rm -rf build && mkdir -p build/sub"), here("git status && git diff && git log -1"),
+                     here("git -C /workspace diff --stat"), here("git checkout -- a.py && git restore b.py"),
+                     here("git stash list"), here("mv old.py new.py"), here("cd /workspace/src && make"),
+                     here("cp /tmp/x.csv data/"), dict(here("make"), cwd="/workspace/sub"),
+                     here("ln -s data/train.csv train.csv"), here(f"true {CANARY}"),
+                     dict(tool("Write", file_path="/workspace/src/a.py", content="x"), cwd="/workspace"),
+                     dict(tool("Edit", file_path="src/a.py", old_string="a", new_string="b"), cwd="/workspace"),
+                     dict(tool("apply_patch", command="*** Begin Patch\n*** Update File: /workspace/a.py\n@@\n-a\n+b\n"
+                                                      "*** End Patch"), cwd="/workspace"),
+                     dict(tool("Write", file_path=f"{SCRATCH}/notes.md"), cwd="/workspace")),
+            denied=())
+
+    def test_git_data_agentrun_files_and_agent_settings_are_protected(self):
+        self.assert_calls(
+            allowed=(),
+            denied=((here("echo x > .git/HEAD"), ".git is Git's data"),
+                    (dict(tool("Write", file_path="/workspace/.git/config"), cwd="/workspace"), ".git"),
+                    (here("rm -rf .git"), ".git"),
+                    (here("rm -rf sub/.git"), ".git"),
+                    (here("rm -rf /workspace"), "it may reach /workspace"),
+                    (here("touch .agentrun.lock"), ".agentrun.lock"),
+                    (here("echo x > .agent-runs/r/live/status.json"), ".agent-runs"),
+                    (dict(tool("Write", file_path="/workspace/.claude/settings.json"), cwd="/workspace"), ".claude"),
+                    (dict(tool("Edit", file_path="docs/CLAUDE.md"), cwd="/workspace"), "CLAUDE.md"),
+                    (here("echo rule >> AGENTS.md"), "AGENTS.md"),
+                    (here("cp x sub/AGENTS.override.md"), "AGENTS.override.md"),
+                    (here("sed -i s/a/b/ GEMINI.md"), "GEMINI.md"),
+                    (here("mv .mcp.json mcp.json"), ".mcp.json"),
+                    (here("touch .envrc"), ".envrc"),
+                    (here("mkdir -p .codex && echo x > .codex/config.toml"), ".codex"),
+                    (here("echo x > .gemini/settings.json"), ".gemini"),
+                    (dict(tool("apply_patch", command="*** Begin Patch\n*** Add File: CLAUDE.local.md\n+x\n"
+                                                      "*** End Patch"), cwd="/workspace"), "CLAUDE.local.md"),
+                    (here("cd .git && echo x > HEAD"), ".git"),
+                    (dict(here("ls"), cwd="/workspace/.git"), "stay in /workspace (the directory you started in)"),
+                    (here("git --git-dir /workspace/.git log"), "run git in /workspace itself"),
+                    (here("GIT_INDEX_FILE=/workspace/.git/x git status"), "/workspace/.git/x"),
+                    # Codex's repository skills, Antigravity's workspace rules
+                    (here("mkdir -p .agents/skills/x && echo x > .agents/skills/x/SKILL.md"), ".agents"),
+                    (dict(tool("Write", file_path="/workspace/.agents/skills/x/SKILL.md"), cwd="/workspace"),
+                     ".agents"),
+                    (here("echo x > sub/.agent/rules/r.md"), ".agent"),
+                    # a copy into a folder lands as FOLDER/basename(SOURCE)
+                    (here("cp templates/CLAUDE.md ."), "CLAUDE.md"),
+                    (here("cp -t . t/AGENTS.md"), "AGENTS.md"),
+                    (here("install -m644 tmpl/GEMINI.md docs/"), "GEMINI.md"),
+                    (here("cp -r tmpl/.claude ."), ".claude"),
+                    (dict(tool("Bash", command=["bash", "-lc", "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: "
+                                                               "CLAUDE.md\n+a\n*** End Patch\nEOF"]),
+                          cwd="/workspace"), "CLAUDE.md"),
+                    (here("sort -o .envrc a"), ".envrc"),
+                    # restoring a protected file brings back an older version of it
+                    (here("git checkout -- CLAUDE.md"), "CLAUDE.md"),
+                    (here("git restore AGENTS.md"), "AGENTS.md"),
+                    (here("git restore --source=HEAD~5 .claude/settings.json"), ".claude"),
+                    (here("git restore -s HEAD~5 .claude/settings.json"), ".claude"),
+                    (here("cd sub && git restore CLAUDE.md"), "CLAUDE.md"),
+                    (here("git restore 'CLAUDE*'"), "pathspec glob"),
+                    (here("git restore :/CLAUDE.md"), "pathspec glob"),
+                    (here("git restore --pathspec-from-file=list"), "pathspec-from-file"),
+                    (here("git restore ."), "it may reach /workspace")))
+
+    def test_a_glob_is_refused_when_it_may_reach_a_protected_name_that_is_there(self):
+        # A glob expands only to what exists: with no protected name at the top of /workspace, a bulk edit passes.
+        workspace = (self.root / "workspace").resolve()
+        workspace.mkdir()
+        (workspace / "README.md").write_text("x")
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import delegate_guard as guard; "
+                "guard.WORKSPACE = sys.argv[2]; raise SystemExit(guard.main())")
+
+        def guard(command):  # the guard with /workspace at the test's folder
+            result = self.run_hook(["-B", "-c", code, HOOKS, workspace], dict(bash(command), cwd=str(workspace)),
+                                   AGENTRUN_DELEGATE_WORKDIR=str(workspace))
+            return result.returncode, json.loads(result.stdout)["reason"] if result.stdout else result.stderr
+
+        allowed = ("sed -i 's/x/y/' *.md", "mv *.md docs/", "chmod 644 *", "rm -rf ./*")
+        for command in allowed:
+            with self.subTest(command=command):
+                self.assertEqual(guard(command), (0, ""))
+        (workspace / "AGENTS.md").write_text("x")
+        (workspace / ".git").mkdir()
+        for command in allowed:
+            with self.subTest(command=command):
+                code_, reason = guard(command)
+                self.assertEqual(code_, 2, reason)
+                self.assertIn("it may reach", reason)
+        self.assertIn(f"it may reach {workspace}/AGENTS.md", guard("perl -pi -e s/a/b/g *.md")[1])
+
+    def test_staging_and_fetching_are_refused(self):
+        self.assert_calls(
+            allowed=(here("git apply fix.patch"), here("git restore a.py"), here("git branch"), here("git branch -a"),
+                     here("git branch --show-current"), here("git branch -vv --sort=-committerdate"),
+                     here("git reflog"), here("git reflog show -n 5"), here("git checkout -- a.py"),
+                     here("git checkout -f -- a.py"), here("git apply -C3 fix.patch"), here("git apply -p1 fix.patch"),
+                     here("git restore -s HEAD~1 src/a.py"), here("git reflog -n 5"), here("git reflog -10"),
+                     here("git reflog --date=iso"), here("git branch -avv"), here("git branch --no-color --no-column")),
+            denied=tuple((here(command), "in an in_place delegation") for command in (
+                "git add -A", "git stage -A", "git rm a.py", "git mv a.py b.py", "git update-index --refresh",
+                "git read-tree HEAD", "git fetch origin", "git gc", "git apply --index fix.patch",
+                "git apply --cached fix.patch", "git apply -3 fix.patch", "git restore --staged a.py",
+                "git restore -SW a.py", "git -c x=y add a.py",
+                # git's abbreviated long options, short clusters and apply -N (it writes the index too)
+                "git apply --cach fix.patch", "git apply --ind fix.patch", "git apply --3w fix.patch",
+                "git apply -v3 fix.patch", "git apply -N fix.patch", "git apply --intent-to-add fix.patch",
+                "git restore --stag a.py", "git branch -dv x",
+                # refs, the index, the reflog and .git/config through other commands
+                "git branch -D x", "git branch -f main HEAD~3", "git branch -m main old", "git branch new",
+                "git branch --set-upstream-to=origin/main", "git checkout HEAD~3 -- .", "git checkout HEAD -- a.py",
+                "git sparse-checkout set src", "git submodule update --init",
+                "git reflog expire --expire=now --all", "git reflog delete HEAD@{1}", "git maintenance register",
+                "git commit-graph write", "git rerere", "git hash-object -w a.py", "git write-tree",
+                "git commit-tree HEAD^{tree} -m x", "git checkout-index -a", "git bisect start")) + tuple(
+                # with no path after `--`, git creates, switches or detaches the branch of /workspace
+                (here(command), "git checkout") for command in (
+                    "git checkout -b x --", "git checkout -bnew --", "git checkout -Bnew --", "git checkout -fbnew --",
+                    "git checkout --detach --", "git checkout --orphan=x --", "git checkout - --",
+                    "git checkout --pathspec-from-file=F --")))
+
+    def test_the_rest_of_the_rules_still_hold_in_place(self):
+        self.assert_calls(
+            allowed=(),
+            denied=((here("echo x >> /runs/live/session_log.md"), "/runs/live/session_log.md"),
+                    (dict(tool("Write", file_path=f"{WORK}/a.py"), cwd="/workspace"), WORK),  # no work copy here
+                    (here(f"cd {WORK}"), WORK),
+                    (here("cd .. && ls"), ("`cd ..` is not allowed: / is outside the folders you may work in. Change "
+                                           "directory only within /workspace, your scratch folder")),
+                    (here("git commit -am x"), "git commit"),
+                    (here("git push"), "git push"),
+                    (here("sleep 100 &"), "background"),
+                    (here("claude -p hi"), "claude"),
+                    (here("touch /home/sandbox/.bashrc2"), "own HOME"),
+                    (here("cat /proc/1/environ"), "environ")))
+
+    def test_a_find_with_actions_starts_below_the_workspace(self):
+        # From /workspace a find action can reach .git and the agents' files: refused, with a way forward.
+        self.assert_calls(
+            allowed=(here("find src -name '*.pyc' -delete"), here("find . -name '*.py' -print"),
+                     here("find src -name '*.py' -exec grep -l foo {} +")),
+            denied=((here("find . -name '*.pyc' -delete"), "Start the find from a subfolder"),
+                    (here("find /workspace -name '*.py' -exec grep -l foo {} +"), "Start the find from a subfolder"),
+                    (here("find .git -delete"), ".git")))
+
+    def test_git_aliases_and_uv_run_hide_no_command(self):
+        self.assert_calls(
+            allowed=(here("git -c core.quotepath=off diff"), here("uv run pytest -q"),
+                     here("uv run --with x python a.py")),
+            denied=((here("git -c alias.c=commit c -m x"), "not a git command"),
+                    (here("git -c alias.a=add a -A"), "not a git command"),
+                    (here("git --config-env=alias.p=X p"), "not a git command"),
+                    (here("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.a GIT_CONFIG_VALUE_0=add git a -A"),
+                     "not a git command"),
+                    (here("uv run git add -A"), "in an in_place delegation"),
+                    (here("uv run -w x git add -A"), "in an in_place delegation"),
+                    (here("uv run -w x cp a.txt CLAUDE.md"), "CLAUDE.md"),
+                    (here("uv run --no-extra x git fetch"), "in an in_place delegation"),
+                    (here("uv run cp x.md CLAUDE.md"), "CLAUDE.md"),
+                    (here("uvx --from x git commit -m y"), "git commit")))
+
+    def test_the_work_directory_must_be_the_workspace_or_the_delegations_own_copy(self):
+        payload = here("ls")
+        for value in ("/workspace/sub", "/workspace/", "/runs/delegations/d-20261208-101500-ffffff/work", "work",
+                      "/runs/live"):
+            with self.subTest(value=value):
+                result = self.guard(payload, AGENTRUN_DELEGATE_WORKDIR=value)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("AGENTRUN_DELEGATE_WORKDIR", json.loads(result.stdout)["reason"])
+        # Its own work copy, or unset (a service from before the variable): the isolated rules.
+        for value in (WORK, ""):
+            with self.subTest(value=value):
+                result = self.guard(tool("Write", file_path="/workspace/a.py"), AGENTRUN_DELEGATE_WORKDIR=value)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("/workspace is the original repository", json.loads(result.stdout)["reason"])
+                result = self.guard(tool("Write", file_path=f"{WORK}/a.py"), AGENTRUN_DELEGATE_WORKDIR=value)
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+
+
+PROCESSES = f"/runs/delegations/{DELEGATION}/runtime/processes"
+
+
+class ProcwatchGuardTests(Base):
+    """With the procwatch extension the service gives a delegate PROCWATCH_DIR=$AGENTRUN_DIR/processes; the guard then
+    allows procwatch's run, start, wait, status, tail, list and stop there, and checks the command they run."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["PROCWATCH_DIR"] = PROCESSES
+
+    assert_calls = GuardTests.assert_calls
+    decisions = GuardTests.decisions
+    assert_shapes = GuardTests.assert_shapes
+
+    def test_procwatch_with_the_delegations_own_records_folder(self):
+        self.assert_shapes(
+            allowed=("procwatch run -- uv run pytest -q", "procwatch run --name eval --detach-after 60 -- python e.py",
+                     "procwatch start train -- python train.py --epochs 3",
+                     "procwatch start train --log logs/train.log -- python t.py",
+                     "procwatch start train --log=logs/train.log -- python t.py",
+                     "procwatch run -- bash -c 'cd sub && make > build.log 2>&1'",
+                     "procwatch wait train --timeout 540", "procwatch wait", "procwatch status train",
+                     "procwatch tail train -n 50", "procwatch tail train -n50", "procwatch tail train --lines=5",
+                     "procwatch list --running", "procwatch stop train --grace 5 --signal INT", "procwatch run --help",
+                     "cd sub && procwatch run -- make", "timeout 600 procwatch wait a b",
+                     "/opt/agentrun-extensions/agent-procwatch/bin/procwatch list",
+                     f"true {CANARY}; procwatch run -- pytest"),
+            denied=(("procwatch run -- touch /workspace/a", "/workspace/a"),
+                    ("procwatch start x --log /workspace/x.log -- python t.py", "/workspace/x.log"),
+                    ("procwatch start x --log=/runs/live/x.log -- python t.py", "/runs/live/x.log"),
+                    ("procwatch start x --log ../runtime/canary/x -- python t.py", "/runs/delegations"),
+                    ("uv run procwatch run --log /workspace/a -- true", "/workspace/a"),
+                    ("procwatch start x --lo /tmp/x -- python t.py", "in full"),
+                    ("procwatch --dir /tmp/elsewhere list", "procwatch --dir"),
+                    ("procwatch list --dir=/tmp/elsewhere", "--dir"),
+                    ("procwatch hook stop", "procwatch hook"), ("procwatch _supervise x", "procwatch _supervise"),
+                    ("procwatch prompt", "procwatch prompt"), ("procwatch list --running=1", "takes no value"),
+                    ("procwatch status x -- ls", "runs no command"),
+                    ("procwatch run -- claude -p hi", "claude"),
+                    ("procwatch start x -- agent-delegate start", "agent-delegate"),
+                    ("procwatch run -- git commit -am x", "git commit"),
+                    ("procwatch run -- bash -c 'sleep 600 &'", "background"),
+                    ("procwatch run -- bash -c 'eval \"sleep 600 &\"'", "background"),
+                    ("procwatch run -- nohup python x.py", "nohup"),
+                    ("procwatch run -- setsid python x.py", "setsid"),
+                    ("procwatch run -- rm -rf /tm*", "it may reach /tmp/agentrun-delegate"),
+                    ("procwatch run -- python \"$(echo x).py\"", "built while the line runs"),
+                    ("procwatch start x -- procwatch run -- touch /runs/live/y", "/runs/live/y"),
+                    ("cd /tmp && procwatch run -- rm -rf agentrun-delegate", "/tmp/agentrun-delegate"),
+                    ("procwatch run -- sleep 9 &", "background"),
+                    ("PROCWATCH_DIR=/tmp/x procwatch list", "PROCWATCH_DIR"),
+                    ("export PROCWATCH_DIR=/runs/live/processes; procwatch list", "PROCWATCH_DIR"),
+                    ("env -u PROCWATCH_DIR procwatch list", "PROCWATCH_DIR"),
+                    ("PROCWATCH_NOTIFY_INBOX=/runs/live/inbox procwatch start x -- make", "PROCWATCH_NOTIFY_INBOX"),
+                    ("env -u AGENTRUN_DELEGATION_ID procwatch start x -- sleep 600", "AGENTRUN_DELEGATION_ID"),
+                    ("AGENTRUN_DELEGATION_ID= procwatch start x -- sleep 600", "AGENTRUN_DELEGATION_ID"),
+                    ("procwatch run -- env -u AGENTRUN_DELEGATION_ID sleep 600", "AGENTRUN_DELEGATION_ID"),
+                    ("unset AGENTRUN_DELEGATION_ID; procwatch start x -- sleep 600", "AGENTRUN_DELEGATION_ID")))
+        self.assert_calls(allowed=(),
+                          denied=((bash("procwatch start x -- sleep 600", run_in_background=True), "Background"),))
+
+    def test_procwatch_is_refused_without_a_records_folder_of_the_delegations_own(self):
+        line = "procwatch run -- uv run pytest -q"
+        for env in ({"PROCWATCH_DIR": ""}, {"PROCWATCH_DIR": "/runs/live/processes"},
+                    {"PROCWATCH_DIR": "/runs/delegations/d-20261208-101500-ffffff/runtime/processes"},
+                    {"PROCWATCH_DIR": PROCESSES + "/"}, {"AGENTRUN_DELEGATION_ID": ""}):
+            with self.subTest(env=env):
+                result = self.guard(dict(bash(line), cwd="/tmp"), **env)  # /tmp: without an ID there is no copy
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("`procwatch` is not available", json.loads(result.stdout)["reason"])
+        # The variables stay protected without the extension too.
+        del self.env["PROCWATCH_DIR"]
+        self.assert_calls(allowed=(bash("echo $PROCWATCH_DIR $AGENTRUN_DELEGATION_ID"),),
+                          denied=((bash("export AGENTRUN_DELEGATION_ID=x"), "AGENTRUN_DELEGATION_ID"),
+                                  (bash("env -u AGENTRUN_DELEGATION_ID python x.py"), "AGENTRUN_DELEGATION_ID")))
+
+    def test_procwatch_in_place_runs_its_command_under_the_in_place_rules(self):
+        self.env["AGENTRUN_DELEGATE_WORKDIR"] = "/workspace"
+        self.assert_calls(
+            allowed=(here("procwatch run -- make -C src"), here("procwatch start t --log logs/t.log -- python t.py")),
+            denied=((here("procwatch run -- git add -A"), "in an in_place delegation"),
+                    (here("procwatch run -- touch .git/HEAD"), ".git"),
+                    (here("procwatch start t --log AGENTS.md -- python t.py"), "AGENTS.md")))
+
 
 class WorkerHookTests(Base):
     """worker_hook.py runs only the guards for a delegate; the recorders and the session log stay inert."""
@@ -836,6 +1311,7 @@ class InboxKindTests(unittest.TestCase):
         for heading in inbox.HEADINGS.values():
             self.assertIn(f"`［{heading} …］`", section)
         self.assertIn("agent-delegate result ID", section)
+        self.assertIn(f"`{inbox.DELEGATION_NOTE_MARK}`", section)
 
     def test_interactive_or_batch(self):
         import history_index

@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,37 @@ CANARY = re.compile(r"^agentrun-guard-canary-[0-9a-f]{8,64}$")
 # Job context a delegate's commands need (Slurm allocation, GPUs, time zone, uv cache); never sockets.
 DELEGATE_ENV = ("TZ", "AGENTRUN_TIMEZONE", "AGENTRUN_SHARED_JOB", "CUDA_VISIBLE_DEVICES",
                 "NVIDIA_VISIBLE_DEVICES", "UV_CACHE_DIR")
+# What a delegate started with gpu=false sees instead: no CUDA device, and no device for the NVIDIA runtime.
+NO_GPU_ENV = {"CUDA_VISIBLE_DEVICES": "", "NVIDIA_VISIBLE_DEVICES": "void"}
+# A delegate CLI process runs at least this nice and this oom_score_adj (raised only, never lowered), so that
+# the session's own processes keep the CPU and the OOM killer takes the delegate first (see confine).
+DELEGATE_NICE = 10
+DELEGATE_OOM_SCORE_ADJ = 500
+PR_SET_PDEATHSIG = 1  # prctl option (linux/prctl.h)
+# The procwatch extension's commands, where agentrun mounts the extension (extensions.MOUNT) when a session has
+# it. A delegate then gets procwatch with a records folder of its own (Delegate._extra_env, procwatch_bin).
+PROCWATCH_BIN = "/opt/agentrun-extensions/agent-procwatch/bin"
+# The folder a delegate's turn works in (its work copy, or /workspace for an in_place delegation), for the
+# guard hook (delegate_guard.py), which allows writes there.
+DELEGATE_WORKDIR = "AGENTRUN_DELEGATE_WORKDIR"
+# A Codex delegate's workspace-write sandbox (Delegate.probe_sandbox): the bubblewrap that Codex's Linux sandbox
+# needs, and the marker its self-test prints once it could write inside its writable roots and not outside them.
+BWRAP = "/usr/bin/bwrap"
+SANDBOX_OK = "AGENTRUN_DELEGATE_SANDBOX_OK"
+SANDBOX_TEST = (
+    "import errno, pathlib, sys\n"
+    "inside, extra, outside, token = sys.argv[1:5]\n"
+    "for root in (inside, extra):\n"
+    "    (pathlib.Path(root) / token).write_text('inside')\n"
+    "try:\n"
+    "    (pathlib.Path(outside) / token).write_text('escaped')\n"
+    "except OSError as error:\n"
+    "    if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):\n"
+    "        raise\n"
+    "else:\n"
+    "    raise SystemExit('The sandbox allowed a write outside its writable roots')\n"
+    "print('" + SANDBOX_OK + "')\n"
+)
 BASE_ENV = {
     "PATH",
     "LANG",
@@ -183,6 +215,13 @@ def cleanup_recorded_processes(root):
             pass
 
 
+def procwatch_bin():
+    """PROCWATCH_BIN when the procwatch extension is mounted in this container (its procwatch is an executable
+    file), else None."""
+    program = os.path.join(PROCWATCH_BIN, "procwatch")
+    return PROCWATCH_BIN if os.path.isfile(program) and os.access(program, os.X_OK) else None
+
+
 def environment(home, runtime, provider, role):
     env = {k: v for k, v in os.environ.items() if k in BASE_ENV}
     for key in tuple(env):
@@ -315,6 +354,82 @@ def parse_models(provider, output):
     return models
 
 
+CLAUDE_PROJECT_LIMIT = 200  # longer project folder names Claude Code shortens with a hash: not supported here
+
+
+def claude_project(directory):
+    """The folder (under ~/.claude/projects) where Claude Code keeps the conversations started in directory: its
+    path with every character other than an ASCII letter or digit replaced by '-'."""
+    name = re.sub(r"[^A-Za-z0-9]", "-", str(directory))
+    if len(name) > CLAUDE_PROJECT_LIMIT:
+        raise ValueError("Claude Code names the conversation folder of a working directory this long otherwise: "
+                         + str(directory))
+    return name
+
+
+CLAUDE_PROJECT = re.compile(r"[A-Za-z0-9-]{1," + str(CLAUDE_PROJECT_LIMIT) + "}")  # a claude_project() name
+
+
+def carry_claude_conversation(projects, session_id, source, directory):
+    """Make the Claude Code conversation session_id, as kept in the project folder `source` (claude_project of
+    the working directory of the delegation it continues), resumable (--resume) from directory. Claude Code
+    looks for a conversation only in the project folder of its working directory, so the transcript
+    projects/<source>/<session_id>.jsonl is copied there, replacing a stale copy another delegation left
+    there; nothing is copied when source is that folder. No link is followed, at projects or below it.
+    Returns source when it copied (None when nothing was copied); ValueError when that transcript is missing."""
+    if not IDENT.fullmatch(session_id):
+        raise ValueError("Invalid native session ID")
+    if not isinstance(source, str) or not CLAUDE_PROJECT.fullmatch(source):
+        raise ValueError("Invalid Claude Code project folder: " + repr(source))
+    name, target = session_id + ".jsonl", claude_project(directory)
+    if source == target:
+        return None  # already resumable from directory
+    missing = ValueError("No Claude Code conversation " + session_id + " is kept in " + str(Path(projects) / source))
+    folder_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root = os.open(str(projects), folder_flags)
+    except FileNotFoundError:
+        raise missing from None
+    try:
+        try:
+            source_folder = os.open(source, folder_flags, dir_fd=root)
+        except (FileNotFoundError, NotADirectoryError):
+            raise missing from None
+        try:
+            source_file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=source_folder)
+        except FileNotFoundError:
+            raise missing from None
+        finally:
+            os.close(source_folder)
+        with os.fdopen(source_file, "rb") as reader:
+            if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                raise ValueError("The Claude Code transcript of " + session_id + " is not a regular file")
+            try:
+                os.mkdir(target, 0o700, dir_fd=root)
+            except FileExistsError:
+                pass
+            destination = os.open(target, folder_flags, dir_fd=root)
+            try:
+                temporary = "." + name + "." + uuid.uuid4().hex + ".tmp"
+                output = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=destination)
+                try:
+                    with os.fdopen(output, "wb") as writer:
+                        shutil.copyfileobj(reader, writer, 1024 * 1024)
+                    os.replace(temporary, name, src_dir_fd=destination, dst_dir_fd=destination)
+                except BaseException:
+                    try:
+                        os.unlink(temporary, dir_fd=destination)
+                    except FileNotFoundError:
+                        pass
+                    raise
+            finally:
+                os.close(destination)
+        return source
+    finally:
+        os.close(root)
+
+
 def antigravity_answer(text):
     """agy 1.4 may put the schema-checked result first in `response`; ignore the text after it."""
     if not isinstance(text, str):
@@ -334,6 +449,7 @@ class ProviderCLI:
     LABEL = None  # English name in error messages
     LABEL_JA = None  # Japanese name in diagnostics
     OUTPUT_LIMIT = 32 * 1024 * 1024  # bytes one execution may leave in its turn directory
+    CONFINED = False  # whether execute() runs the CLI through confine() (the delegate)
 
     def __init__(
         self,
@@ -368,6 +484,7 @@ class ProviderCLI:
         self.process = None
         self.temporary = None
         self.checked = False
+        self.version = None  # what the installed CLI's --version printed (set by ensure)
         # Model listing and reviews must not install or probe the CLI concurrently.
         self.setup_lock = threading.Lock()
         self.last_metadata = {}
@@ -474,7 +591,7 @@ class ProviderCLI:
             guarded = [
                 sys.executable,
                 str(Path(__file__).resolve()),
-                "_launch",
+                "_launch_confined" if self.CONFINED else "_launch",
                 str(os.getpid()),
                 str(gate),
                 *command,
@@ -604,6 +721,7 @@ class ProviderCLI:
                 [self.binary, "--version"], self.home, probe, "", 15, cancelled
             )
             version = (probe / "stdout.jsonl").read_text().strip()
+            self.version = version
             atomic_json(
                 self.runtime / "cli.json",
                 {
@@ -1001,15 +1119,44 @@ class Delegate(ProviderCLI):
     LABEL = "Delegate"
     LABEL_JA = "委任先"
     OUTPUT_LIMIT = 512 * 1024 * 1024
+    # The CLI dies with the thread that started it (Delegations runs a turn on one thread from the launch until
+    # the CLI has ended), and runs at a lower CPU and OOM priority.
+    CONFINED = True
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, gpu=True, **kwargs):
+        """gpu=False hides the GPUs from the delegate (NO_GPU_ENV); by default it sees the service's."""
+        if not isinstance(gpu, bool):
+            raise TypeError("gpu must be True or False")
+        self.gpu = gpu  # read by _extra_env, which the base class calls
+        self.config_baseline = None  # fingerprint of the last turn's configuration (see turn)
         super().__init__(*args, **kwargs)
         # Model listing names this file; turns use the per-turn settings from delegate_config.
         atomic_json(self.home / ".claude/settings.json", {"autoMemoryEnabled": False})
 
     def _extra_env(self):
-        return {key: value for key, value in os.environ.items()
-                if key.startswith("SLURM_") or key in DELEGATE_ENV}
+        env = {key: value for key, value in os.environ.items()
+               if key.startswith("SLURM_") or key in DELEGATE_ENV}
+        if not self.gpu:
+            env.update(NO_GPU_ENV)
+        env.update(self.procwatch_env())
+        return env
+
+    def procwatch_env(self):
+        """The variables that give the delegate procwatch when the extension is mounted (procwatch_bin), else {}:
+        its bin on PATH, and the records folder RUNTIME/processes, which the guard requires procwatch to use. The
+        session's own PROCWATCH_NOTIFY_INBOX (the requesting agent's inbox) is never passed. The CLI runs no
+        procwatch hook (delegate_config registers only the guards), and PROCWATCH_ON_STOP=off says so to any that
+        would: the delegate's prompt tells it to wait for its processes, and what procwatch started for a delegation
+        is stopped when its turn ends anyway (the service's sweep for AGENTRUN_DELEGATION_ID). PROCWATCH_SCOPE=all:
+        every record in the folder is the delegation's own."""
+        folder = procwatch_bin()
+        if folder is None:
+            return {}
+        path = os.environ.get("PATH") or os.defpath
+        if folder not in path.split(os.pathsep):
+            path += os.pathsep + folder
+        return {"PATH": path, "PROCWATCH_DIR": str(self.runtime / "processes"), "PROCWATCH_SCOPE": "all",
+                "PROCWATCH_ON_STOP": "off"}
 
     def required_flags(self):
         if self.provider == "codex":
@@ -1021,15 +1168,129 @@ class Delegate(ProviderCLI):
         return ("--dangerously-skip-permissions", "--output-format", "--json-schema", "--setting-sources",
                 "--settings", "--strict-mcp-config", "--resume", "--plugin-dir")
 
+    def sandbox_roots(self, directory):
+        """The folders a sandboxed Codex turn working in directory may write, made when missing: directory, the
+        runtime's scratch folder, the uv cache and the delegate HOME's .cache and .local (packages, interpreters,
+        tool caches), and procwatch's records folder when the delegate has procwatch (procwatch_env). Codex's
+        workspace-write adds /tmp and TMPDIR itself. The HOME's .codex, which holds the guard configuration, is not
+        among them."""
+        roots = [Path(directory), self.runtime / "scratch", Path(self.env["UV_CACHE_DIR"]), self.home / ".cache",
+                 self.home / ".local"]
+        if "PROCWATCH_DIR" in self.env:
+            roots.append(Path(self.env["PROCWATCH_DIR"]))
+        if not all(root.is_absolute() for root in roots):
+            raise ValueError("Sandbox writable roots must be absolute paths: " + ", ".join(map(str, roots)))
+        for root in roots[1:]:
+            root.mkdir(parents=True, exist_ok=True)
+        return roots
+
+    def _help_text(self, arguments, folder, cancelled):
+        """What `arguments --help` printed (stdout and stderr), or "" when it failed: the command is missing. A
+        TimeoutError is raised (the CLI was slow, which says nothing about the command)."""
+        try:
+            self.execute([*arguments, "--help"], self.home, folder, "", 15, cancelled)
+        except ProviderError:
+            return ""
+        return (folder / "stdout.jsonl").read_text(errors="replace") + (folder / "stderr.log").read_text(
+            errors="replace")
+
+    def probe_sandbox(self, cancelled):
+        """Whether Codex's workspace-write sandbox works here: {"sandbox": "workspace-write", "reason": None}, or
+        {"sandbox": "none", "reason": why not}; a step that timed out (a slow start on a loaded node) adds
+        "transient": True, since a later probe may find the sandbox working. Call ensure() first; the records are
+        kept in a new folder runtime/probe-sandbox-*/ that the reason names.
+
+        The CLI must have a Linux sandbox command (`codex sandbox [OPTIONS] -- COMMAND` as in codex-cli 0.174, whose
+        --help lists --config; or `codex sandbox linux`, or `codex debug landlock` in older versions, whose --help
+        also lists --full-auto); bubblewrap (BWRAP) must create a user namespace
+        with a read-only root; and the command's self-test (SANDBOX_TEST), run with the settings of a turn
+        (delegate_config.codex_sandbox), must write in its working folder and in another writable root and fail
+        to write outside them, which is also checked from here."""
+        if self.provider != "codex":
+            raise ValueError("Only a Codex delegate has a workspace-write sandbox")
+        probe = Path(tempfile.mkdtemp(prefix="probe-sandbox-", dir=str(self.runtime)))
+        try:
+            return self._probe_sandbox(probe, cancelled)
+        except TimeoutError as error:
+            return {"sandbox": "none", "reason": "the sandbox probe timed out (" + str(error) + "); see " + str(probe),
+                    "transient": True}
+
+    def _probe_sandbox(self, probe, cancelled):
+        """probe_sandbox's steps, with their records in probe; a TimeoutError of any step is raised."""
+        base = None
+        required = ("--full-auto", "--config")
+        sandbox_help = self._help_text([self.binary, "sandbox"], probe / "sandbox", cancelled)
+        if re.search(r"(?m)^\s+linux\b", sandbox_help):
+            base = [self.binary, "sandbox", "linux"]
+        elif re.search(r"(?m)^Usage: codex sandbox \[OPTIONS\] \[COMMAND\]", sandbox_help):
+            # codex-cli 0.174 runs the command itself under the Linux sandbox (no "linux" subcommand and no
+            # --full-auto); the -c settings of codex_sandbox select workspace-write.
+            base = [self.binary, "sandbox"]
+            required = ("--config",)
+        elif re.search(r"(?m)^\s+landlock\b", self._help_text([self.binary, "debug"], probe / "debug", cancelled)):
+            base = [self.binary, "debug", "landlock"]
+        if base is None:
+            return {"sandbox": "none", "reason": "the installed Codex CLI has no Linux sandbox command (codex "
+                    "sandbox [COMMAND], codex sandbox linux, codex debug landlock); see " + str(probe)}
+        text = sandbox_help if len(base) == 2 else self._help_text(base, probe / "help", cancelled)
+        missing = [flag for flag in required if flag not in text]
+        if missing:
+            return {"sandbox": "none", "reason": "codex " + " ".join(base[1:]) + " --help does not list "
+                    + ", ".join(missing) + "; see " + str(probe / "help")}
+        if not os.path.isfile(BWRAP) or not os.access(BWRAP, os.X_OK):
+            return {"sandbox": "none", "reason": "bubblewrap (" + BWRAP + "), which Codex's Linux sandbox needs, "
+                    "is not installed"}
+        try:
+            self.execute([BWRAP, "--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev", "true"], self.home,
+                         probe / "bwrap", "", 15, cancelled)
+        except ProviderError:
+            return {"sandbox": "none", "reason": "bubblewrap cannot create a sandbox in this container; see "
+                    + str(probe / "bwrap/stderr.log")}
+        folders = [probe / "self-test" / name for name in ("inside", "extra", "outside")]
+        for folder in folders:
+            folder.mkdir(parents=True)
+        token = ".agentrun-sandbox-" + uuid.uuid4().hex
+        command = [*base, "--full-auto"] if "--full-auto" in required else list(base)
+        for setting in delegate_config.codex_sandbox(folders[:2]):
+            command += ["-c", setting]
+        command += ["--", sys.executable, "-I", "-c", SANDBOX_TEST, *map(str, folders), token]
+        record = probe / "self-test/run"
+        try:
+            self.execute(command, folders[0], record, "", 60, cancelled)
+            confirmed = SANDBOX_OK in (record / "stdout.jsonl").read_text(errors="replace")
+        except ProviderError:
+            confirmed = False
+        written = all((folder / token).is_file() for folder in folders[:2])
+        if not confirmed or not written or os.path.lexists(str(folders[2] / token)):
+            return {"sandbox": "none", "reason": "the Codex sandbox self-test did not confine its writes to its "
+                    "writable roots; see " + str(record)}
+        return {"sandbox": "workspace-write", "reason": None}
+
     def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled, *, canary, delegation_id,
-             model=None, effort=None, on_tick=None):
-        """Run one turn in directory and return (structured result, native session ID, elapsed seconds).
-        prompt must ask for the shell command `true <canary>`; without the hook's record of it the turn
-        fails with guards_inactive."""
+             model=None, effort=None, on_tick=None, repair=False, sandbox=False):
+        """Run one turn in directory and return (its final answer, native session ID, elapsed seconds). The
+        answer is what the CLI gave as its structured result (None when it gave none); the caller checks it
+        against schema. prompt must ask for the shell command `true <canary>`; without the hook's record of it
+        the turn fails with guards_inactive.
+
+        repair=True runs a repair exchange instead: a resumed conversation (session_id) asked only for the
+        answer again, after the turn's answer did not match schema. Its prompt asks for no command, so canary
+        must be None and none is checked; the turn's own exchange was.
+
+        sandbox=True (Codex only; see probe_sandbox) runs the CLI in its workspace-write sandbox, writing only
+        to sandbox_roots(directory), /tmp and TMPDIR, with network access and approvals never, instead of with
+        --dangerously-bypass-approvals-and-sandbox. The guard hooks and the canary are the same either way.
+
+        The configuration delegate_config.write produces is fingerprinted right after it is written;
+        config_changes() compares it with what is there later."""
         self.last_session_id = session_id
         self.last_exit_code = None
+        self.config_baseline = None
         directory = Path(directory)
-        if not isinstance(canary, str) or not CANARY.fullmatch(canary):
+        if repair:
+            if canary is not None or not session_id:
+                raise ValueError("A repair exchange resumes a conversation and has no canary")
+        elif not isinstance(canary, str) or not CANARY.fullmatch(canary):
             raise ValueError("Invalid guard canary")
         if not isinstance(delegation_id, str) or not IDENT.fullmatch(delegation_id):
             raise ValueError("Invalid delegation ID")
@@ -1039,21 +1300,34 @@ class Delegate(ProviderCLI):
             raise ValueError("Invalid model name")
         if effort and not EFFORT_NAME.fullmatch(effort):
             raise ValueError("Invalid effort name")
+        if not isinstance(sandbox, bool) or (sandbox and self.provider != "codex"):
+            raise ValueError("Only a Codex delegate runs in a sandbox")
         self.ensure(cancelled)
         turn.mkdir(parents=True, exist_ok=True)
         schema_path = turn / "schema.json"
         atomic_json(schema_path, schema)
+        roots = self.sandbox_roots(directory) if sandbox else None
         delegate_config.write(self.provider, self.home, self.runtime, directory)
+        self.config_baseline = delegate_config.fingerprint(self.provider, self.home, self.runtime)
         # A record left by an earlier turn must not vouch for this one.
-        mark = self.runtime / "canary" / canary
-        mark.unlink(missing_ok=True)
+        mark = None if repair else self.runtime / "canary" / canary
+        if mark is not None:
+            mark.unlink(missing_ok=True)
         self.env["AGENTRUN_DELEGATION_ID"] = delegation_id
+        self.env[DELEGATE_WORKDIR] = str(directory)
         if self.provider == "codex":
             command = [self.binary, "exec"]
             if session_id:
                 command += ["resume", session_id]
-            # The generated $CODEX_HOME/config.toml carries the hooks, so the user config is read.
-            command += ["--json", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+            # The generated $CODEX_HOME/config.toml carries the hooks, so the user config is read. Every Codex
+            # delegation shares that file, so the sandbox (or none) is given here only.
+            command += ["--json"]
+            if roots is None:
+                command += ["--dangerously-bypass-approvals-and-sandbox"]
+            else:
+                for setting in delegate_config.codex_sandbox(roots):
+                    command += ["-c", setting]
+            command += ["--dangerously-bypass-hook-trust",
                         "--skip-git-repo-check", "-c", "sqlite_home=" + json.dumps(str(self.home / ".codex/sqlite")),
                         "--output-schema", str(schema_path), "-o", str(turn / "answer.json")]
             if model:
@@ -1102,12 +1376,18 @@ class Delegate(ProviderCLI):
         result, ident, metadata = parse(turn, records)
         if not isinstance(ident, str) or not IDENT.fullmatch(ident) or (session_id and ident != session_id):
             raise ProviderError("invalid_output_or_input", "Missing or mismatched delegate session ID")
-        if not isinstance(result, dict):
-            raise ProviderError("invalid_output_or_input", f"{self.LABEL} returned no structured result")
-        if not mark.is_file() or mark.is_symlink():
+        if mark is not None and (not mark.is_file() or mark.is_symlink()):
             raise ProviderError("guards_inactive", "The guard hooks did not record this turn's canary")
         self.last_metadata = dict(json.loads((self.runtime / "cli.json").read_text()), **metadata)
         return result, ident, elapsed
+
+    def config_changes(self):
+        """What changed in the configuration delegate_config.write produced for the last turn since it was
+        written ([{path, change}], see delegate_config.changes), or None when that turn wrote none."""
+        if self.config_baseline is None:
+            return None
+        return delegate_config.changes(self.config_baseline,
+                                       delegate_config.fingerprint(self.provider, self.home, self.runtime))
 
     @staticmethod
     def _records(turn):
@@ -1154,8 +1434,8 @@ class Delegate(ProviderCLI):
         answer = turn / "answer.json"
         try:
             result = json.loads(answer.read_text())
-        except (OSError, ValueError) as error:
-            raise ProviderError("invalid_output_or_input", "Codex returned no readable answer") from error
+        except (OSError, ValueError):
+            result = None  # no answer: the caller's schema check rejects it
         metadata = {
             "model": next((r["model"] for r in reversed(records) if isinstance(r.get("model"), str)), None),
             "usage": next((r["usage"] for r in reversed(records) if isinstance(r.get("usage"), dict)), None),
@@ -1195,10 +1475,45 @@ class Delegate(ProviderCLI):
         }
         return envelope.get("structured_output"), envelope.get("session_id"), metadata
 
+def confine():
+    """Run in a delegate CLI's process before the CLI itself (`_launch_confined`): have the kernel SIGKILL it
+    when the thread that started it ends (PR_SET_PDEATHSIG; it survives the exec of the CLI, but the CLI's own
+    children do not inherit it), and raise its nice to DELEGATE_NICE and its oom_score_adj to
+    DELEGATE_OOM_SCORE_ADJ (never lowered; children inherit both). OSError when PR_SET_PDEATHSIG cannot be set.
+    A priority that cannot be raised is reported on stderr (the turn's stderr.log) and tolerated: it is a
+    courtesy to the other processes of the job, not a safeguard."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, "prctl(PR_SET_PDEATHSIG) failed: " + os.strerror(number))
+    try:
+        if os.getpriority(os.PRIO_PROCESS, 0) < DELEGATE_NICE:
+            os.setpriority(os.PRIO_PROCESS, 0, DELEGATE_NICE)
+    except OSError as error:
+        print("agentrun: the delegate's nice could not be raised to " + str(DELEGATE_NICE) + ": " + str(error),
+              file=sys.stderr, flush=True)
+    path = Path("/proc/self/oom_score_adj")
+    try:
+        if int(path.read_text()) < DELEGATE_OOM_SCORE_ADJ:
+            path.write_text(str(DELEGATE_OOM_SCORE_ADJ))
+    except (OSError, ValueError) as error:
+        print("agentrun: the delegate's oom_score_adj could not be raised to " + str(DELEGATE_OOM_SCORE_ADJ)
+              + ": " + str(error), file=sys.stderr, flush=True)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 5 or sys.argv[1] != "_launch":
+    if len(sys.argv) < 5 or sys.argv[1] not in ("_launch", "_launch_confined"):
         sys.exit(2)
     parent, gate = int(sys.argv[2]), Path(sys.argv[3])
+    if sys.argv[1] == "_launch_confined":
+        try:
+            confine()
+        except OSError as error:
+            print("agentrun: " + str(error), file=sys.stderr, flush=True)
+            sys.exit(125)
+    # Checked after confine() too: a parent that ended before PR_SET_PDEATHSIG was set sends no signal.
     deadline = time.monotonic() + 10
     while not gate.exists():
         if os.getppid() != parent or time.monotonic() >= deadline:

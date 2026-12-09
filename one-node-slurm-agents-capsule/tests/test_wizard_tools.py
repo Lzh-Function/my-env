@@ -191,6 +191,55 @@ class WizardToolTests(unittest.TestCase):
         self.assertIn("== validate ==", output)
         self.assertTrue(any((self.root / ".agent-runs").glob("*smoke-test*")))
 
+    def test_delegated_work_is_listed_shown_and_a_running_one_can_be_cancelled(self):
+        run = self.make_run()  # its home is there and it has not finished: the session is running
+        running, done = "d-20261208-101010-abcdef", "d-20261208-111111-123456"
+        for ident, status, created in ((running, "running", 1.0), (done, "done", 2.0)):
+            folder = run / "delegations" / ident
+            folder.mkdir(parents=True)
+            (folder / "state.json").write_text(json.dumps({
+                "id": ident, "agent": "claude", "title": "図の修正 " + status, "status": status,
+                "created_at": created, "turns": [], "changed_files": []}))
+        (run / "delegations" / done / "result.md").write_text("REPORT OF THE DONE DELEGATION\n")
+        # tools → delegated work (last item) → the run → the running one → cancel → yes → Enter
+        # → the finished one (shown at once) → Enter → cancel.
+        output = self.wizard(["2", "12", "1", "1", "2", "y", "", "2", "", ":cancel"], expected=130)
+        self.assertIn("委任した作業を見る", output)
+        self.assertIn("の委任した作業 — どれを見ますか？（この run の分を古い順に、そのあとに同じ会話のほかの run の分。", output)
+        self.assertIn(f"{running} claude [running] 図の修正 running（変更 0 件）", output)
+        self.assertIn("この委任をどうしますか？", output)
+        self.assertIn(f"委任 {running}（claude「図の修正 running」）の中止を依頼しました。", output)
+        request = json.loads((run / "delegations" / running / "cancel-request").read_text())
+        self.assertEqual(request["by"], "host")
+        self.assertIn(f"== 委任した作業 {done} ==", output)
+        self.assertIn("  > REPORT OF THE DONE DELEGATION", output)
+        self.assertFalse((run / "delegations" / done / "cancel-request").exists())
+
+    def test_a_run_without_delegated_work_says_so_in_the_wizard(self):
+        self.make_run()
+        output = self.wizard(["2", "12", "1", "", ":cancel"], expected=130)
+        self.assertIn("には委任した作業の記録がありません", output)
+
+    def test_unreadable_delegation_records_are_named_not_taken_for_none(self):
+        run = self.make_run()
+        good, bad = "d-20261208-101010-abcdef", "d-20261208-111111-123456"
+        for ident in (good, bad):
+            (run / "delegations" / ident).mkdir(parents=True)
+        (run / "delegations" / good / "state.json").write_text(json.dumps({
+            "id": good, "agent": "claude", "title": "図の修正", "status": "done", "turns": [], "changed_files": []}))
+        (run / "delegations" / bad / "state.json").write_text("{not json")
+        # tools → delegated work → the run: the readable one is listed after the warning → cancel.
+        output = self.wizard(["2", "12", "1", ":cancel"], expected=130)
+        self.assertIn(f"警告: 委任の記録を読めません: {bad}", output)
+        self.assertIn(f"{good} claude [done] 図の修正", output)
+        self.assertNotIn("には委任した作業の記録がありません", output)
+        # The delegations folder is a link: choices fails, and the wizard says so.
+        (run / "delegations").rename(self.root / "moved")
+        (run / "delegations").symlink_to(self.root / "moved")
+        output = self.wizard(["2", "12", "1", "", ":cancel"], expected=130)
+        self.assertIn("委任した作業の記録を読めません: delegations: ", output)
+        self.assertNotIn("には委任した作業の記録がありません", output)
+
     def test_hold_menu_shows_the_hold_job_state(self):
         # A queue with no hold jobs; tools → hold job → status → back to the menu → cancel
         (self.root / "bin/squeue").write_text("#!/bin/sh\nexit 0\n")

@@ -129,9 +129,10 @@ def read(path, root, limit: int | None = None) -> bytes:
         raise UnsafePath(f"{path} を読めません（シンボリックリンクか、通常のファイルではありません）") from error
     finally:
         os.close(parent)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):  # before fdopen, which raises OSError for a folder
+        os.close(descriptor)
+        raise UnsafePath(f"{path} は通常のファイルではありません")
     with os.fdopen(descriptor, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise UnsafePath(f"{path} は通常のファイルではありません")
         return stream.read() if limit is None else stream.read(limit + 1)
 
 

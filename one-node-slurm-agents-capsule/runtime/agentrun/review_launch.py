@@ -160,7 +160,8 @@ def update_codex_mcp_environment(path, environment):
 
 def stop_delegations(announce):
     """Stop the delegation service before the container closes, so that a running turn records its patch as
-    interrupted (delegate.end_session); a failure is reported but never fails the exit."""
+    interrupted (delegate.end_session), and with announce report how many were interrupted (the host lists them
+    with their patches after the container exits); a failure is reported but never fails the exit."""
     started = time.monotonic()
     if announce:
         progress("  委任サービスを停止しています…", end="")
@@ -168,7 +169,7 @@ def stop_delegations(announce):
         # Imported here: a fault in the delegation runtime must not keep cross-review from starting.
         import delegate
 
-        outcome = delegate.end_session()
+        interrupted = delegate.end_session()
     except Exception as error:  # noqa: BLE001 -- the rest of the clean-up must still run
         if announce:
             progress(" 失敗")
@@ -178,9 +179,11 @@ def stop_delegations(announce):
         except OSError:
             pass
         return
-    if announce:
-        progress(" " + ("使っていません" if outcome == "unused" else
-                        f"完了（{time.monotonic() - started:.1f} 秒）"))
+    if not announce:
+        return
+    progress(" " + ("使っていません" if interrupted is None else f"完了（{time.monotonic() - started:.1f} 秒）"))
+    if interrupted:
+        progress("  委任した作業 " + str(len(interrupted)) + " 件を中断しました（パッチは終了後に表示します）")
 
 
 def main():

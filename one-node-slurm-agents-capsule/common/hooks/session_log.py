@@ -16,6 +16,8 @@ working. Short turns end (and write their line) first, so they never see it.
 Messages: the same two points hand the agent what waits in the run's inbox (runtime/agentrun/inbox.py,
 docs/SESSION_MESSAGES_DESIGN.md): mid-turn as added context, at a stop by keeping it working. Each
 stop also records its time for the terminal relay, which types messages only after the agent stopped.
+A message from the user delivered while a delegation runs (or within a minute after) carries a note
+that the delegated agent could have written it (inbox.delegation_note_due).
 
 Delegated work (agent-delegate): in a batch run nobody is there to bring the agent back when a
 delegation finishes, so while one of /runs/delegations/*/state.json is still queued, installing or
@@ -78,7 +80,13 @@ def messages(via: str) -> str | None:
     if module is None or not module.pending(RUN / "live"):
         return None
     taken = module.take(RUN / "live", via)
-    return module.render(taken) if taken else None
+    if not taken:
+        return None
+    try:
+        delegated = module.delegation_note_due(RUN, taken)
+    except Exception:  # noqa: BLE001 - the note is a warning: claimed messages are delivered regardless
+        delegated = False
+    return module.render(taken, delegated=delegated)
 
 
 def interval() -> float:

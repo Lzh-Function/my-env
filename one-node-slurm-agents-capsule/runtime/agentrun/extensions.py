@@ -70,7 +70,7 @@ BUILTIN_COMMANDS = {
     "experiment", "campaign", "resume", "hold", "history", "extension", "shared", "overseer", "ps", "send",
     "reviews", "wizard", "template", "templates", "skill-install", "smoke-test", "init-goal", "status", "logs",
     "tail", "list-runs", "open-run", "verify-run", "auth", "help", "attach", "tmux", "stop-all", "resume-all",
-    "quick-start",
+    "quick-start", "delegations",
 }
 # Seconds a lifecycle action may take: the listings answer at once, stop and resume wait for sessions.
 LIFECYCLE_TIMEOUT = {"running": 60, "stranded": 60, "stop": 1800, "resume": 1800}

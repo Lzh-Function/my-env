@@ -249,8 +249,9 @@ def conversation_groups(markdown):
 def split_conversations(markdown, groups):
     """{conversation ID: its part of this archive} for the conversations of `groups` it holds.
 
-    Subagents go with the conversation that started them; reviewer sessions and reviews with the
-    conversation going on at the time (the one whose session started last before them).
+    Subagents go with the conversation that started them; reviewer sessions, reviews and
+    delegations with the conversation going on at the time (the one whose session started last
+    before them; for a delegation, before it was created).
     """
     header, sections = sections_of(markdown)
     owner_of = {ident: group[0] for group in groups for ident in group}
@@ -298,6 +299,10 @@ def split_conversations(markdown, groups):
             when = first_time(text)
             if text.startswith("## Review: "):
                 when = reviewer_times.get(str(section_metadata(text).get("session_id")))
+            elif text.startswith("## Delegation: "):
+                # Its own messages are not in the archive: it goes with the conversation that started it.
+                created = section_metadata(text).get("created_at")
+                when = moment(created) if isinstance(created, str) else None
             owner = active_at(when)
         parts[owner].append(text)
     return {owner: header + "".join(texts) for owner, texts in parts.items()}

@@ -1,10 +1,14 @@
 """Snapshot, work copy, diff, apply and collect for delegations, with real Git in temporary repositories."""
 
+import errno
 import hashlib
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tracemalloc
 import unittest
 from pathlib import Path
@@ -234,7 +238,7 @@ class SnapshotTests(TreeTestCase):
         self.write("added.txt", "by the delegate\n", root=self.work)
         result = tree.diff(self.work, base)
         self.assertEqual(sorted(f["path"] for f in result["files"]), ["added.txt", "code.py"])
-        tree.apply(self.repo, result["patch"])
+        tree.apply(self.repo, result["patch"], base, self.objects)
         self.assertEqual((self.repo / "code.py").read_text(), "x = 3\n")
         self.assertEqual((self.repo / "added.txt").read_text(), "by the delegate\n")
         self.assertEqual(directory_state(self.repo / ".git"), before)
@@ -255,7 +259,7 @@ class SnapshotTests(TreeTestCase):
         self.assertEqual(run_git(self.work, "rev-list", "HEAD").decode().split(), [base, second, first])
         self.assertIn(b"SYNTHETIC_DELETED_SECRET", run_git(self.work, "show", first, "--", ".env"))
         self.write("code.py", "x = 3\n", root=self.work)
-        tree.apply(self.repo, tree.diff(self.work, base)["patch"])
+        tree.apply(self.repo, tree.diff(self.work, base)["patch"], base, self.objects)
         self.assertEqual((self.repo / "code.py").read_text(), "x = 3\n")
 
     def test_excluded_must_be_a_list(self):
@@ -349,7 +353,7 @@ class SnapshotTests(TreeTestCase):
         self.write("b.txt", "edited by the delegate\n", root=self.work)
         self.write("d.txt", "added by the delegate\n", root=self.work)
         result = tree.diff(self.work, base)
-        tree.apply(self.repo, result["patch"])
+        tree.apply(self.repo, result["patch"], base, self.objects, tree=result["tree"])
         self.assertEqual(directory_state(self.repo / ".git"), before)
         self.assertEqual((self.repo / "d.txt").read_text(), "added by the delegate\n")
         self.assertTrue(any((self.objects).rglob("*")))
@@ -370,7 +374,7 @@ class SnapshotTests(TreeTestCase):
         self.write("kept.txt", "changed\n", root=self.work)
         result = tree.diff(self.work, base)
         self.assertEqual([f["path"] for f in result["files"]], ["kept.txt"])
-        tree.apply(repo, result["patch"])
+        tree.apply(repo, result["patch"], base, self.objects)
         self.assertEqual((repo / "kept.txt").read_text(), "changed\n")
 
     def test_not_a_repository(self):
@@ -527,7 +531,7 @@ class CheckoutDiffTests(TreeTestCase):
         self.assertEqual(sorted(f["path"] for f in result["files"]), ["edit.txt", "model.bin"])
         self.assertFalse(list((self.work / ".git").glob("agentrun-diff-*")))
         del content, in_memory
-        tree.apply(self.repo, target.read_bytes())
+        tree.apply(self.repo, target.read_bytes(), base, self.objects, tree=result["tree"])
         self.assertEqual((self.repo / "model.bin").read_bytes(), (self.work / "model.bin").read_bytes())
 
     def test_diff_rejects_a_bad_base(self):
@@ -535,6 +539,32 @@ class CheckoutDiffTests(TreeTestCase):
         with self.assertRaises(TreeError) as caught:
             tree.diff(self.work, "0" * 40)
         self.assertEqual(caught.exception.kind, "diff_failed")
+
+
+class PartialDiffTests(TreeTestCase):
+    def test_a_partial_diff_leaves_no_object_behind(self):
+        self.write("tracked.txt", "tracked\n")
+        self.commit()
+        base = self.prepared()
+        work_objects = self.work / ".git/objects"
+        before = directory_state(work_objects)
+        self.write("grown.bin", os.urandom(4096), root=self.work)
+        partial = tree.diff(self.work, base, patch_file=self.root / "partial.patch", unless="base")
+        self.assertIn(b"grown.bin", (self.root / "partial.patch").read_bytes())
+        self.assertEqual([entry["path"] for entry in partial["files"]], ["grown.bin"])
+        self.assertEqual(directory_state(work_objects), before)
+        self.assertEqual(tree.diff(self.work, base, unless=partial["tree"]), {"tree": partial["tree"], "unchanged": True})
+        self.assertEqual(directory_state(work_objects), before)
+        # The final patch keeps its objects, as before; its tree is the one the partial diff saw.
+        self.assertEqual(tree.diff(self.work, base)["tree"], partial["tree"])
+        # In place, neither the snapshot's objects nor the repository's are written.
+        objects = self.root / "in-place/objects"
+        snapshot = tree.snapshot(self.repo, objects)
+        self.write("grown.bin", os.urandom(4096))
+        stores = directory_state(objects), directory_state(self.repo / ".git/objects")
+        partial = tree.diff(self.repo, snapshot, objects=objects, unless="base")
+        self.assertEqual([entry["path"] for entry in partial["files"]], ["grown.bin"])
+        self.assertEqual((directory_state(objects), directory_state(self.repo / ".git/objects")), stores)
 
 
 class ApplyTests(TreeTestCase):
@@ -546,20 +576,26 @@ class ApplyTests(TreeTestCase):
         self.commit()
 
     def delegate(self, changes):
-        base = self.prepared()
+        self.base = self.prepared()
         for relative, content in changes.items():
             if content is None:
                 (self.work / relative).unlink()
             else:
                 self.write(relative, content, root=self.work)
-        return tree.diff(self.work, base)["patch"]
+        result = tree.diff(self.work, self.base)
+        self.tree = result["tree"]
+        return result["patch"]
+
+    def apply(self, patch_bytes):
+        """The patch applied to the repository from the base of the last delegate() (or prepared())."""
+        return tree.apply(self.repo, patch_bytes, self.base, self.objects)
 
     def test_apply_writes_the_working_tree_only(self):
         head = run_git(self.repo, "rev-parse", "HEAD")
         index = (self.repo / ".git/index").read_bytes()
         patch_bytes = self.delegate({"two.txt": "two changed\n", "three.txt": "three\n", "image.png": PNG[:100],
                                      "one.txt": None})
-        result = tree.apply(self.repo, patch_bytes)
+        result = self.apply(patch_bytes)
         self.assertTrue(result["applied"])
         self.assertEqual(sorted(result["files"]), ["image.png", "one.txt", "three.txt", "two.txt"])
         self.assertEqual((self.repo / "two.txt").read_text(), "two changed\n")
@@ -573,18 +609,18 @@ class ApplyTests(TreeTestCase):
         body = "a body long enough to be detected as a rename\n" * 5
         self.write("long.txt", body)
         self.commit()
-        base = self.prepared()
+        base = self.base = self.prepared()
         (self.work / "long.txt").rename(self.work / "renamed.txt")
         patch_bytes = tree.diff(self.work, base)["patch"]
         self.assertIn(b"rename from long.txt", patch_bytes)
-        self.assertEqual(tree.apply(self.repo, patch_bytes)["files"], ["long.txt", "renamed.txt"])
+        self.assertEqual(self.apply(patch_bytes)["files"], ["long.txt", "renamed.txt"])
         self.assertEqual((self.repo / "renamed.txt").read_text(), body)
 
     def test_conflict_applies_nothing(self):
         patch_bytes = self.delegate({"one.txt": "one by the delegate\n", "two.txt": "two by the delegate\n"})
         self.write("two.txt", "two by the parent meanwhile\n")
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, patch_bytes)
+            self.apply(patch_bytes)
         self.assertEqual(caught.exception.kind, "conflict")
         self.assertIn("two.txt", str(caught.exception))
         self.assertEqual((self.repo / "one.txt").read_text(), "one\n")
@@ -594,15 +630,15 @@ class ApplyTests(TreeTestCase):
         patch_bytes = self.delegate({"new.txt": "from the delegate\n"})
         self.write("new.txt", "from the parent\n")
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, patch_bytes)
+            self.apply(patch_bytes)
         self.assertEqual(caught.exception.kind, "conflict")
 
     def test_symlink_created_by_the_delegate_is_refused(self):
-        base = self.prepared()
+        base = self.base = self.prepared()
         os.symlink("/etc/passwd", self.work / "link")
         patch_bytes = tree.diff(self.work, base)["patch"]
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, patch_bytes)
+            self.apply(patch_bytes)
         self.assertEqual(caught.exception.kind, "unsafe_patch")
         self.assertFalse(os.path.lexists(self.repo / "link"))
 
@@ -640,19 +676,21 @@ class ApplyTests(TreeTestCase):
                 b'rename from ".git/x\\ty"\nrename to moved\n'
             ),
         }
+        self.base = self.prepared()
         before = directory_state(self.repo)
         for name, patch_bytes in cases.items():
             with self.subTest(name), self.assertRaises(TreeError) as caught:
-                tree.apply(self.repo, patch_bytes)
+                self.apply(patch_bytes)
             self.assertEqual(caught.exception.kind, "unsafe_patch", name)
         self.assertEqual(directory_state(self.repo), before)
 
     def test_patch_under_a_mount_point_is_refused(self):
+        self.base = self.prepared()
         self.mount_points.return_value = ["data/mnt"]
         patch_bytes = (b"diff --git a/data/mnt/f b/data/mnt/f\nnew file mode 100644\nindex 0000000..e69de29\n"
                        b"--- /dev/null\n+++ b/data/mnt/f\n@@ -0,0 +1 @@\n+x\n")
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, patch_bytes)
+            self.apply(patch_bytes)
         self.assertEqual(caught.exception.kind, "unsafe_patch")
 
     def test_apply_does_not_run_the_repository_clean_or_smudge_filter(self):
@@ -669,7 +707,7 @@ class ApplyTests(TreeTestCase):
             marker.unlink()
         patch_bytes = self.delegate({"data.bin": b"raw bytes v2\n", "plain.bin": b"new raw\n"})
         self.assertFalse(marker.exists())
-        result = tree.apply(self.repo, patch_bytes)
+        result = self.apply(patch_bytes)
         self.assertEqual(sorted(result["files"]), ["data.bin", "plain.bin"])
         self.assertEqual((self.repo / "data.bin").read_bytes(), b"raw bytes v2\n")
         self.assertEqual((self.repo / "plain.bin").read_bytes(), b"new raw\n")
@@ -683,7 +721,7 @@ class ApplyTests(TreeTestCase):
         self.write("lf.txt", b"kept as LF\n")
         patch_bytes = self.delegate({"crlf.txt": b"first\r\nsecond changed\r\n", "lf.txt": b"kept as LF v2\n",
                                      "new.txt": b"added\n"})
-        tree.apply(self.repo, patch_bytes)
+        self.apply(patch_bytes)
         self.assertEqual((self.repo / "crlf.txt").read_bytes(), b"first\r\nsecond changed\r\n")
         self.assertEqual((self.repo / "lf.txt").read_bytes(), b"kept as LF v2\n")
         self.assertEqual((self.repo / "new.txt").read_bytes(), b"added\n")
@@ -699,7 +737,7 @@ class ApplyTests(TreeTestCase):
         self.assertEqual([f["path"] for f in result["files"]], ["two.txt"])
         self.assertEqual(result["excluded"], [".env", "pkg/__pycache__", "secrets"])
         self.assertNotIn(b"SYNTHETIC", result["patch"])
-        tree.apply(self.repo, result["patch"])
+        tree.apply(self.repo, result["patch"], base, self.objects)
         self.assertEqual((self.repo / "two.txt").read_text(), "two changed\n")
         self.assertFalse((self.repo / ".env").exists())
 
@@ -708,42 +746,406 @@ class ApplyTests(TreeTestCase):
             return (f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..587be6b\n"
                     f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n").encode()
 
+        self.base = self.prepared()
         before = directory_state(self.repo)
         for path in (".envrc", "deploy/.netrc", "secrets/token", "keys/server.pem", ".delegate/codex/auth.json",
                      "config/.env.local"):
             with self.subTest(path), self.assertRaises(TreeError) as caught:
-                tree.apply(self.repo, added(path))
+                self.apply(added(path))
             self.assertEqual(caught.exception.kind, "unsafe_patch")
             self.assertIn("private path", str(caught.exception))
         rename = b"diff --git a/one.txt b/.envrc\nsimilarity index 100%\nrename from one.txt\nrename to .envrc\n"
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, rename)
+            self.apply(rename)
         self.assertEqual(caught.exception.kind, "unsafe_patch")
         self.assertEqual(directory_state(self.repo), before)
         # An ordinary name that only contains a private word is applied.
-        tree.apply(self.repo, added("src/secretary.py"))
+        self.apply(added("src/secretary.py"))
         self.assertEqual((self.repo / "src/secretary.py").read_text(), "x\n")
 
     def test_apply_does_not_write_beyond_a_symlinked_folder(self):
+        self.base = self.prepared()
         outside = self.root / "outside"
         outside.mkdir()
         os.symlink(outside, self.repo / "linkdir")
         patch_bytes = (b"diff --git a/linkdir/x b/linkdir/x\nnew file mode 100644\nindex 0000000..587be6b\n"
                        b"--- /dev/null\n+++ b/linkdir/x\n@@ -0,0 +1 @@\n+x\n")
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, patch_bytes)
+            self.apply(patch_bytes)
         self.assertEqual(caught.exception.kind, "conflict")
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_empty_and_garbage_patches(self):
+        self.base = self.prepared()
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, b"")
+            self.apply(b"")
         self.assertEqual(caught.exception.kind, "apply_failed")
         with self.assertRaises(TreeError) as caught:
-            tree.apply(self.repo, b"this is not a patch\n")
+            self.apply(b"this is not a patch\n")
         self.assertEqual(caught.exception.kind, "apply_failed")
         with self.assertRaises(TypeError):
-            tree.apply(self.repo, "text")
+            self.apply("text")
+
+
+LINES = "".join(f"line {n}\n" for n in range(1, 13))
+
+
+class ThreeWayApplyTests(TreeTestCase):
+    """apply() decides file by file between the base, the delegation's result and the working tree now."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("story.txt", LINES)
+        self.write("other.txt", "other\n")
+        self.write("image.png", PNG)
+        self.write("sub/only.txt", "only\n")
+        self.commit()
+
+    def delegate(self, changes):
+        """Snapshot, let the "delegate" change the work copy (None deletes, a callable is called with the work
+        copy) and diff it; the patch."""
+        self.base = self.prepared()
+        for relative, content in changes.items():
+            if content is None:
+                (self.work / relative).unlink()
+            elif callable(content):
+                content(self.work)
+            else:
+                self.write(relative, content, root=self.work)
+        result = tree.diff(self.work, self.base)
+        self.tree = result["tree"]
+        return result["patch"]
+
+    def apply(self, patch_bytes):
+        return tree.apply(self.repo, patch_bytes, self.base, self.objects, tree=self.tree)
+
+    def conflict(self, patch_bytes):
+        before = directory_state(self.repo)
+        with self.assertRaises(TreeError) as caught:
+            self.apply(patch_bytes)
+        self.assertEqual(caught.exception.kind, "conflict", caught.exception)
+        self.assertEqual(directory_state(self.repo), before, "a conflict wrote something")
+        self.assertEqual(self.leftovers(), [])
+        return caught.exception
+
+    def leftovers(self):
+        return sorted(str(p.relative_to(self.repo)) for p in self.repo.rglob(tree.APPLY_TEMPORARY + "*"))
+
+    def test_clean_apply_takes_the_delegates_files(self):
+        patch_bytes = self.delegate({"story.txt": LINES + "line 13\n", "new/deep/file.txt": "new\n",
+                                     "other.txt": None})
+        result = self.apply(patch_bytes)
+        self.assertEqual(result, {"applied": True, "files": ["new/deep/file.txt", "other.txt", "story.txt"],
+                                  "merged": []})
+        self.assertEqual((self.repo / "story.txt").read_text(), LINES + "line 13\n")
+        self.assertEqual((self.repo / "new/deep/file.txt").read_text(), "new\n")
+        self.assertFalse(os.path.lexists(self.repo / "other.txt"))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_leftovers_of_an_interrupted_apply_stay_out_of_the_trees_and_stop_the_next_apply_beside_them(self):
+        self.write(".gitignore", "build/\n")
+        self.commit()
+        fingerprint = tree.fingerprint(self.repo)
+        # What a crash midway through an apply leaves: a temporary file, a backup and a folder set aside (with
+        # its backups), here and in an ignored folder; and a file that only looks like one.
+        leftovers = ["sub/" + tree.APPLY_TEMPORARY + "0123456789ab.orig", tree.APPLY_TEMPORARY + "abcdef012345.tmp",
+                     tree.APPLY_TEMPORARY + "00112233aabb.dir/" + tree.APPLY_TEMPORARY + "445566778899.orig",
+                     "build/" + tree.APPLY_TEMPORARY + "fedcba987654.tmp"]
+        for relative in leftovers:
+            self.write(relative, "left\n")
+        self.assertEqual(tree.fingerprint(self.repo), fingerprint)
+        self.write(tree.APPLY_TEMPORARY + "notes.txt", "mine\n")
+        before = directory_state(self.repo)
+
+        def delegate(work):
+            self.assertEqual(tree.copy_ignored(self.repo, work)["files"], 0)
+            self.write("sub/" + tree.APPLY_TEMPORARY + "999999999999.tmp", "made by the delegate\n", root=work)
+
+        patch_bytes = self.delegate({"sub/only.txt": "changed\n", "story.txt": LINES + "line 13\n",
+                                     "copied": delegate})
+        self.assertEqual(sorted(path for path in directory_state(self.work) if not path.startswith(".git/")),
+                         [tree.APPLY_TEMPORARY + "notes.txt", ".gitignore", "image.png", "other.txt", "story.txt",
+                          "sub/" + tree.APPLY_TEMPORARY + "999999999999.tmp", "sub/only.txt"])
+        self.assertNotIn(tree.APPLY_TEMPORARY.encode() + b"9", patch_bytes)
+        self.assertEqual(sorted(f["path"] for f in tree.diff(self.work, self.base)["files"]),
+                         ["story.txt", "sub/only.txt"])
+        with self.assertRaises(TreeError) as caught:
+            self.apply(patch_bytes)
+        self.assertEqual(caught.exception.kind, "apply_failed")
+        message = str(caught.exception)
+        self.assertIn("3 file(s) or folder(s) left by an earlier apply", message)
+        for relative in (leftovers[0], leftovers[1], tree.APPLY_TEMPORARY + "00112233aabb.dir"):
+            self.assertIn(json.dumps(relative), message)
+        self.assertNotIn("build/", message)  # not beside a file the patch changes
+        self.assertNotIn("notes.txt", message)
+        self.assertIn("Restore or remove them first", message)
+        self.assertEqual(directory_state(self.repo), before)
+        # Once they are gone (one in a folder the patch does not touch may stay), the patch applies.
+        for relative in leftovers[:3]:
+            (self.repo / relative).unlink()
+        (self.repo / (tree.APPLY_TEMPORARY + "00112233aabb.dir")).rmdir()
+        self.assertEqual(self.apply(patch_bytes)["files"], ["story.txt", "sub/only.txt"])
+        self.assertEqual((self.repo / "sub/only.txt").read_text(), "changed\n")
+        self.assertEqual(self.leftovers(), [tree.APPLY_TEMPORARY + "notes.txt",
+                                            "build/" + tree.APPLY_TEMPORARY + "fedcba987654.tmp"])
+
+    def test_a_file_the_parent_edited_meanwhile_is_kept(self):
+        patch_bytes = self.delegate({"story.txt": LINES + "line 13\n"})
+        self.write("other.txt", "edited by the parent\n")
+        self.assertEqual(self.apply(patch_bytes)["merged"], [])
+        self.assertEqual((self.repo / "other.txt").read_text(), "edited by the parent\n")
+        self.assertEqual((self.repo / "story.txt").read_text(), LINES + "line 13\n")
+
+    def test_non_overlapping_edits_of_one_file_are_merged_keeping_its_mode(self):
+        patch_bytes = self.delegate({"story.txt": LINES.replace("line 10\n", "line 10 by the delegate\n")})
+        self.write("story.txt", LINES.replace("line 2\n", "line 2 by the parent\n"))
+        os.chmod(self.repo / "story.txt", 0o640)
+        result = self.apply(patch_bytes)
+        self.assertEqual((result["files"], result["merged"]), (["story.txt"], ["story.txt"]))
+        self.assertEqual((self.repo / "story.txt").read_text(),
+                         LINES.replace("line 2\n", "line 2 by the parent\n").replace("line 10\n",
+                                                                                     "line 10 by the delegate\n"))
+        self.assertEqual(stat_mode(self.repo / "story.txt"), 0o640)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_merge_keeps_the_raw_bytes(self):
+        crlf = LINES.replace("\n", "\r\n").encode()
+        self.write(".gitattributes", "*.txt text eol=lf\n")
+        self.write("story.txt", crlf)
+        self.commit()
+        patch_bytes = self.delegate({"story.txt": crlf.replace(b"line 10\r\n", b"line 10 delegate\r\n")})
+        self.write("story.txt", crlf.replace(b"line 2\r\n", b"line 2 parent\r\n"))
+        self.assertEqual(self.apply(patch_bytes)["merged"], ["story.txt"])
+        self.assertEqual((self.repo / "story.txt").read_bytes(),
+                         crlf.replace(b"line 2\r\n", b"line 2 parent\r\n").replace(b"line 10\r\n",
+                                                                                   b"line 10 delegate\r\n"))
+
+    def test_overlapping_edits_conflict_and_nothing_is_written(self):
+        patch_bytes = self.delegate({"story.txt": LINES.replace("line 5\n", "line 5 by the delegate\n"),
+                                     "added.txt": "added\n", "other.txt": "other by the delegate\n"})
+        self.write("story.txt", LINES.replace("line 5\n", "line 5 by the parent\n"))
+        error = self.conflict(patch_bytes)
+        self.assertEqual(error.paths, ["story.txt"])
+        self.assertIn('"story.txt": the delegate\'s changes overlap those made here', str(error))
+        self.assertFalse((self.repo / "added.txt").exists())
+
+    def test_binary_files_changed_on_both_sides_conflict(self):
+        patch_bytes = self.delegate({"image.png": PNG[:100]})
+        self.write("image.png", PNG[::-1])
+        error = self.conflict(patch_bytes)
+        self.assertEqual(error.paths, ["image.png"])
+        self.assertIn("binary", str(error))
+        # Unchanged here, a binary file is simply replaced.
+        self.write("image.png", PNG)
+        self.assertEqual(self.apply(patch_bytes)["files"], ["image.png"])
+        self.assertEqual((self.repo / "image.png").read_bytes(), PNG[:100])
+
+    def test_deletion_and_edit_conflict_both_ways(self):
+        patch_bytes = self.delegate({"other.txt": None, "story.txt": LINES + "line 13\n"})
+        self.write("other.txt", "edited by the parent\n")
+        (self.repo / "story.txt").unlink()
+        error = self.conflict(patch_bytes)
+        self.assertEqual(error.paths, ["other.txt", "story.txt"])
+        self.assertIn('"other.txt": the delegate deleted it, and it changed here', str(error))
+        self.assertIn('"story.txt": the delegate changed it, and here it is missing', str(error))
+
+    def test_rename_needs_the_old_file_unchanged(self):
+        body = "a body long enough to be detected as a rename\n" * 5
+        self.write("long.txt", body)
+        self.commit()
+        patch_bytes = self.delegate({"long.txt": lambda work: (work / "long.txt").rename(work / "moved.txt")})
+        self.assertIn(b"rename from long.txt", patch_bytes)
+        self.write("long.txt", body + "and a line by the parent\n")
+        self.assertEqual(self.conflict(patch_bytes).paths, ["long.txt"])
+        self.write("long.txt", body)
+        self.assertEqual(self.apply(patch_bytes)["files"], ["long.txt", "moved.txt"])
+        self.assertEqual((self.repo / "moved.txt").read_text(), body)
+        self.assertFalse(os.path.lexists(self.repo / "long.txt"))
+
+    def test_a_mode_change_needs_the_file_unchanged(self):
+        os.chmod(self.repo / "story.txt", 0o640)  # not tracked by Git: kept as it is
+        patch_bytes = self.delegate({"story.txt": lambda work: os.chmod(work / "story.txt", 0o755)})
+        self.assertIn(b"new mode 100755", patch_bytes)
+        self.write("story.txt", LINES.replace("line 1\n", "line 1 by the parent\n"))
+        error = self.conflict(patch_bytes)
+        self.assertIn("changed its mode", str(error))
+        self.write("story.txt", LINES)
+        self.apply(patch_bytes)
+        self.assertEqual(stat_mode(self.repo / "story.txt"), 0o750)
+        self.assertEqual((self.repo / "story.txt").read_text(), LINES)
+
+    def test_an_added_file_that_appeared_here_conflicts_unless_identical(self):
+        patch_bytes = self.delegate({"added.txt": "from the delegate\n"})
+        self.write("added.txt", "from the delegate\n")
+        self.assertEqual(self.apply(patch_bytes), {"applied": True, "files": ["added.txt"], "merged": []})
+        self.write("added.txt", "from the parent\n")
+        self.assertIn("a different file is here", str(self.conflict(patch_bytes)))
+        (self.repo / "added.txt").unlink()
+        (self.repo / "added.txt").mkdir()
+        self.assertIn("a folder is here", str(self.conflict(patch_bytes)))
+
+    def test_a_file_can_become_a_folder_and_emptied_folders_go(self):
+        patch_bytes = self.delegate({
+            "other.txt": lambda work: ((work / "other.txt").unlink(), self.write("other.txt/inner.txt", "in\n",
+                                                                                root=work)),
+            "sub/only.txt": None})
+        self.apply(patch_bytes)
+        self.assertEqual((self.repo / "other.txt/inner.txt").read_text(), "in\n")
+        self.assertFalse(os.path.lexists(self.repo / "sub"))
+
+    def test_a_folder_can_become_a_file_unless_it_holds_more_than_the_patch_deletes(self):
+        def replace(work):
+            shutil.rmtree(work / "sub")
+            self.write("sub", "now a file\n", root=work)
+
+        self.write("sub/deep/more.txt", "more\n")
+        self.commit()
+        patch_bytes = self.delegate({"sub": replace})
+        self.write("sub/deep/untracked.txt", "kept\n")
+        error = self.conflict(patch_bytes)
+        self.assertEqual(error.paths, ["sub"])
+        self.assertIn("holds more than the files the patch deletes", str(error))
+        (self.repo / "sub/deep/untracked.txt").unlink()
+        result = self.apply(patch_bytes)
+        self.assertEqual(result["files"], ["sub", "sub/deep/more.txt", "sub/only.txt"])
+        self.assertEqual((self.repo / "sub").read_text(), "now a file\n")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_failure_after_a_folder_became_a_file_puts_the_folder_back(self):
+        def replace(work):
+            shutil.rmtree(work / "sub")
+            self.write("sub", "now a file\n", root=work)
+
+        patch_bytes = self.delegate({"sub": replace, "zzz.txt": "last\n"})
+        before = directory_state(self.repo)
+        place = tree._place
+
+        def failing(root, step, done, object_format):
+            if step["path"] == b"zzz.txt":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return place(root, step, done, object_format)
+
+        with patch.object(tree, "_place", side_effect=failing), self.assertRaises(TreeError) as caught:
+            self.apply(patch_bytes)
+        self.assertEqual(caught.exception.kind, "apply_failed")
+        self.assertEqual(directory_state(self.repo), before)
+        self.assertEqual((self.repo / "sub/only.txt").read_text(), "only\n")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_hard_linked_files_can_both_be_changed(self):
+        os.link(self.repo / "other.txt", self.repo / "linked.txt")
+        patch_bytes = self.delegate({"other.txt": "other by the delegate\n", "linked.txt": "linked by the delegate\n"})
+        self.assertEqual(self.apply(patch_bytes)["files"], ["linked.txt", "other.txt"])
+        self.assertEqual((self.repo / "other.txt").read_text(), "other by the delegate\n")
+        self.assertEqual((self.repo / "linked.txt").read_text(), "linked by the delegate\n")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_one_of_two_hard_linked_files_can_be_deleted_and_the_other_changed(self):
+        os.link(self.repo / "other.txt", self.repo / "linked.txt")
+        patch_bytes = self.delegate({"other.txt": None, "linked.txt": "linked by the delegate\n"})
+        self.apply(patch_bytes)
+        self.assertFalse(os.path.lexists(self.repo / "other.txt"))
+        self.assertEqual((self.repo / "linked.txt").read_text(), "linked by the delegate\n")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_text_line_that_reads_like_a_submodule_is_applied(self):
+        line = "Subproject commit " + "1" * 40 + "\n"
+        patch_bytes = self.delegate({"doc.md": "Git prints:\n" + line})
+        self.assertIn(b"+" + line.encode(), patch_bytes)
+        self.assertEqual(self.apply(patch_bytes), {"applied": True, "files": ["doc.md"], "merged": []})
+        self.assertEqual((self.repo / "doc.md").read_text(), "Git prints:\n" + line)
+
+    def test_symlinked_folders_are_never_written_through(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "only.txt").write_text("only\n")
+        patch_bytes = self.delegate({"sub/only.txt": "changed by the delegate\n", "linked/new.txt": "new\n"})
+        shutil.rmtree(self.repo / "sub")
+        os.symlink(outside, self.repo / "sub")
+        os.symlink(outside, self.repo / "linked")
+        error = self.conflict(patch_bytes)
+        self.assertEqual(error.paths, ["linked/new.txt", "sub/only.txt"])
+        self.assertIn("a symbolic link is in its path", str(error))
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["only.txt"])
+        self.assertEqual((outside / "only.txt").read_text(), "only\n")
+
+    def test_a_symlink_where_a_file_is_expected_conflicts(self):
+        patch_bytes = self.delegate({"other.txt": "changed\n"})
+        (self.repo / "other.txt").unlink()
+        os.symlink(self.root / "outside.txt", self.repo / "other.txt")
+        self.assertIn("here it is a symbolic link", str(self.conflict(patch_bytes)))
+        self.assertFalse((self.root / "outside.txt").exists())
+
+    def test_a_file_changed_between_the_check_and_its_replacement_stops_everything(self):
+        patch_bytes = self.delegate({"other.txt": None, "added.txt": "added\n", "image.png": PNG[:10],
+                                     "story.txt": LINES + "line 13\n", "new/dir/file.txt": "new\n"})
+        before = directory_state(self.repo)
+        inode = os.stat(self.repo / "image.png").st_ino
+        place = tree._place
+
+        def racing(root, step, done, object_format):
+            if step["path"] == b"story.txt":  # the last one written: the others are done by now
+                self.write("story.txt", LINES.replace("line 1\n", "line 1 meanwhile\n"))
+            return place(root, step, done, object_format)
+
+        with patch.object(tree, "_place", side_effect=racing), self.assertRaises(TreeError) as caught:
+            self.apply(patch_bytes)
+        self.assertEqual((caught.exception.kind, caught.exception.paths), ("conflict", ["story.txt"]))
+        self.assertIn("changed after it was checked", str(caught.exception))
+        expected = dict(before, **{"story.txt": hashlib.sha256(
+            LINES.replace("line 1\n", "line 1 meanwhile\n").encode()).hexdigest()})
+        self.assertEqual(directory_state(self.repo), expected)
+        self.assertEqual(os.stat(self.repo / "image.png").st_ino, inode)  # the very file, put back
+        self.assertFalse(os.path.lexists(self.repo / "new"))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_any_failure_midway_undoes_what_was_done(self):
+        patch_bytes = self.delegate({"other.txt": None, "added.txt": "added\n", "image.png": PNG[:10],
+                                     "story.txt": LINES + "line 13\n", "new/dir/file.txt": "new\n"})
+        before = directory_state(self.repo)
+        place = tree._place
+
+        def failing(root, step, done, object_format):
+            if step["path"] == b"story.txt":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return place(root, step, done, object_format)
+
+        with patch.object(tree, "_place", side_effect=failing), self.assertRaises(TreeError) as caught:
+            self.apply(patch_bytes)
+        self.assertEqual(caught.exception.kind, "apply_failed")
+        self.assertIn("nothing was changed", str(caught.exception))
+        self.assertEqual(directory_state(self.repo), before)
+        self.assertFalse(os.path.lexists(self.repo / "new"))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_what_is_applied_comes_from_the_patch_not_the_work_copy(self):
+        patch_bytes = self.delegate({"added.txt": "as in the patch\n"})
+        self.write("added.txt", "edited in the work copy later\n", root=self.work)
+        self.apply(patch_bytes)
+        self.assertEqual((self.repo / "added.txt").read_text(), "as in the patch\n")
+
+    def test_a_patch_that_does_not_give_the_recorded_tree_is_refused(self):
+        patch_bytes = self.delegate({"added.txt": "added\n"})
+        self.tree = run_git(self.repo, "rev-parse", "HEAD^{tree}").decode().strip()
+        before = directory_state(self.repo)
+        with self.assertRaises(TreeError) as caught:
+            self.apply(patch_bytes)
+        self.assertEqual(caught.exception.kind, "apply_failed")
+        self.assertIn("that the runtime recorded", str(caught.exception))
+        self.assertEqual(directory_state(self.repo), before)
+
+    def test_nothing_is_written_to_the_snapshot_or_the_parents_git(self):
+        patch_bytes = self.delegate({"story.txt": LINES + "line 13\n", "big.bin": os.urandom(4096)})
+        snapshot_before = directory_state(self.objects)
+        git_before = directory_state(self.repo / ".git")
+        self.apply(patch_bytes)
+        self.assertEqual(directory_state(self.objects), snapshot_before)
+        self.assertEqual(directory_state(self.repo / ".git"), git_before)
+        self.assertEqual(sorted(p.name for p in self.objects.parent.iterdir()), ["objects", "work"])
+
+
+def stat_mode(path):
+    return os.stat(path).st_mode & 0o777
 
 
 class FingerprintTests(TreeTestCase):
@@ -904,6 +1306,358 @@ class CollectTests(TreeTestCase):
         with self.assertRaises(ValueError):
             tree.collect(self.work, ["*"], self.work / "inside")
         self.assertFalse(self.dest.exists())
+
+
+    def test_pruned_folders_are_not_walked(self):
+        self.write("mnt/data/x.txt", "mounted\n", root=self.work)
+        self.assertEqual(tree.collect(self.work, ["**/*.txt"], self.dest, pruned=("mnt/data", "out")), ["top.txt"])
+
+
+class ProjectRulesTests(TreeTestCase):
+    """project_rules(): the repository's instruction files as the snapshot holds them."""
+
+    def test_rules_come_from_the_snapshot_deduplicated_and_capped(self):
+        self.write("CLAUDE.md", "committed\n")
+        self.commit()
+        self.write("CLAUDE.md", "uncommitted rule\n")  # the snapshot takes the working tree
+        (self.repo / "AGENTS.md").symlink_to("CLAUDE.md")
+        self.write("GEMINI.md", "x" * (tree.PROJECT_RULES_LIMIT + 10))
+        base = tree.snapshot(self.repo, self.objects)
+        self.write("CLAUDE.md", "changed after the snapshot\n")
+        before = directory_state(self.repo / ".git")
+        rules = tree.project_rules(self.repo, self.objects, base)
+        self.assertEqual(directory_state(self.repo / ".git"), before)
+        self.assertEqual([(r["path"], r["source"], r["same_as"], r["truncated"]) for r in rules],
+                         [("CLAUDE.md", "CLAUDE.md", None, False), ("AGENTS.md", "CLAUDE.md", "CLAUDE.md", False),
+                          ("GEMINI.md", "GEMINI.md", None, True)])
+        self.assertEqual(rules[0]["text"], "uncommitted rule\n")
+        self.assertIsNone(rules[1]["text"])
+        self.assertEqual((len(rules[2]["text"]), rules[2]["size"]),
+                         (tree.PROJECT_RULES_LIMIT, tree.PROJECT_RULES_LIMIT + 10))
+
+    def test_links_out_of_the_tree_private_paths_and_folders_are_left_out(self):
+        outside = self.root / "outside.md"
+        outside.write_text("OUTSIDE\n")
+        (self.repo / "CLAUDE.md").symlink_to(outside)  # absolute: leads outside
+        (self.repo / "AGENTS.md").symlink_to("../outside.md")
+        self.write(".claude/CLAUDE.md", "PRIVATE\n")
+        (self.repo / "GEMINI.md").symlink_to(".claude/CLAUDE.md")  # private: not in the snapshot
+        self.write("docs/rules.md", "linked inside\n")
+        (self.repo / "loop.md").symlink_to("loop.md")
+        self.write("README.md", "readme\n")
+        base = tree.snapshot(self.repo, self.objects)
+        self.assertEqual(tree.project_rules(self.repo, self.objects, base), [])
+        self.assertEqual(tree.project_rules(self.repo, self.objects, base, names=("loop.md", "docs", "missing.md")),
+                         [])
+        for name in ("CLAUDE.md", "AGENTS.md", "GEMINI.md"):
+            (self.repo / name).unlink()
+        (self.repo / "CLAUDE.md").symlink_to("docs/rules.md")
+        self.write("AGENTS.md/nested.md", "a folder named AGENTS.md\n")
+        base = tree.snapshot(self.repo, self.objects)
+        rules = tree.project_rules(self.repo, self.objects, base)
+        self.assertEqual([(r["path"], r["source"], r["text"]) for r in rules],
+                         [("CLAUDE.md", "docs/rules.md", "linked inside\n")])
+
+    def test_a_snapshot_without_history_is_read_from_its_own_objects(self):
+        self.write("CLAUDE.md", "rule\n")
+        self.write("node_modules/pkg/index.js", "x\n")  # tracked and private: the snapshot has no parent
+        self.commit()
+        excluded = []
+        base = tree.snapshot(self.repo, self.objects, excluded)
+        self.assertEqual(excluded, ["node_modules"])
+        rules = tree.project_rules(self.repo, self.objects, base)
+        self.assertEqual([r["text"] for r in rules], ["rule\n"])
+        with self.assertRaises(TreeError):
+            tree.project_rules(self.repo, self.root / "missing", base)
+        with self.assertRaises(TreeError):
+            tree.project_rules(self.repo, self.objects, "HEAD")
+
+
+class InPlaceDiffTests(TreeTestCase):
+    """diff() of the repository itself against its snapshot (an in_place delegation)."""
+
+    def test_the_repository_is_diffed_against_its_snapshot_without_writing_its_git_directory(self):
+        self.write(".gitignore", "*.log\n")
+        self.write("a.txt", "a\n")
+        self.write("b.txt", "b\n")
+        self.commit()
+        self.write("pending.txt", "uncommitted before the start\n")
+        self.write(".env", "TOKEN=before\n")  # private and present before: not the delegate's doing
+        private = []
+        base = tree.snapshot(self.repo, self.objects, private=private)
+        self.assertEqual(private, [".env"])
+        self.write("a.txt", "changed in place\n")
+        (self.repo / "b.txt").unlink()
+        self.write("new/c.txt", "c\n")
+        self.write("noise.log", "ignored\n")
+        self.write("secrets/key.txt", "made by the delegate\n")
+        before = directory_state(self.repo / ".git")
+        target = self.root / "delegation/result.patch"
+        result = tree.diff(self.repo, base, patch_file=target, objects=self.objects)
+        self.assertEqual(directory_state(self.repo / ".git"), before)
+        self.assertEqual({f["path"]: f["status"] for f in result["files"]},
+                         {"a.txt": "modified", "b.txt": "deleted", "new/c.txt": "added"})
+        self.assertEqual(result["excluded"], [".env", "secrets"])
+        self.assertFalse(list(self.objects.parent.glob("agentrun-diff-*")))
+        # The patch reverts the changes with git apply -R.
+        run_git(self.repo, "apply", "-R", str(target))
+        self.assertEqual((self.repo / "a.txt").read_text(), "a\n")
+        self.assertEqual((self.repo / "b.txt").read_text(), "b\n")
+        self.assertFalse((self.repo / "new/c.txt").exists())
+        self.assertEqual((self.repo / "pending.txt").read_text(), "uncommitted before the start\n")
+
+    def test_mount_points_are_left_out_and_a_missing_object_folder_fails(self):
+        self.write("a.txt", "a\n")
+        self.commit()
+        base = tree.snapshot(self.repo, self.objects)
+        self.write("data/huge.bin", "mounted\n")
+        self.write("a.txt", "b\n")
+        self.mount_points.return_value = ["data"]
+        result = tree.diff(self.repo, base, objects=self.objects)
+        self.assertEqual([f["path"] for f in result["files"]], ["a.txt"])
+        with self.assertRaises(TreeError) as caught:
+            tree.diff(self.repo, base, objects=self.root / "missing")
+        self.assertEqual(caught.exception.kind, "diff_failed")
+
+
+class IgnoredFilesTests(TreeTestCase):
+    """copy_ignored(): the files Git ignores, copied into a new work copy (include_ignored)."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(".gitignore", "data/\n*.log\nbuild/\n.venv/\nlinks/\nkeys/\n")
+        self.write("code.py", "x = 1\n")
+        self.commit()
+        self.outside = self.root / "outside"
+        self.write("secret.txt", "outside the repository\n", root=self.outside)
+
+    def test_ignored_files_are_copied_but_private_paths_and_outward_links_are_not(self):
+        self.write("data/train.csv", "a,b\n")
+        self.write("data/sub/big.bin", os.urandom(1024))
+        self.write("run.log", "log\n")
+        script = self.write("build/tool.sh", "#!/bin/sh\n")
+        script.chmod(0o750)
+        os.utime(self.repo / "data/train.csv", ns=(1_000_000_000, 1_000_000_000))
+        self.write(".venv/lib/site.py", "cache\n")
+        self.write("keys/server.key", "private\n")
+        (self.repo / "links").mkdir()
+        os.symlink("../data/train.csv", self.repo / "links/inside.csv")
+        os.symlink(self.outside / "secret.txt", self.repo / "links/outside.txt")
+        os.symlink("../../outside/secret.txt", self.repo / "links/climbs.txt")
+        os.mkfifo(self.repo / "data/pipe")
+        base = self.prepared()
+        result = tree.copy_ignored(self.repo, self.work)
+        self.assertEqual((self.work / "data/train.csv").read_text(), "a,b\n")
+        self.assertEqual((self.work / "data/sub/big.bin").read_bytes(), (self.repo / "data/sub/big.bin").read_bytes())
+        self.assertEqual((self.work / "run.log").read_text(), "log\n")
+        self.assertEqual(os.stat(self.work / "build/tool.sh").st_mode & 0o777, 0o750)
+        self.assertEqual(os.stat(self.work / "data/train.csv").st_mtime_ns, 1_000_000_000)
+        self.assertEqual(os.readlink(self.work / "links/inside.csv"), "../data/train.csv")
+        for path in (".venv", "keys", "links/outside.txt", "links/climbs.txt", "data/pipe"):
+            self.assertFalse(os.path.lexists(self.work / path), path)
+        self.assertEqual(result["files"], 5)
+        self.assertEqual(result["bytes"], 4 + 1024 + 4 + 10)
+        reasons = {entry["path"]: entry["reason"] for entry in result["skipped_paths"]}
+        self.assertEqual(result["skipped"], len(reasons))
+        # Git does not list special files such as the pipe at all.
+        self.assertEqual(set(reasons), {".venv", "keys/server.key", "links/outside.txt", "links/climbs.txt"})
+        self.assertIn("private", reasons[".venv"])
+        self.assertIn("outside the work copy", reasons["links/outside.txt"])
+        # Ignored files never enter the patch.
+        self.assertEqual(tree.diff(self.work, base)["files"], [])
+        self.assertEqual(sorted(result["paths"]), [b"build/tool.sh", b"data/sub/big.bin", b"data/train.csv",
+                                                   b"links/inside.csv", b"run.log"])
+
+    def test_copied_ignored_files_stay_out_of_the_patch_when_the_copy_no_longer_ignores_them(self):
+        self.write("data/big.bin", os.urandom(64))
+        base = self.prepared()
+        copied = tree.copy_ignored(self.repo, self.work)["paths"]
+        (self.work / ".gitignore").write_text("")  # the delegate un-ignores them
+        self.write("data/new.csv", "made by the delegate\n", root=self.work)
+        changes = tree.diff(self.work, base, ignored=frozenset(copied))
+        self.assertEqual([f["path"] for f in changes["files"]], [".gitignore", "data/new.csv"])
+        self.assertNotIn(b"big.bin", changes["patch"])
+        # A partial patch (unless) leaves them out too.
+        self.assertEqual(tree.diff(self.work, base, unless=changes["tree"], ignored=frozenset(copied)),
+                         {"tree": changes["tree"], "unchanged": True})
+
+    def test_a_link_in_the_work_copy_never_leads_a_copy_out(self):
+        self.write("build/out.txt", "built\n")
+        self.write("data/x.txt", "x\n")
+        base = tree.snapshot(self.repo, self.objects)
+        tree.checkout(self.repo, self.objects, base, self.work)
+        os.symlink(self.outside, self.work / "build")  # as if the checkout held a link there
+        result = tree.copy_ignored(self.repo, self.work)
+        self.assertEqual(sorted(os.listdir(self.outside)), ["secret.txt"])
+        self.assertEqual([e["path"] for e in result["skipped_paths"]], ["build/out.txt"])
+        self.assertEqual((self.work / "data/x.txt").read_text(), "x\n")
+        self.assertEqual(result["files"], 1)
+
+    def test_a_source_folder_that_is_a_link_is_not_followed(self):
+        os.symlink(self.outside, self.repo / "data")
+        self.write("cache2/ok.txt", "ok\n")
+        (self.repo / ".gitignore").write_text("data\ncache2/\n")
+        self.commit("ignore data")
+        self.prepared()
+        result = tree.copy_ignored(self.repo, self.work)
+        self.assertFalse(os.path.lexists(self.work / "data"))
+        self.assertEqual((self.work / "cache2/ok.txt").read_text(), "ok\n")
+        self.assertEqual([e["path"] for e in result["skipped_paths"]], ["data"])
+
+    def test_large_files_are_streamed_and_a_cancel_stops_the_copy(self):
+        content = os.urandom(LARGE)
+        self.write("data/model.bin", content)
+        self.prepared()
+        result, peak = peak_allocation(tree.copy_ignored, self.repo, self.work)
+        self.assertLess(peak, LARGE // 4, "the file was read whole into memory")
+        self.assertEqual((result["files"], result["bytes"]), (1, LARGE))
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(InterruptedError):
+            tree.copy_ignored(self.repo, self.work, cancelled)
+
+    def test_mount_points_and_agentrun_files_are_left_out_and_listings_are_capped(self):
+        self.write("data/mnt/x.txt", "mounted\n")
+        self.write(".agentrun.lock", "lock\n")
+        for number in range(tree.IGNORED_LISTED + 5):
+            os.symlink("/nowhere", self.repo / "data" / f"link{number:03}")
+        self.mount_points.return_value = ["data/mnt"]
+        self.prepared()
+        result = tree.copy_ignored(self.repo, self.work)
+        self.assertFalse((self.work / "data/mnt").exists())
+        self.assertFalse((self.work / ".agentrun.lock").exists())
+        self.assertEqual(result["skipped"], tree.IGNORED_LISTED + 5)
+        self.assertEqual(len(result["skipped_paths"]), tree.IGNORED_LISTED)
+
+
+class IntegrityTests(TreeTestCase):
+    """integrity(): the Git, agent and instruction files of a work folder, hashed without following links."""
+
+    def changes(self, before, after):
+        return [(c["path"], c["change"]) for c in tree.delegate_config.changes(before, after)]
+
+    def test_sensitive_files_at_the_top_and_instruction_files_at_any_depth(self):
+        self.write("README.md", "hello\n")
+        self.write("AGENTS.md", "rules\n")
+        self.write("pkg/CLAUDE.md", "nested\n")
+        self.write(".github/workflows/ci.yml", "on: push\n")
+        self.write("src/main.py", "print()\n")
+        before = tree.integrity(self.repo)
+        self.assertEqual(self.changes(before, tree.integrity(self.repo)), [])
+        self.assertIn("AGENTS.md", before)
+        self.assertIn("pkg/CLAUDE.md", before)
+        self.assertIn(".git/config", before)
+        self.assertIn(".git/HEAD", before)
+        self.assertNotIn("README.md", before)
+        self.assertNotIn("src/main.py", before)
+        self.write("pkg/CLAUDE.md", "changed\n")
+        self.write("deep/er/GEMINI.md", "new\n")
+        self.write(".envrc", "export X=1\n")
+        self.write(".github/workflows/ci.yml", "on: [push, pull_request]\n")
+        self.write(".git/hooks/pre-push", "#!/bin/sh\n")
+        self.write(".claude/settings.json", "{}\n")
+        self.write(".gitattributes", "* filter=x\n")
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").mkdir()
+        run_git(self.repo, "config", "core.hooksPath", "hooks")
+        self.write("src/main.py", "print(1)\n")  # not sensitive
+        self.assertEqual(self.changes(before, tree.integrity(self.repo)), [
+            (".claude", "added"), (".claude/settings.json", "added"), (".envrc", "added"),
+            (".git/config", "modified"), (".git/hooks/pre-push", "added"), (".gitattributes", "added"),
+            (".github/workflows/ci.yml", "modified"), ("AGENTS.md", "type_changed"), ("deep/er/GEMINI.md", "added"),
+            ("pkg/CLAUDE.md", "modified")])
+
+    def test_refs_and_head_are_hashed_but_not_the_index(self):
+        # In place the delegate works in /workspace itself: moving a branch, HEAD or a packed ref is an alert, while
+        # the index, which the requesting agent's own `git status` rewrites, is left out.
+        self.write("README.md", "hello\n")
+        first = self.commit("first")
+        self.write("README.md", "again\n")
+        second = self.commit("second")
+        run_git(self.repo, "branch", "side", first)
+        run_git(self.repo, "tag", "v1", first)
+        run_git(self.repo, "pack-refs", "--all")
+        run_git(self.repo, "branch", "loose", first)
+        before = tree.integrity(self.repo)
+        self.assertIn(".git/refs/heads/loose", before)
+        self.assertIn(".git/packed-refs", before)
+        self.write("README.md", "staged\n")
+        run_git(self.repo, "add", "README.md")
+        run_git(self.repo, "status", "--porcelain")
+        self.assertEqual(self.changes(before, tree.integrity(self.repo)), [])
+        run_git(self.repo, "update-ref", "refs/heads/loose", second)
+        run_git(self.repo, "update-ref", "refs/heads/side", second)  # packed: now written loose
+        run_git(self.repo, "update-ref", "-d", "refs/tags/v1")  # only in packed-refs
+        run_git(self.repo, "symbolic-ref", "HEAD", "refs/heads/side")
+        self.assertEqual(self.changes(before, tree.integrity(self.repo)), [
+            (".git/HEAD", "modified"), (".git/packed-refs", "modified"), (".git/refs/heads/loose", "modified"),
+            (".git/refs/heads/side", "added")])
+
+    def test_caches_nested_repositories_and_pruned_folders_are_not_searched(self):
+        self.write(".venv/lib/pkg/AGENTS.md", "shipped\n")
+        self.write("node_modules/pkg/CLAUDE.md", "shipped\n")
+        self.write("nested/.git/hooks/AGENTS.md", "x\n")
+        self.write("mounted/data/CLAUDE.md", "x\n")
+        self.write(".agent-runs/CLAUDE.md", "x\n")
+        entries = tree.integrity(self.repo, pruned=("mounted",))
+        self.assertEqual([path for path in entries if path.endswith(".md")], [])
+
+    def test_links_are_recorded_never_followed(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "AGENTS.md").write_text("elsewhere\n")
+        (outside / "hook").write_text("#!/bin/sh\n")
+        os.symlink(outside / "AGENTS.md", self.repo / "AGENTS.md")
+        os.symlink(outside, self.repo / "linked")
+        os.symlink(outside, self.repo / ".git/hooks/linked")
+        before = tree.integrity(self.repo)
+        self.assertTrue(before["AGENTS.md"].startswith("symlink:"))
+        self.assertTrue(before[".git/hooks/linked"].startswith("symlink:"))
+        self.assertNotIn("linked/AGENTS.md", before)
+        self.assertNotIn(".git/hooks/linked/hook", before)
+        (outside / "AGENTS.md").write_text("changed elsewhere\n")  # the link itself did not change
+        self.assertEqual(self.changes(before, tree.integrity(self.repo)), [])
+        os.unlink(self.repo / "AGENTS.md")
+        os.symlink(self.root / "other", self.repo / "AGENTS.md")
+        self.assertEqual(self.changes(before, tree.integrity(self.repo)), [("AGENTS.md", "modified")])
+
+    def test_a_git_folder_replaced_by_a_link_is_unreachable(self):
+        before = tree.integrity(self.repo)
+        os.rename(self.repo / ".git", self.root / "moved.git")
+        os.symlink(self.root / "moved.git", self.repo / ".git")
+        after = tree.integrity(self.repo)
+        self.assertEqual(after[".git/config"], "unreachable")
+        self.assertIn((".git/config", "type_changed"), self.changes(before, after))
+
+    def test_limits_mark_the_entries_truncated(self):
+        for number in range(5):
+            self.write("d{}/AGENTS.md".format(number), "x\n")
+        with patch.object(tree.delegate_config, "INTEGRITY_ENTRIES", 3):
+            entries = tree.integrity(self.repo)
+        self.assertEqual(len(entries), 4)
+        self.assertIn(tree.delegate_config.TRUNCATED, entries)
+        with patch.object(tree, "INTEGRITY_WALK", 2):
+            self.assertIn(tree.delegate_config.TRUNCATED, tree.integrity(self.repo))
+        # A large file is compared by size and mtime instead of its content.
+        big = self.write("CLAUDE.md", b"a" * 2048)
+        with patch.object(tree.delegate_config, "INTEGRITY_HASH_LIMIT", 1024):
+            before = tree.integrity(self.repo)
+            self.assertRegex(before["CLAUDE.md"], r"^file:[0-7]+:size:2048:mtime:\d+$")
+            stamp = big.stat()
+            big.write_bytes(b"b" * 2048)
+            os.utime(big, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(self.changes(before, tree.integrity(self.repo)), [])  # not noticed (documented)
+
+
+class MatchTests(unittest.TestCase):
+    def test_globs_match_as_collect_matches_them(self):
+        self.assertTrue(tree.matches("src/a.py", ["src/**"]))
+        self.assertTrue(tree.matches("src/deep/a.py", ["docs/*", "src/**/*.py"]))
+        self.assertFalse(tree.matches("src/deep/a.py", ["src/*"]))
+        self.assertFalse(tree.matches("src/a.py", ["src"]))
+        self.assertFalse(tree.matches("README.md", []))
+        with self.assertRaises(ValueError):
+            tree.matches("a", ["../x"])
 
 
 if __name__ == "__main__":

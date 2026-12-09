@@ -133,7 +133,8 @@ class SlipThroughTests(GuardTestCase):
                 self.assertBlocked("block_dangerous_command", bash(command))
         for command in ("cd /workspace\npip install foo", "python -m pip install x", "uv run pip install x",
                         "uv run python -m pip install x", "uv run -m pip install x", "python3 -W ignore -m pip list",
-                        "timeout 60 /usr/local/bin/pip3 install x", "echo ok\nuv pip install x"):
+                        "timeout 60 /usr/local/bin/pip3 install x", "echo ok\nuv pip install x",
+                        "uv run -w x pip install requests"):
             with self.subTest(command=command):
                 self.assertFalse(V1_DIRECT_PIP_RE.search(command) or V1_UV_PIP_MUTATE_RE.search(command))
                 self.assertBlocked("check_pip_forbidden", bash(command))

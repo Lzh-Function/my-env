@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import shlex
@@ -26,9 +27,10 @@ class SupportedAgentTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.home = self.root / "home"
         self.home.mkdir()
-        self.env = dict(os.environ, HOME=str(self.home))
-        self.env.pop("AGENTRUN_SECRETS_FILE", None)
-        self.env.pop("AGENTRUN_EXTENSIONS_FILE", None)
+        # The hooks default to the real /runs (and the inbox of the session running the tests) without these.
+        self.env = dict(os.environ, HOME=str(self.home), AGENTRUN_DIR=str(self.root / "runs"))
+        for key in ("AGENTRUN_SECRETS_FILE", "AGENTRUN_EXTENSIONS_FILE", "PROCWATCH_DIR", "PROCWATCH_NOTIFY_INBOX"):
+            self.env.pop(key, None)
 
     def run_cli(self, *args, launcher=LAUNCHER):
         return subprocess.run([str(launcher), *map(str, args)], cwd=self.root, env=self.env,
@@ -640,8 +642,10 @@ class SupportedAgentTests(unittest.TestCase):
             result = self.run_hook("session_log", payload, AGENTRUN_TIMEZONE="Asia/Tokyo")
             answer = json.loads(result.stdout)
             self.assertEqual(answer["decision"], "block")
-            self.assertRegex(answer["reason"], r"/runs/live/session_log\.md .*`- \d{4}-\d{2}-\d{2} \d{2}:\d{2} <")
-            self.assertLess(len(answer["reason"]), 320)  # a short instruction keeps the extra turn cheap
+            self.assertRegex(answer["reason"], re.escape(f"{self.root}/runs/live/session_log.md")
+                             + r" .*`- \d{4}-\d{2}-\d{2} \d{2}:\d{2} <")
+            # A short instruction keeps the extra turn cheap (measured as in a run, whose folder is /runs).
+            self.assertLess(len(answer["reason"].replace(str(self.root), "")), 320)
             self.assertIn("exactly `.`", answer["reason"])  # a fixed final message, not a repeated answer
             # Once the agent wrote the line and stops again, it is let go.
             result = self.run_hook("session_log", dict(payload, stop_hook_active=True))

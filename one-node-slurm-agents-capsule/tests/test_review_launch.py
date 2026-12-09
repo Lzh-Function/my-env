@@ -1,5 +1,6 @@
 """Exercise the actual capsule supervisor without Slurm or a model request."""
 
+import io
 import json
 import os
 import shlex
@@ -7,15 +8,59 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-import test_cross_review as fixtures
+import test_cross_review as fixtures  # first: it puts the runtime on sys.path
+import review_launch
 from review_launch import (
     update_antigravity_mcp_environment,
     update_codex_mcp_environment,
     update_review_mcp,
 )
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class StopDelegationsTests(unittest.TestCase):
+    """What the end of the session prints about delegation (review_launch.stop_delegations)."""
+
+    def stop(self, outcome, announce=True):
+        def end_session():
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        terminal = Terminal()
+        with patch.dict(sys.modules, {"delegate": types.SimpleNamespace(end_session=end_session)}), \
+                patch.object(sys, "stderr", terminal):
+            review_launch.stop_delegations(announce)
+        return terminal.getvalue()
+
+    def test_interrupted_delegations_are_only_counted_the_host_lists_them(self):
+        output = self.stop([
+            {"id": "d-20261208-120000-aaaaaa", "agent": "codex", "title": "Fix \x1b[31mtests\n",
+             "patch": "/runs/artifacts/delegations/d-20261208-120000-aaaaaa/result.patch"},
+            {"id": "d-20261208-120000-bbbbbb", "agent": "claude", "title": "t", "patch": None}])
+        lines = output.splitlines()
+        self.assertTrue(lines[0].startswith("  委任サービスを停止しています… 完了（"), lines)
+        # The container's /runs paths mean nothing on the host: delegations_view.py session-end names them there.
+        self.assertEqual(lines[1:], ["  委任した作業 2 件を中断しました（パッチは終了後に表示します）"])
+        self.assertNotIn("/runs/", output)
+
+    def test_nothing_interrupted_unused_failed_and_batch(self):
+        self.assertEqual(self.stop([]).count("\n"), 1)
+        self.assertIn("使っていません", self.stop(None))
+        failed = self.stop(RuntimeError("the delegation service still holds its lock"))
+        self.assertIn(" 失敗\nagentrun: 委任サービスを停止できませんでした: RuntimeError: the delegation service still "
+                      "holds its lock\n", failed)
+        # Nobody watches a batch run's terminal: nothing but a failure is written.
+        self.assertEqual(self.stop([{"id": "d-1", "agent": "codex", "title": "t", "patch": None}], announce=False), "")
 
 
 class ReviewLaunchTests(unittest.TestCase):
@@ -243,6 +288,10 @@ sys.exit(42)
             self.assertEqual(state["turns"][0]["status"], "interrupted")
             log = (fixture.run / "delegations/service.log").read_text()
             self.assertIn("end of session: stopping the delegation service (process " + str(holder.pid) + ")", log)
+            # The host's end-of-session summary reads what was interrupted (no work copy: no patch).
+            summary = json.loads((fixture.run / "delegations/session_end.json").read_text())
+            self.assertEqual(summary["interrupted"], [{"id": directory.name, "agent": "codex", "title": "t",
+                                                       "patch": None}])
         else:
             self.assertFalse((fixture.run / "delegations").exists())
         worker_state = json.loads((fixture.root / "worker-state.json").read_text())

@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
+import safe_files
 from agent_cli import (DEFAULT_REVIEWER, EFFORT_NAME, IDENT, MODEL_NAME, PROVIDERS, ProviderError, Reviewer,
                        cleanup_recorded_processes)
 from review_snapshot import (
@@ -54,6 +55,11 @@ from review_schema import (  # noqa: F401 -- re-exported
 )
 
 TERMINAL = {"success", "failed", "cancelled", "timeout"}
+# Delegations (delegate.py) in RUN/delegations/<id>/state.json: those still at work in /workspace itself make a
+# review's snapshot catch their changes half-made (see in_place_delegations).
+DELEGATION_ID = re.compile(r"d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+DELEGATION_ACTIVE = ("queued", "installing", "running")
+DELEGATION_STATE_LIMIT = 4 * 1024 * 1024
 # Rejected reviewer output is returned to the same conversation this many times before failing.
 REPAIR_TURNS = 3
 # Failures the reviewer may recover from in the same round with review_retry, so a new round
@@ -100,6 +106,28 @@ def check_model_selection(provider, selection, models):
     if entry is not None and effort not in entry["efforts"]:
         supported = ", ".join(entry["efforts"]) or "none"
         raise ProviderError("invalid_model", f"{model} does not support effort {effort}; supported: {supported}")
+
+
+def in_place_delegations(run):
+    """IDs of the delegations working in /workspace itself (in_place) that have not ended, read from
+    RUN/delegations/*/state.json. The agent can write those files: each is read without following links, up to
+    DELEGATION_STATE_LIMIT bytes, and one that cannot be read or has another shape is passed over."""
+    folder = Path(run) / "delegations"
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    found = []
+    for name in sorted(os.listdir(folder)):
+        if not DELEGATION_ID.fullmatch(name):
+            continue
+        try:
+            raw = safe_files.read(folder / name / "state.json", run, DELEGATION_STATE_LIMIT)
+            state = json.loads(raw) if len(raw) <= DELEGATION_STATE_LIMIT else None
+        except (OSError, ValueError):
+            continue
+        if isinstance(state, dict) and state.get("workspace") == "in_place" \
+                and state.get("status") in DELEGATION_ACTIVE:
+            found.append(name)
+    return found
 
 
 def load(path):
@@ -775,7 +803,13 @@ class Reviews:
         )
         self.event(state, "prepared", request_id=params["request_id"])
         # spawn is deferred until call() has persisted the idempotency record.
-        return self.public(state)
+        result = self.public(state)
+        busy = in_place_delegations(self.run)
+        if busy:
+            result["warning"] = ("Delegation " + ", ".join(busy) + " works in /workspace itself (in_place) and has "
+                                 "not ended, so this review's snapshot may hold its changes half-made. Consider "
+                                 "waiting for it (agent-delegate wait ID) and starting the review again.")
+        return result
 
     def spawn(self, state, message=None):
         cancelled = threading.Event()

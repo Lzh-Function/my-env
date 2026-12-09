@@ -16,7 +16,7 @@ import re
 import sys
 
 sys.dont_write_bytecode = True  # no __pycache__ beside the hooks (the folder is shared, often read-only)
-from shell_words import COMMAND_START, guard_command, name, refused
+from shell_words import COMMAND_START, UV_VALUE_OPTIONS, guard_command, name, refused
 
 # Direct pip invocations are forbidden entirely
 _DIRECT_PIP_RE = re.compile(r"(^|[|;&]\s*)pip[0-9.]*\s", re.IGNORECASE)
@@ -36,16 +36,6 @@ FALLBACK_RE = re.compile(
     r"|python[0-9.]*\s+(-\S+\s+)*-m\s*pip\b)",
     re.IGNORECASE | re.MULTILINE,
 )
-# uv options that take a value (as the next word); the command of `uv run` comes after them.
-UV_VALUE_OPTIONS = {
-    "--directory", "--project", "--config-file", "--cache-dir", "--color", "--python", "-p", "--with",
-    "--with-editable", "--with-requirements", "--package", "--extra", "--group", "--only-group", "--no-group",
-    "--env-file", "--index", "--index-url", "-i", "--extra-index-url", "--default-index", "--find-links", "-f",
-    "--python-platform", "--index-strategy", "--keyring-provider", "--resolution", "--prerelease",
-    "--exclude-newer", "--link-mode", "--refresh-package", "--reinstall-package", "--upgrade-package", "-P",
-    "--no-binary-package", "--no-build-package", "--config-setting", "-C", "--fork-strategy",
-    "--allow-insecure-host", "--no-sources-package",
-}
 
 
 def python_runs_pip(argv: list[str]) -> bool:

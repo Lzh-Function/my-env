@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """CLI and socket client for delegating work to another agent CLI (claude, codex, agy).
 
-The delegate works in a private copy of the repository; the runtime computes its changes as a patch,
-which you review and apply (or discard). The service starts on first use and runs until the session
+The delegate works in a private copy of the repository (or, with --workspace in_place, in /workspace
+itself); the runtime computes its changes as a patch, which you review and apply (or discard). The service starts on first use and runs until the session
 ends. See `agent-delegate COMMAND --help`.
 """
 
@@ -43,9 +43,9 @@ RESPONSE_LIMIT = 40 * 1024 * 1024
 START_SECONDS = 30
 STILL_RUNNING = 124  # the exit code of `wait` while the delegation runs (as procwatch wait)
 WAIT_STEP = 20  # seconds one wait request may block on the service
-# Seconds the client waits for an answer: a start snapshots the workspace, an apply runs git apply and
+# Seconds the client waits for an answer: a start snapshots the workspace, an apply merges file by file and
 # a model listing may install the CLI first.
-TIMEOUTS = {"start": 900, "apply": 900, "agents": 900, "wait": WAIT_STEP + 30}
+TIMEOUTS = {"start": 900, "apply": 900, "agents": 900, "wait": WAIT_STEP + 30, "events": WAIT_STEP + 30}
 ACTIVE = ("queued", "installing", "running")
 # Set by `agent-delegate mcp` before it execs uv: the PID of the agent CLI that started the MCP server. The
 # server itself runs in uv's ephemeral environment (its PATH and VIRTUAL_ENV), which the service and every
@@ -247,14 +247,38 @@ def call(action, params, timeout=None):
     return result["result"]
 
 
-def wait(ident, seconds):
-    """Wait up to seconds for the delegation to end; the last summary."""
+def wait(ident, seconds, verbose=False):
+    """Wait up to seconds for the delegation to end; the last summary (with progress when verbose). A delegation
+    of an earlier run of the session answers at once (stale)."""
     deadline = time.monotonic() + seconds
     while True:
         remaining = max(0, deadline - time.monotonic())
-        state = call("wait", {"id": ident, "timeout_seconds": min(WAIT_STEP, remaining)})
-        if state["status"] not in ACTIVE or time.monotonic() >= deadline:
+        state = call("wait", {"id": ident, "timeout_seconds": min(WAIT_STEP, remaining), "verbose": verbose})
+        if state["status"] not in ACTIVE or state.get("stale") or time.monotonic() >= deadline:
             return state
+
+
+def follow(ident, seconds, after=None):
+    """Print each new runtime event of the delegation as one JSON line (from index after, else from now on)
+    until it settles or seconds pass, then its summary as one line {"summary": ...}; that summary."""
+    deadline = time.monotonic() + seconds
+    if after is None:
+        answer = call("events", {"id": ident})
+        if answer.get("stale"):
+            print(json.dumps({"summary": answer}, ensure_ascii=False), flush=True)
+            return answer
+        after = answer["next"]
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        answer = call("events", {"id": ident, "after": after, "timeout_seconds": min(WAIT_STEP, remaining)})
+        for event in answer["events"]:
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+        after = answer["next"]
+        if (answer["settled"] and not answer["more"]) or time.monotonic() >= deadline:
+            break
+    state = answer if answer.get("stale") else call("status", {"id": ident})
+    print(json.dumps({"summary": state}, ensure_ascii=False), flush=True)
+    return state
 
 
 def text_argument(inline, path, name):
@@ -279,18 +303,47 @@ def main():
     start.add_argument("--model")
     start.add_argument("--effort")
     start.add_argument("--timeout-minutes", type=float, help="Stop each turn after this long (default: no limit)")
+    start.add_argument("--workspace", choices=("isolated", "in_place"),
+                       help="isolated (default): a private copy of the repository; in_place: /workspace itself "
+                            "(do not edit it yourself meanwhile; one at a time; no apply, revert with git apply -R)")
+    start.add_argument("--include-ignored", action="store_true", default=None,
+                       help="isolated only: also copy the files Git ignores, except private paths such as .venv")
+    start.add_argument("--path", action="append", dest="paths", metavar="GLOB",
+                       help="Write scope (repeatable; 'src/**' for a folder): apply refuses changes outside it "
+                            "unless --allow-outside-scope; with in_place it is advisory (changes are only listed)")
+    start.add_argument("--no-gpu", action="store_false", dest="gpu", default=None,
+                       help="Hide the GPUs from the delegate (CUDA_VISIBLE_DEVICES empty)")
+    start.add_argument("--continue-from", metavar="ID",
+                       help="Continue the conversation of an ended delegation (also one of an earlier run of this "
+                            "session) in a new delegation working on the current repository; same --agent; only "
+                            "the conversation carries over (give --review, --path, --model etc. again)")
+    start.add_argument("--review", choices=("auto", *sorted(CLI_NAMES)), metavar="AGENT|auto",
+                       help="Have cross-review check each turn's new non-empty patch with this reviewer (auto: a "
+                            "logged-in provider other than yours and the delegate's); see review_id")
     waiting = sub.add_parser("wait", help="Wait until the delegation ends (exit 124 while it still runs)")
     waiting.add_argument("id")
     waiting.add_argument("--timeout", type=float, default=540, help="Seconds to wait at most (default 540)")
     status = sub.add_parser("status", help="Short state of one or every delegation")
     status.add_argument("id", nargs="?")
+    for command in (waiting, status):
+        command.add_argument("--verbose", action="store_true",
+                             help="Add the running turn's progress (elapsed time, output, tool calls, last tool)")
+    waiting.add_argument("--follow", action="store_true",
+                         help="Print each new runtime event (status, tool call names, stalls) as one JSON line "
+                              "until it ends or --timeout passes, then {\"summary\": ...}; exit codes as without it")
+    waiting.add_argument("--after", type=int, metavar="INDEX",
+                         help="With --follow: start at this event index (an earlier line's index + 1) instead of now")
     sub.add_parser("result", help="Changed files, patch, outputs and the delegate's report").add_argument("id")
     reply = sub.add_parser("reply", help="Send the delegate a message: its next turn in the same conversation")
     reply.add_argument("id")
     reply.add_argument("--message")
     reply.add_argument("--message-file")
     sub.add_parser("retry", help="Run the last turn again after a failure").add_argument("id")
-    sub.add_parser("apply", help="Apply the delegation's patch to /workspace").add_argument("id")
+    apply = sub.add_parser("apply", help="Apply the delegation's patch to /workspace, merging file by file with "
+                                         "changes made there meanwhile; all or nothing (conflict: nothing written)")
+    apply.add_argument("id")
+    apply.add_argument("--allow-outside-scope", action="store_true", default=None,
+                       help="Also apply changes outside the delegation's paths (check them first)")
     sub.add_parser("cancel", help="Stop a running delegation").add_argument("id")
     sub.add_parser("discard", help="Delete the work copy (records stay)").add_argument("id")
     for name in ("start", "reply", "retry", "apply"):
@@ -306,9 +359,14 @@ def main():
         os.execvp("uv", ["uv", "run", "--no-project", "--python", "/usr/bin/python3", "--with", "mcp==1.26.0",
                          "python", str(HERE / "delegate_mcp.py")])
     if action == "wait":
-        state = wait(options["id"], options["timeout"])
-        print(json.dumps(state, ensure_ascii=False, indent=2))
-        return STILL_RUNNING if state["status"] in ACTIVE else 0
+        if options["after"] is not None and not options["follow"]:
+            raise ValueError("--after は --follow と一緒に指定してください")
+        if options["follow"]:
+            state = follow(options["id"], options["timeout"], options["after"])
+        else:
+            state = wait(options["id"], options["timeout"], options["verbose"])
+            print(json.dumps(state, ensure_ascii=False, indent=2))
+        return STILL_RUNNING if state["status"] in ACTIVE and not state.get("stale") else 0
     if action == "start":
         if (options["task"] is None) == (options["task_file"] is None):
             raise ValueError("--task か --task-file のどちらか一方を指定してください")

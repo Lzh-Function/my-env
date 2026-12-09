@@ -7,7 +7,7 @@ check_pip_forbidden.py and check_sbatch_forbidden.py import it from their own fo
 commands(text) splits the line at newlines, ; & | ( ) and backquotes, follows $( ), `...`,
 <( ), `bash -c '...'` and `eval`, removes quotes and backslashes the way the shell does, and
 drops what comes before the program that really runs: VAR=value, `!`, `if`/`then`/`do`/...,
-and wrappers such as env, timeout, nice, nohup, command, exec, time, stdbuf, xargs. Each
+and wrappers such as env, timeout, nice, nohup, command, exec, time, stdbuf, xargs, `uv run`. Each
 command comes back as its words, the program first (`/usr/bin/ssh` stays a path: name()
 gives `ssh`). words(text) gives every word and redirection target, for path checks.
 
@@ -28,6 +28,22 @@ RESERVED = {"!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "wh
             "case", "esac", "coproc", "[[", "]]"}
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "busybox"}
 MAX_DEPTH = 8
+# uv options that take a value (as the next word); the command of `uv run` (and of `uvx`, `uv tool run`, whose
+# --from takes one too) comes after them.
+UV_VALUE_OPTIONS = {
+    "--directory", "--project", "--config-file", "--cache-dir", "--color", "--python", "-p", "--with",
+    "--with-editable", "--with-requirements", "--package", "--extra", "--group", "--only-group", "--no-group",
+    "--env-file", "--index", "--index-url", "-i", "--extra-index-url", "--default-index", "--find-links", "-f",
+    "--python-platform", "--index-strategy", "--keyring-provider", "--resolution", "--prerelease",
+    "--exclude-newer", "--link-mode", "--refresh-package", "--reinstall-package", "--upgrade-package", "-P",
+    "--no-binary-package", "--no-build-package", "--config-setting", "-C", "--fork-strategy",
+    "--allow-insecure-host", "--no-sources-package", "--from", "-w", "--no-extra", "--no-editable-package",
+    "--upgrade-group", "--prerelease-package", "--exclude-newer-package", "--config-settings-package",
+    "--no-build-isolation-package", "-c", "--constraints", "-b", "--build-constraints", "--overrides",
+    "--torch-backend",
+}
+# The uv subcommands that run a command: `uv run CMD`, `uv tool run CMD` (uvx CMD).
+UV_RUNS = (["run"], ["tool", "run"])
 
 
 def _join(parts) -> str:
@@ -249,6 +265,43 @@ class _Splitter:
             i += 1
         return self.closed(i) + 1
 
+    def array(self, i: int) -> int:
+        """`NAME=( ... )` with its `(` at i: the elements join the assignment word, and their $( ), `...`, <( )
+        and >( ) are split as scripts of their own. The index after the `)`."""
+        text = self.text
+        end = self.closed(_closing(text, i + 1))
+        j, quoted = i + 1, False
+        while j < end:
+            c = text[j]
+            if c == "\\":
+                j += 2
+            elif c == "'" and not quoted:
+                close = text.find("'", j + 1)
+                j = end if close < 0 else close + 1
+            elif c == "$" and not quoted and text.startswith("$'", j):
+                j += 2
+                while j < end and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                j += 1
+            elif c == '"':
+                quoted = not quoted
+                j += 1
+            elif c == "$" and text.startswith("${", j):
+                j = _closing(text, j + 2, "{", "}") + 1
+            elif (c == "$" or (c in "<>" and not quoted)) and text.startswith("(", j + 1):
+                close = _closing(text, j + 2)
+                self.substitute(text[j + 2:close])
+                j = close + 1
+            elif c == "`":
+                close = _backquote_end(text, j + 1)
+                self.substitute(text[j + 1:close])
+                j = close + 1
+            else:
+                self.expands = self.expands or (c in "*?[{" and not quoted)
+                j += 1
+        self.word.append(text[i:end + 1])
+        return end + 1
+
     def run(self) -> list[tuple[list[str], list[str]]]:
         text, n, i = self.text, len(self.text), 0
         while i < n:
@@ -322,6 +375,8 @@ class _Splitter:
                     self.redirect = True
                 while i < n and text[i] in " \t":
                     i += 1
+            elif c == "(" and self.in_word and ASSIGNMENT.fullmatch("".join(self.word)):
+                i = self.array(i)  # NAME=( ... ): an array's elements, not a subshell
             elif c in ";&|()":
                 self.end_command()
                 i += 1
@@ -452,6 +507,30 @@ def _unwrap(words: list[str], depth: int, state: _State) -> list[tuple[list[str]
             if depth < MAX_DEPTH and i < len(args):
                 found.extend(_split(" ".join(args[i:]), depth + 1, state))
             return found
+        elif program in ("uv", "uvx"):
+            i, sub = 1, ([] if program == "uv" else ["tool", "run"])
+            while i < len(args):
+                arg = args[i]
+                if arg == "--" and sub in UV_RUNS:
+                    i += 1
+                    break
+                if sub in UV_RUNS and (arg == "--module" or arg.startswith(("--module=", "-m"))):
+                    i = len(args)  # `uv run -m MODULE`: no command word
+                elif arg in UV_VALUE_OPTIONS:
+                    i += 2
+                elif arg.startswith("-"):
+                    i += 1
+                elif sub in UV_RUNS:
+                    break  # the command uv runs
+                elif sub + [arg] in (["run"], ["tool"], ["tool", "run"]):
+                    sub.append(arg)
+                    i += 1
+                else:
+                    break
+            if sub not in UV_RUNS or i >= len(args):
+                break  # another uv subcommand, or `uv run -m MODULE` / a script with no command word
+            seen += args[:i]
+            args = args[i:]
         elif program in SHELLS:
             script = _shell_script(args)
             if script is not None and depth < MAX_DEPTH:

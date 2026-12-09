@@ -12,7 +12,7 @@ from pathlib import Path
 
 from history_export import history_root
 from history_index import RUN_TIME, history_json, first_request, load_titles, log_lines, one_line
-from obsidian_note import FORMAT, GUIDE, obsidian_body, zone
+from obsidian_note import FORMAT, GUIDES, obsidian_body, zone
 from sessions import safe_text
 
 
@@ -269,6 +269,7 @@ def with_session_log(body, conversation):
         return body
     lines = log_lines(conversation.session_log)
     section = "## セッションログ\n\n" + "\n".join(" ".join(line.split()) for line in lines)
-    if body.startswith(GUIDE + "\n\n"):
-        return GUIDE + "\n\n" + section + "\n\n" + body[len(GUIDE) + 2:]
+    for guide in GUIDES:
+        if body.startswith(guide + "\n\n"):
+            return guide + "\n\n" + section + "\n\n" + body[len(guide) + 2:]
     return section + "\n\n" + body

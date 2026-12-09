@@ -649,6 +649,29 @@ class PlanTests(Base):
         self.assertIn("--env AGENTRUN_RELAY_IDLE_AFTER_ENTER=30", result.stdout)
         self.assertIn("--env AGENTRUN_RELAY_OUTPUT_QUIET=2", result.stdout)
 
+    def test_the_delegation_settings_reach_the_container_when_valid(self):
+        # The delegation service runs in the worker's environment and refuses to start on a bad value.
+        env = dict(self.env, AGENTRUN_DELEGATE_MIN_FREE_MB="0", AGENTRUN_DELEGATE_CODEX_SANDBOX="off")
+        result = self.cli("dry-run", "assist", "--no-secrets", "--no-gh-broker", env=env)
+        self.assertIn("--env AGENTRUN_DELEGATE_MIN_FREE_MB=0", result.stdout)
+        self.assertIn("--env AGENTRUN_DELEGATE_CODEX_SANDBOX=off", result.stdout)
+        result = self.cli("dry-run", "assist", "--no-secrets", "--no-gh-broker")
+        self.assertNotIn("AGENTRUN_DELEGATE_", result.stdout)
+        for key, value, words in (("AGENTRUN_DELEGATE_MIN_FREE_MB", "-1", "0 以上の整数"),
+                                  ("AGENTRUN_DELEGATE_MIN_FREE_MB", "2G", "0 以上の整数"),
+                                  ("AGENTRUN_DELEGATE_MIN_FREE_MB", " 100", "0 以上の整数"),
+                                  ("AGENTRUN_DELEGATE_CODEX_SANDBOX", "on", "auto か off"),
+                                  ("AGENTRUN_DELEGATE_CODEX_SANDBOX", "Auto", "auto か off")):
+            with self.subTest(key=key, value=value):
+                result = self.cli("dry-run", "assist", "--no-secrets", "--no-gh-broker", expected=2,
+                                  env=dict(self.env, **{key: value}))
+                self.assertIn(key, result.stderr)
+                self.assertIn(words, result.stderr)
+                result = self.cli("experiment", "--no-secrets", "--no-gh-broker", "--repo", str(self.repo), "x",
+                                  expected=2, env=dict(self.env, **{key: value}))
+                self.assertIn(words, result.stderr)
+                self.assertFalse((self.repo / ".agent-runs").exists())
+
 
 class CleanupTests(Base):
     """Group G1 (4) and (5): the clean-up after a session and the repository lock."""

@@ -125,10 +125,11 @@ wizard_tools() {
     local extend='スキル・拡張の追加と目標ファイルの作成'
     local tmux='tmux（セッションの窓に入る・tmux の窓で起動するかの設定）'
     local all_sessions='全部止める・全部再開する（動いているセッションを記録して一括で止め、あとで一括で再開する）'
+    local delegations='委任した作業を見る（run を選んで、一覧・中身・中止の依頼）'
     local choice rc
     while :; do
         rc=0
-        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend" "$hold" "$tmux" "$all_sessions")" || rc=$?
+        choice="$(wizard_select 'その他の機能 — どれを使いますか？' "$ps" "$runs" "$history" "$templates" "$auth" "$dry" "$check" "$extend" "$hold" "$tmux" "$all_sessions" "$delegations")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$ps") wizard_exec '実行中の agentrun' wizard_python active.py || rc=$? ;;
@@ -136,6 +137,7 @@ wizard_tools() {
             "$tmux") wizard_tmux || rc=$?; [ "$WIZARD_DONE" -eq 0 ] || return "$rc" ;;
             "$all_sessions") wizard_all_sessions || rc=$?; [ "$WIZARD_DONE" -eq 0 ] || return "$rc" ;;
             "$runs") wizard_runs || rc=$? ;;
+            "$delegations") wizard_delegations || rc=$? ;;
             "$history") wizard_history || rc=$? ;;
             "$templates") wizard_template_manage || rc=$?; WIZARD_TEMPLATE_CACHE='' ;;
             "$auth") wizard_auth || rc=$? ;;
@@ -329,6 +331,70 @@ wizard_run_actions() {
             "$template") wizard_run_template "$run" || rc=$? ;;
             "$resume") _AGENTRUN_ASK_NAME=1 wizard_exec '会話の再開' wizard_cli resume "$run" || rc=$? ;;
             "$message") wizard_run_message "$run" || rc=$? ;;
+        esac
+        wizard_menu_rc "$rc" || return $?
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Delegated work (agent-delegate): pick a run, then one of its delegations
+# ---------------------------------------------------------------------------
+
+wizard_delegations() {
+    local rc=0 WIZARD_RUN=''
+    while :; do
+        rc=0
+        wizard_pick_run || rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+        wizard_run_delegations "$WIZARD_RUN" || rc=$?
+        wizard_menu_rc "$rc" || return $?
+    done
+}
+
+wizard_run_delegations() {
+    local run="$1" ident flag label choice action rc index out err errfile
+    local show='中身を見る（状態・変更したファイル・result.md）'
+    local cancel='中止を依頼する（動いているセッションの委任サービスが数秒のうちに止めます）'
+    while :; do
+        rc=0
+        # One line per delegation: ID, 1 when a cancel can be requested, label (delegations_view.py choices).
+        # Its stderr names what it could not read: shown, never taken for "no delegations".
+        errfile="$(mktemp)"
+        out="$(wizard_python delegations_view.py choices "$run" 2>"$errfile")" || rc=$?
+        err="$(cat "$errfile")"
+        rm -f "$errfile"
+        if [ "$rc" -ne 0 ]; then
+            wizard_banner "委任した作業の記録を読めません: $err" || return $?
+            return 0
+        fi
+        [ -z "$err" ] || wizard_banner "$err" || return $?
+        local -a ids=() flags=() labels=()
+        while IFS=$'\t' read -r ident flag label; do
+            [ -n "$ident" ] || continue
+            ids+=("$ident") flags+=("$flag") labels+=("$label")
+        done <<< "$out"
+        if [ "${#ids[@]}" -eq 0 ]; then
+            wizard_banner "$(basename "$run") には委任した作業の記録がありません（再開をまたいで保存した、同じ会話のほかの run の分も含めて）。" || return $?
+            return 0
+        fi
+        choice="$(wizard_select "$(basename "$run") の委任した作業 — どれを見ますか？（この run の分を古い順に、そのあとに同じ会話のほかの run の分。ほかの run のものは括弧内に run）" "${labels[@]}")" || rc=$?
+        [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
+        for index in "${!labels[@]}"; do
+            [ "${labels[index]}" = "$choice" ] && break
+        done
+        ident="${ids[index]}"
+        action="$show"
+        if [ "${flags[index]}" = 1 ]; then
+            action="$(wizard_select "$choice"$'\n\n'"この委任をどうしますか？" "$show" "$cancel")" || rc=$?
+            [ "$rc" -ne 10 ] || continue
+            [ "$rc" -eq 0 ] || return "$rc"
+        fi
+        case "$action" in
+            "$show") wizard_exec "委任した作業 $ident" wizard_cli delegations show "$run" "$ident" || rc=$? ;;
+            "$cancel")
+                if wizard_confirm "$ident の中止を依頼しますか？（委任先がそれまでに変えたファイルはパッチに残ります）" 0; then
+                    wizard_exec '委任した作業の中止の依頼' wizard_cli delegations cancel "$run" "$ident" || rc=$?
+                else rc=$?; [ "$rc" -eq 1 ] && rc=0; fi ;;
         esac
         wizard_menu_rc "$rc" || return $?
     done

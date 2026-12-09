@@ -235,6 +235,18 @@ class RelayTests(unittest.TestCase):
         session.wait(lambda: session.submitted(), "nothing was submitted")
         self.assertTrue(session.submitted()[0].endswith("\nline one\nline two"), session.submitted())
 
+    def test_note_on_a_message_typed_while_a_delegation_runs(self):
+        # §7.7 of docs/DELEGATION_DESIGN.md: the relay types the same note as the hooks deliver.
+        session = self.session()
+        folder = session.run / "delegations/d-20261208-101500-abcdef"
+        folder.mkdir(parents=True)
+        (folder / "state.json").write_text(json.dumps({"status": "running", "updated_at": time.time()}))
+        inbox.put(session.live, "user", "hello")
+        session.wait(lambda: session.submitted(), "the message was not submitted")
+        [submitted] = session.submitted()
+        self.assertTrue(submitted.startswith("［ユーザーからの伝言 "), submitted)
+        self.assertEqual(submitted.split("\n", 1)[1], "hello\n" + inbox.DELEGATION_NOTE)
+
     def test_draft_holds_the_message_until_it_is_sent(self):
         session = self.session()
         session.type(b"abc")
@@ -323,6 +335,17 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(messages.last_output, 0.0)
         messages.shown(b"\x1b[?25lworking")
         self.assertGreater(messages.last_output, 0.0)
+
+    def test_without_session_json_the_agent_is_the_program_not_a_folder(self):
+        # A temporary folder such as /scratch/claude/... used to make every command look like Claude Code.
+        missing = Path("/nonexistent")
+        for command, agent in ((["python3", "/scratch/claude/claude-1/s/fake.py"], None),
+                               (["/usr/local/bin/claude", "--resume", "x"], "claude"),
+                               (["bash", "-l", "-c", "cd /home/me/claude/work && exec codex resume"], "codex"),
+                               (["/opt/codex/bin/agy", "--cwd", "/runs/x"], "antigravity"),
+                               (["bash", "-c", "claude || codex"], None)):
+            with self.subTest(command=command):
+                self.assertEqual(relay.detect_agent(missing, command), agent)
 
     def test_exit_code_and_terminal_are_kept(self):
         session = self.session(env={"FAKE_EXIT": "7"})
@@ -462,6 +485,68 @@ class MessagesTests(unittest.TestCase):
                 messages.next_check = time.monotonic() + 60
                 messages.step()
                 self.assertEqual(inbox.unconfirmed(live), [] if cleared else ["20261203T010203000000-abcdef"])
+
+
+class DelegationNoteTests(unittest.TestCase):
+    """Messages.step adds the note of §7.7 (docs/DELEGATION_DESIGN.md) to what it types; a check that
+    fails is logged and the message is typed without it."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.run = Path(self.temp.name) / "run"
+        self.live = self.run / "live"
+        self.live.mkdir(parents=True)
+        self.written = []
+        self.messages = relay.Messages(self.run, "claude", self.written.append)
+        self.messages.inbox = inbox
+        self.messages.mirror = type("M", (), {"input_empty": lambda self, agent: True})()
+        self.messages.ready = lambda now: True
+
+    def state(self, status, updated_at, folder=None):
+        folder = folder or self.run / "delegations/d-20261208-101500-abcdef"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "state.json").write_text(json.dumps({"status": status, "updated_at": updated_at}))
+        return folder / "state.json"
+
+    def typed(self, kind="user", text="hello"):
+        inbox.put(self.live, kind, text)
+        self.messages.next_check = 0.0
+        self.messages.enter_at = self.messages.verify_at = None  # the Enter of the last one was sent
+        self.written.clear()
+        self.messages.step()
+        self.assertTrue(self.messages.enabled)
+        [pasted] = self.written
+        self.assertIn(text.encode("utf-8"), pasted)
+        return pasted.decode("utf-8")
+
+    def test_running_and_within_a_minute(self):
+        self.state("installing", time.time() - 3600)
+        self.assertIn("hello\r" + inbox.DELEGATION_NOTE, self.typed())
+        self.state("done", time.time() - 20)
+        self.assertIn(inbox.DELEGATION_NOTE, self.typed("overseer"))
+        self.state("done", time.time() - 90)
+        self.assertNotIn(inbox.DELEGATION_NOTE_MARK, self.typed())
+
+    def test_not_for_other_kinds_or_without_delegations(self):
+        self.assertNotIn(inbox.DELEGATION_NOTE_MARK, self.typed())
+        self.state("running", time.time())
+        self.assertNotIn(inbox.DELEGATION_NOTE_MARK, self.typed("process", "プロセス train が終了しました"))
+
+    def test_symlinked_state_is_ignored(self):
+        real = self.state("running", time.time(), Path(self.temp.name) / "elsewhere")
+        folder = self.run / "delegations/d-20261208-101500-abcdef"
+        folder.mkdir(parents=True)
+        (folder / "state.json").symlink_to(real)
+        self.assertNotIn(inbox.DELEGATION_NOTE_MARK, self.typed())
+
+    def test_a_failed_check_is_logged_and_delivery_goes_on(self):
+        elsewhere = Path(self.temp.name) / "elsewhere"
+        self.state("running", time.time(), elsewhere / "d-20261208-101500-abcdef")
+        (self.run / "delegations").symlink_to(elsewhere)
+        self.assertNotIn(inbox.DELEGATION_NOTE_MARK, self.typed())
+        self.assertIn("委任の状態を確かめられませんでした", (self.live / "terminal_relay.log").read_text())
+        self.assertEqual(inbox.pending(self.live), [])
 
 
 if __name__ == "__main__":

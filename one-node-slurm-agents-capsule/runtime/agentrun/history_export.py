@@ -22,7 +22,10 @@ from sessions import AGY_REQUEST, NATIVE_ID
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 PROVIDERS = ("codex", "claude", "antigravity")
 RUN_ID = NATIVE_ID
-SECTION_HEAD = re.compile(r"^## (?:Session: |Review: |Archive notes$)", re.MULTILINE)
+# A delegation's heading counts only in the shape export writes (ID, blank line, JSON fence), so that the
+# line in a tool's output (the agent reading an archive, say) does not split a session.
+SECTION_HEAD = re.compile(r"^## (?:Session: |Review: |Delegation: d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}\n\n`{3,}json\n"
+                          r"|Archive notes$)", re.MULTILINE)
 SESSION_ROLE = re.compile(r"## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)\n")
 AGY_LOGS = ".gemini/antigravity-cli/brain/*/.system_generated/logs"
 TURN_STAMP = re.compile(r"^### (?:User|Assistant) · (\S+)$", re.MULTILINE)
@@ -30,6 +33,13 @@ TURN_STAMP = re.compile(r"^### (?:User|Assistant) · (\S+)$", re.MULTILINE)
 LOG_LINE = re.compile(r"^-\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})\s+(.+?)\s*$")
 SESSION_LOG_LIMIT = 16 * 1024 * 1024  # bytes of live/session_log.md read (the agent writes it)
 RUN_FILE_LIMIT = 64 * 1024 * 1024  # bytes of any other file of a run folder read here
+# A delegation's folder name (delegate.DELEGATION_ID; delegate.py runs only in the container).
+DELEGATION_ID = re.compile(r"d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+DELEGATION_STATE_LIMIT = 4 * 1024 * 1024  # bytes of a delegation's state.json read
+DELEGATION_RESULT_LIMIT = 1024 * 1024  # bytes of a delegation's result.md archived
+DELEGATION_PATHS = 50  # changed paths listed per delegation (the rest are counted)
+# The heading of a delegation's result.md in the archive: its report part is the delegate's own text.
+DELEGATION_RESULT = "### Delegate report (result.md, quoted as data)"
 
 
 def run_file(run, rel, limit=RUN_FILE_LIMIT, errors="replace"):
@@ -163,6 +173,15 @@ def fence(text, language="text"):
     width = max([2, *(len(m.group()) for m in re.finditer(r"`+", text))]) + 1
     mark = "`" * width
     return f"{mark}{language}\n{text.rstrip()}\n{mark}\n"
+
+
+def quoted(text):
+    """clean(text) for a fence, with every line that would start an archive section (SECTION_HEAD) or read
+    as a message time (TURN_STAMP) indented by one space: history_index reads the archive without regard
+    to fences, and the text is another agent's. ESC is dropped too, so that the fence's own clean cannot
+    bring a heading to the line start."""
+    text = SECTION_HEAD.sub(lambda match: " " + match.group(), clean(text).replace("\x1b", ""))
+    return TURN_STAMP.sub(lambda match: " " + match.group(), text)
 
 
 def detail(label, text, language="text"):
@@ -519,6 +538,119 @@ def chronological(markdown):
     return markdown[:begin] + body + markdown[end:]
 
 
+def delegation_file(root, rel, limit, warnings):
+    """The UTF-8 text of root/rel (in the run folder or the session store), read without following links
+    (the agent and its delegates can write both). None when it is missing; None with a warning when it is
+    a link or not a regular file, is larger than limit bytes or is not UTF-8."""
+    try:
+        raw = safe_files.read(root / rel, root, limit)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        warnings.add(f"{rel}: a symbolic link or not a regular file; left out")
+        return None
+    if len(raw) > limit:
+        warnings.add(f"{rel}: larger than {limit} bytes; left out")
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:
+        warnings.add(f"{rel}: not UTF-8; left out")
+        return None
+
+
+def delegation_time(value):
+    """A state.json time (epoch seconds or ISO text) as ISO text; None when it is neither."""
+    if isinstance(value, str):
+        return value[:64]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def delegation_summary(run, ident, state):
+    """The runtime fields of a delegation's state.json kept in the archive, each type-checked (the
+    file is the agent's to write); None when it is not the state of the delegation ident."""
+    if not isinstance(state, dict) or state.get("id") != ident or state.get("agent") not in PROVIDERS \
+            or not isinstance(state.get("status"), str):
+        return None
+
+    def text(key, width=200):
+        return state[key][:width] if isinstance(state.get(key), str) else None
+
+    files = state.get("changed_files") if isinstance(state.get("changed_files"), list) else None
+    paths = [entry["path"] for entry in files or [] if isinstance(entry, dict) and isinstance(entry.get("path"), str)]
+    error = state.get("error")
+    summary = {
+        "id": ident, "agent": state["agent"], "title": text("title"), "status": state["status"][:64],
+        "created_at": delegation_time(state.get("created_at")), "updated_at": delegation_time(state.get("updated_at")),
+        "workspace": state["workspace"] if state.get("workspace") in ("isolated", "in_place") else None,
+        "session_id": text("session_id"),
+        "turns": len(state["turns"]) if isinstance(state.get("turns"), list) else None,
+        "error_kind": error["kind"][:64] if isinstance(error, dict) and isinstance(error.get("kind"), str) else None,
+        "changed_files": len(files) if files is not None else None,
+        "changed_paths": [path[:300] for path in paths[:DELEGATION_PATHS]] or None,
+        "changed_paths_omitted": len(paths) - DELEGATION_PATHS if len(paths) > DELEGATION_PATHS else None,
+        # The runtime writes the patch (and its digest) only when it computed one.
+        "patch": str(run / "artifacts/delegations" / ident / "result.patch")
+        if isinstance(state.get("patch_sha256"), str) else None,
+    }
+    return {key: value for key, value in summary.items() if value is not None}
+
+
+def delegations(run, warnings, store=None, run_id=None):
+    """[(summary, Markdown section)] of the run's delegations (delegations/<id>/), oldest first.
+
+    Only runtime fields of state.json are kept; result.md is quoted as data under its own heading,
+    since its report part is the delegate's text. A delegation whose state.json is unreadable or
+    of another shape is left out with a warning.
+
+    With store (the session store of a resumed run, shared by every run of its conversation) the
+    copies the runtime keeps in its reviewers/delegates/<id>/ are read too, the same way, for the
+    delegations of earlier runs: those whose state.run_id is another run ID that sorts before
+    run_id (run IDs start with their launch time). One the run itself has is not read twice."""
+    found = []
+    places = [(run, "delegations", None)]
+    if store is not None:
+        places.append((store, "reviewers/delegates", run_id))
+    for root, rel, current in places:
+        folder = root / rel
+        if not safe_files.no_links(folder, root) or not folder.is_dir():
+            continue
+        seen = {summary["id"] for summary, _ in found}
+        for directory in sorted(folder.iterdir(), key=lambda d: d.name):
+            ident = directory.name
+            if not DELEGATION_ID.fullmatch(ident) or ident in seen or not safe_files.no_links(directory, root) \
+                    or not directory.is_dir():
+                continue
+            raw = delegation_file(root, f"{rel}/{ident}/state.json", DELEGATION_STATE_LIMIT, warnings)
+            try:
+                state = json.loads(raw) if raw is not None else None
+            except (ValueError, RecursionError):  # RecursionError: JSON nested too deeply
+                state = None
+            summary = delegation_summary(run, ident, state)
+            if summary is None:
+                if raw is not None:
+                    warnings.add(f"{rel}/{ident}/state.json is not a delegation's state; delegation left out")
+                continue
+            if current is not None:
+                earlier = state.get("run_id")
+                if not isinstance(earlier, str) or not RUN_ID.fullmatch(earlier) or not earlier < current:
+                    continue  # this run's own (kept in the run folder), a later run's, or no run named
+                summary["run_id"] = earlier
+                if "patch" in summary:  # the store's copy: that run's artifacts may be gone
+                    summary["patch"] = str(folder / ident / "result.patch")
+            section = f"\n## Delegation: {ident}\n\n{fence(json_text(summary), 'json')}"
+            report = delegation_file(root, f"{rel}/{ident}/result.md", DELEGATION_RESULT_LIMIT, warnings)
+            if report is not None:
+                section += f"\n{DELEGATION_RESULT}\n\n" + fence(quoted(report), "markdown")
+            found.append((summary, section))
+    return sorted(found, key=lambda item: item[0]["id"])
+
+
 def export_run(run, data, store):
     """Archive all native sessions, including subagents and /new sessions in a run."""
     archive_id = archive_key(run.parent, data["run_id"])
@@ -582,6 +714,9 @@ def export_run(run, data, store):
                 text = run_file(run, directory.relative_to(run) / name, errors="strict")
                 if text is not None:
                     parts.append(f"\n### {name}\n\n" + fence(text, "json" if name.endswith(".json") else "markdown"))
+        # A resumed run's archive holds the whole conversation, the delegations of its earlier runs too.
+        delegated = delegations(run, warnings, store if data.get("parent_run_id") else None, data["run_id"])
+        parts.extend(section for _, section in delegated)
         info = {k: data[k] for k in ("run_id", "agent", "repo", "mode", "session_key", "parent_run_id") if k in data}
         # The agent writes artifacts/: never through a link; a title that is not UTF-8 is no title.
         title_lines = (run_file(run, "artifacts/run_title.txt", 64 * 1024, errors="strict") or "").strip().splitlines()
@@ -591,6 +726,8 @@ def export_run(run, data, store):
                     launcher_cwd=data.get("launcher_cwd"),
                     archived_at=datetime.now(timezone.utc).isoformat(), archive_host=socket.gethostname(),
                     transcripts=transcript_metadata, reviews=reviews, warnings=sorted(warnings))
+        if delegated:  # only then: the archive of a run without delegations stays as it was
+            info["delegations"] = [summary for summary, _ in delegated]
         # The agent's own one-line summaries of its turns (written for the session log hook),
         # read once without following links: the copy is exactly what was parsed.
         log_text = run_file(run, "live/session_log.md", SESSION_LOG_LIMIT) or ""

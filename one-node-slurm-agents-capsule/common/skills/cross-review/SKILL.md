@@ -7,7 +7,7 @@ description: Request an independent Codex, Claude Code or Antigravity audit of r
 
 Use the capsule's `cross-review` MCP tools, or `agent-review` CLI when MCP is unavailable. Both use the same state. Do not launch provider CLIs or nested `agentrun` jobs yourself. If your client loads tool schemas on demand, load all `mcp__cross-review__*` tools at once before the first call.
 
-To have another agent do work (edit files, run commands) rather than audit it, use the `delegate` skill (`agent-delegate`).
+To have another agent do work (edit files, run commands) rather than audit it, use the `delegate` skill (`agent-delegate`). A delegation started with `review` starts a one-shot review of each new patch itself (its `review_id`): wait for it and read its findings, but do not `review_recheck` it (a recheck reviews the same old patch again and keeps that reviewer busy, so the delegation's next patch cannot be reviewed); send fixes with `agent-delegate reply`, and the next patch is reviewed automatically.
 
 ## Quick start
 

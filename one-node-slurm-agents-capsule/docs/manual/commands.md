@@ -64,6 +64,9 @@ agentrun open-run [RUN_DIR]
 agentrun verify-run [RUN_DIR|--run-id RUN_ID]
 agentrun history [RUN_ID|RUN_DIR] [--watch]
 agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]
+agentrun delegations [RUN_ID|RUN_DIR]          # 別のエージェントに任せた作業（agent-delegate）。再開をまたいで保存した前の run の分も
+agentrun delegations show RUN_ID|RUN_DIR ID     # 1 件のランタイムの記録と result.md
+agentrun delegations cancel RUN_ID|RUN_DIR ID   # 動いているセッションの委任サービスに止めてもらう
 ```
 
 ### 主なオプション

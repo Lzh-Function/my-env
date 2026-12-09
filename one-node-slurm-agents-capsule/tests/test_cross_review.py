@@ -795,6 +795,36 @@ class CrossReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "include takes files, not folders"):
             review_snapshot.plan_supplement([str(self.run / "artifacts")], self.repo, self.run, target)
 
+    def test_a_review_started_during_an_in_place_delegation_carries_a_warning(self):
+        def delegation(ident, **state):
+            folder = self.run / "delegations" / ident
+            folder.mkdir(parents=True)
+            (folder / "state.json").write_text(json.dumps(dict({"id": ident}, **state)))
+            return folder
+
+        running = "d-20261208-101500-aaaaaa"
+        delegation(running, workspace="in_place", status="running")
+        delegation("d-20261208-101500-bbbbbb", workspace="in_place", status="done")
+        delegation("d-20261208-101500-cccccc", workspace="isolated", status="running")
+        delegation("d-20261208-101500-dddddd", workspace=["in_place"], status="running")
+        (delegation("d-20261208-101500-eeeeee") / "state.json").write_text("{not json")
+        linked = self.run / "delegations/d-20261208-101500-ffffff"
+        linked.mkdir()
+        elsewhere = self.root / "elsewhere.json"
+        elsewhere.write_text(json.dumps({"workspace": "in_place", "status": "running"}))
+        (linked / "state.json").symlink_to(elsewhere)  # never followed
+        big = delegation("d-20261208-101500-121212")
+        (big / "state.json").write_text(json.dumps({"workspace": "in_place", "status": "running",
+                                                    "pad": "x" * review.DELEGATION_STATE_LIMIT}))
+        delegation("not-a-delegation", workspace="in_place", status="running")
+        self.assertEqual(review.in_place_delegations(self.run), [running])
+        result = self.reviews.call("run", {"request_id": "start", "brief": str(self.brief)})
+        self.assertIn(running, result["warning"])
+        self.assertIn("in_place", result["warning"])
+        (self.run / "delegations" / running / "state.json").write_text(
+            json.dumps({"workspace": "in_place", "status": "done"}))
+        self.assertEqual(review.in_place_delegations(self.run), [])
+
     def test_idempotency_and_stale_question_rejection(self):
         ident = self.start()
         self.wait(ident)

@@ -12,12 +12,15 @@ import re
 from datetime import datetime, timedelta, timezone
 
 # Bump when the note layout changes so export-md rewrites notes it wrote earlier.
-FORMAT = 8
+FORMAT = 9
 
 TURN = re.compile(r"### (User|Assistant) · (.*)")
 SESSION = re.compile(r"## Session: (.*) \((worker|reviewer), (codex|claude|antigravity)\)")
 REVIEW = re.compile(r"## Review: (.*)")
 REVIEW_FILE = re.compile(r"### (conversation\.md|review_findings\.json|response\.json)")
+DELEGATION = re.compile(r"## Delegation: (.*)")
+# history_export.DELEGATION_RESULT (not imported: history_export imports this module).
+DELEGATION_RESULT = re.compile(r"### Delegate report \((result\.md), quoted as data\)")
 SUMMARY = re.compile(r"<summary>(.*)</summary>")
 FENCE_OPEN = re.compile(r"(`{3,})(\S*)")
 COMPACTED = "_Context compacted; original records above remain part of this archive._"
@@ -34,6 +37,9 @@ ROLES = {"worker": "作業担当", "reviewer": "監査役"}
 REVIEW_FILES = {"conversation.md": ("quote", "監査のやり取り"),
                 "review_findings.json": ("abstract", "監査の指摘"),
                 "response.json": ("abstract", "指摘への返答")}
+# Headings followed by a blank line and a fenced block: (token kind, pattern).
+SECTIONS = (("session", SESSION), ("review", REVIEW), ("review-file", REVIEW_FILE),
+            ("delegation", DELEGATION), ("delegation-result", DELEGATION_RESULT))
 
 
 def zone():
@@ -90,10 +96,10 @@ def tokens(markdown):
             if fence and end < len(lines) and lines[end] == "</details>":
                 label = html.unescape(SUMMARY.fullmatch(nxt).group(1))
                 found = (("detail", label, fence), end + 1)
-        elif nxt == "" and (SESSION.fullmatch(line) or REVIEW.fullmatch(line) or REVIEW_FILE.fullmatch(line)):
+        elif nxt == "" and any(pattern.fullmatch(line) for _, pattern in SECTIONS):
             fence = take_fence(lines, index + 2)
             if fence:
-                for kind, pattern in (("session", SESSION), ("review", REVIEW), ("review-file", REVIEW_FILE)):
+                for kind, pattern in SECTIONS:
                     match = pattern.fullmatch(line)
                     if match:
                         found = ((kind, match.groups(), fence), fence[3])
@@ -215,6 +221,11 @@ GUIDE = ("<!-- agentrun: このノートの会話以外の部分（ツールの�
          "自動で挿入されたメッセージ、モデルの思考、相互監査の詳細）は、行頭の \"%% agentrun:begin <種類> %%\" の行から "
          "\"%% agentrun:end %%\" の行までに入っています。種類は tool, thinking, session, injected, review です。"
          "会話だけを読むときは次で除けます: sed '/^%% agentrun:begin /,/^%% agentrun:end %%$/d' NOTE.md -->")
+# The guide of a note with delegations (FORMAT 9): it names their kind too. Notes without any keep
+# GUIDE as it was, so they read exactly as before.
+DELEGATE_GUIDE = GUIDE.replace("、相互監査の詳細）", "、相互監査の詳細、委任した作業の詳細）").replace(
+    "injected, review です", "injected, review, delegate です")
+GUIDES = (GUIDE, DELEGATE_GUIDE)
 
 
 def folded(kind, block):
@@ -242,6 +253,13 @@ def obsidian_body(markdown, tz=None):
             style, label = REVIEW_FILES[name]
             body = readable(trimmed(content)) if language == "markdown" else code(mark, language, content)
             out += folded("review", callout(style, f"{label}（{name}）", body))
+        elif kind == "delegation":
+            out.append([f"## 委任した作業: {plain(item[1][0])}"])
+            out += folded("delegate", callout("info", "委任の状態", code(*item[2][:3])))
+        elif kind == "delegation-result":
+            # result.md quotes the delegate's own report: shown as a quote, never as conversation.
+            body = readable(trimmed(item[2][2]))
+            out += folded("delegate", callout("quote", "委任先の報告（result.md。データとして読むもの）", body))
         elif kind == "turn":
             role, stamp = item[1], item[2]
             when = short_time(stamp, tz)
@@ -271,4 +289,6 @@ def obsidian_body(markdown, tz=None):
             if body:
                 out.append(readable(body))
         index += 1
+    if any(item[0] == "delegation" for item in items):
+        out[0] = [DELEGATE_GUIDE]
     return "\n\n".join("\n".join(block) for block in out) + "\n"

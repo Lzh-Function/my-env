@@ -2,12 +2,19 @@
 
 import asyncio
 import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest.mock import patch
 
 import test_cross_review as fixtures
 
@@ -79,6 +86,45 @@ class CLIReviewTests(ServiceTests):
         done = self.cli("wait", ident)[0]
         self.assertEqual(done["status"], "success")
         self.assertIn("agent-review recheck " + ident, done["next"])
+
+
+class CLIWaitWarningTests(unittest.TestCase):
+    """The CLI run against a stubbed socket call, no service."""
+
+    def test_run_wait_keeps_the_start_warning(self):
+        loader = SourceFileLoader("agent_review_client", str(fixtures.RUNTIME / "agent-review"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        client = importlib.util.module_from_spec(spec)
+        loader.exec_module(client)
+        warning = "in_place delegation d-20261208-101500-aaaaaa is running"
+        answers = {
+            "run": {"review_id": "r1", "status": "running", "cursor": 0, "warning": warning},
+            "events": {"review_id": "r1", "status": "success", "cursor": 3},
+        }
+        client.call = lambda action, params, timeout=30: dict(answers[action])
+        brief = Path(tempfile.mkdtemp()) / "brief.md"
+        self.addCleanup(shutil.rmtree, str(brief.parent))
+        brief.write_text("Review.\n")
+        for answer in (answers["run"], {"reviews": [answers["run"]]}):
+            answers["run"] = answer
+            out = io.StringIO()
+            argv = ["agent-review", "run", "--request-id", "s1", "--brief", str(brief), "--one-shot", "--wait"]
+            with patch.object(sys, "argv", argv), redirect_stdout(out):
+                client.main()
+            result = json.loads(out.getvalue())
+            state = result["reviews"][0] if "reviews" in answer else result
+            self.assertEqual(state["status"], "success", result)
+            self.assertEqual(state.get("warning"), warning, result)
+
+    def test_a_wait_that_ends_at_its_timeout_says_to_wait_again(self):
+        loader = SourceFileLoader("agent_review_client", str(fixtures.RUNTIME / "agent-review"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        client = importlib.util.module_from_spec(spec)
+        loader.exec_module(client)
+        for status in ("prepared", "running"):
+            with self.subTest(status=status):
+                self.assertEqual(client.summary({"review_id": "review-1", "status": status})["next"],
+                                 "still running: agent-review wait review-1 --timeout 540 again")
 
 
 @unittest.skipUnless(
