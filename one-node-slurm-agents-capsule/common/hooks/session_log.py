@@ -132,7 +132,8 @@ def midturn(payload: dict) -> str | None:
     note = messages("hook-midturn")
     if note:
         note = ("Messages for this session arrived while you were working. Handle each as the shared "
-                "rules say for its heading, then continue.\n\n" + note)
+                "rules say for its heading. For the two user-message headings, first show the source and "
+                "quote the full body in a normal user-visible reply before handling the request, then continue.\n\n" + note)
     reason = progress(payload)
     return "\n\n".join(part for part in (note, reason) if part) or None
 
@@ -166,7 +167,8 @@ def stop(payload: dict) -> str | None:
     note = messages("hook-stop")
     if note:
         note = ("Messages for this session arrived while you were working. Handle each now as the shared "
-                "rules say for its heading.\n\n" + note)
+                "rules say for its heading. For the two user-message headings, first show the source and "
+                "quote the full body in a normal user-visible reply before handling the request.\n\n" + note)
     # Before log_line, which lets the agent stop once a Stop hook has held it (stop_hook_active).
     held = None if payload.get("stop_failed") else delegations_running(module)
     reason = log_line(payload)
