@@ -70,6 +70,22 @@ class RunContractTests(unittest.TestCase):
                            if line.startswith("- /runs/")]
                 self.assertEqual(outputs, expected)
 
+    def test_interactive_and_batch_prompts_describe_storage_lifetimes(self):
+        cases = [("assist", "interactive")] + [(mode, "batch") for mode in MODES]
+        for mode, launch in cases:
+            with self.subTest(mode=mode, launch=launch):
+                prompt = self.root / f"{mode}-{launch}.txt"
+                result = self.call("write_prompt", prompt, mode, "codex", self.root, "test goal", launch)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = prompt.read_text()
+                self.assertIn("Artifacts: /runs/artifacts", text)
+                self.assertIn("Reusable environments and tools:", text)
+                self.assertIn("/workspace", text)
+                self.assertIn("Cache: /cache (per-run directory retained under /runs)", text)
+                self.assertIn("Reuse compatible project environments before installing dependencies.", text)
+                self.assertIn("Clean up your own disposable files", text)
+                self.assertNotIn("Save final outputs under /runs.", text)
+
     @unittest.skipUnless(shutil.which("jq"), "jq is required for verify-run")
     def test_completed_runs_pass_in_every_mode(self):
         for mode in MODES:

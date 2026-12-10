@@ -551,10 +551,15 @@ Mode: $mode
 Agent: $agent
 Workspace: /workspace
 Runs: /runs
-Scratch: /scratch (per-run directory under /runs)
-Compute-node SSD: /node-scratch, only when AGENTRUN_NODE_SCRATCH=/node-scratch; files are node-local and are not archived automatically. Save final outputs under /runs.
+Artifacts: /runs/artifacts (deliverables and reproducibility records)
+Reusable environments and tools: project locations under /workspace, e.g. .venv and Git-ignored .cache
+Scratch: /scratch (per-run directory retained under /runs)
+Cache: /cache (per-run directory retained under /runs)
+Compute-node SSD: /node-scratch, only when AGENTRUN_NODE_SCRATCH=/node-scratch; files are node-local and are not archived automatically. Save final outputs under /runs/artifacts.
 Resources: $resources
 Host repo: $repo
+
+Reuse compatible project environments before installing dependencies. Prefer task-specific /node-scratch directories for disposable work when available, otherwise /scratch. Clean up your own disposable files after the processes using them finish.
 
 This is an interactive session: answer each request; the batch-run outputs in the shared rules apply only when the user asks for them.
 
@@ -576,9 +581,14 @@ Mode: $mode
 Agent: $agent
 Workspace: /workspace
 Runs: /runs
-Scratch: /scratch (per-run directory under /runs)
-Compute-node SSD: /node-scratch, only when AGENTRUN_NODE_SCRATCH=/node-scratch; files are node-local and are not archived automatically. Save final outputs under /runs.
+Artifacts: /runs/artifacts (deliverables and reproducibility records)
+Reusable environments and tools: project locations under /workspace, e.g. .venv and Git-ignored .cache
+Scratch: /scratch (per-run directory retained under /runs)
+Cache: /cache (per-run directory retained under /runs)
+Compute-node SSD: /node-scratch, only when AGENTRUN_NODE_SCRATCH=/node-scratch; files are node-local and are not archived automatically. Save final outputs under /runs/artifacts.
 Resources: $resources
+
+Reuse compatible project environments before installing dependencies. Prefer task-specific /node-scratch directories for disposable work when available, otherwise /scratch. Clean up your own disposable files after the processes using them finish.
 
 User goal:
 $prompt

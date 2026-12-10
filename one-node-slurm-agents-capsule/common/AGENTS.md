@@ -5,13 +5,15 @@ These rules apply to Claude Code, Codex and Antigravity launched through `agentr
 ## Execution Boundary
 
 - You are running inside an Apptainer capsule on a Slurm compute node.
-- The workspace repository is mounted at `/workspace`. Work only within `/workspace`.
-- Run directory (logs and outputs) is mounted at `/runs`. Write all live state and artifacts there.
+- The workspace repository is mounted at `/workspace`. Use it for project files and reusable project environments.
+- The run directory is mounted at `/runs`. Store final deliverables and reproducibility records under `/runs/artifacts`.
 - Submitting new Slurm jobs (`sbatch`, `salloc`) from inside the capsule is blocked. To propose a follow-up job, write `/runs/artifacts/proposed_train.sbatch` instead.
 
 ## Python and Environment
 
 - Python environments are managed with `uv`. Do not use `pip install` directly; use `uv add` or `uv run`.
+- Before installing dependencies, inspect the project's existing environment and setup conventions. Reuse a compatible environment and update it only when needed.
+- Keep reusable virtual environments, user-installed tools and caches in the project's existing persistent locations, such as Git-ignored `/workspace/.venv` and `/workspace/.cache`. The Python interpreter used by a virtual environment must also remain available at the same path across runs.
 - System Python is reserved for capsule infrastructure (hooks, agent startup, and the GitHub broker). Run project code through `uv run` or the project venv.
 - For standard-library utilities such as research-latex, use `uv run --no-project python ...`; no additional Python packages are required.
 - You are already on a compute node. Run Python through uv locally; do not wrap commands in `srun` or `sbatch`.
@@ -35,7 +37,11 @@ These rules apply to Claude Code, Codex and Antigravity launched through `agentr
 - The start prompt says which kind of session this is:
   - **Batch run** (the prompt has a user goal and a "Required outputs" list): before finishing, write `/runs/artifacts/report.md` (non-empty), `run_title.txt` (one lowercase line of about five words, e.g. `trained cifar baseline model`), `metrics.json` (`{}` is fine) and `git_diff.patch`, plus the mode's extra files. See the `agentrun-contract` skill for formats.
   - **Interactive session** (the prompt says to wait for the user): answer each request; write the batch outputs only when the user asks.
-- Keep anything meant to outlast the session under `/runs/artifacts`, not in `/scratch` or `/node-scratch`.
+- Reserve `/runs/artifacts` for deliverables such as reports, figures, metrics and required checkpoints. Record dependency definitions, lock files, versions and setup commands there to make the work reproducible.
+- On resume, consult earlier artifacts and locate a compatible project environment before installing dependencies. Reuse environments and caches in place.
+- Put disposable validation environments, downloads and build intermediates in a task-specific subdirectory of `/node-scratch` when `AGENTRUN_NODE_SCRATCH=/node-scratch`, otherwise use `/scratch`.
+- `/scratch` and `/cache` are run-local directories that remain on disk until removed. They are newly allocated on resume and provide no automatic cross-run reuse.
+- After the processes using temporary files have finished, remove the disposable files you created for the task. Preserve reusable project environments, caches and files used by running processes.
 
 ## Messages from Outside the Session
 
