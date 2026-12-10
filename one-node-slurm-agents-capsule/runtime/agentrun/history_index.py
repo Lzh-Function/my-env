@@ -26,7 +26,9 @@ RUN_TIME = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})")
 USER_TURN = re.compile(r"^### User · [^\n]*\n\n(.*?)(?=\n### |\n## |\n<details>|\Z)", re.MULTILINE | re.DOTALL)
 WORKER_SESSION = re.compile(r"^## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)$", re.MULTILINE)
 # The prompt agentrun itself sends to start an interactive assist session; batch prompts carry a goal.
-CAPSULE_PROMPT = "You are running inside an HPC agent capsule."
+CAPSULE_PROMPT = "You are running inside an agent capsule on an on-premises cluster."
+# Archived conversations can still contain the earlier start prompt.
+CAPSULE_PROMPTS = (CAPSULE_PROMPT, "You are running inside an HPC agent capsule.")
 INTERACTIVE_PROMPT = "Wait for the user's first instruction."
 ANY_TAG = re.compile(r"\s*(?:<[a-z][a-z_-]*>|# AGENTS\.md instructions|\[Request interrupted by user)")
 COMMAND = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
@@ -41,7 +43,7 @@ TITLES = "titles.json"
 def spoken(text):
     """Whether a worker "user" turn is something the person actually asked."""
     text = text.strip()
-    if not text or (text.startswith(CAPSULE_PROMPT) and INTERACTIVE_PROMPT in text):
+    if not text or (text.startswith(CAPSULE_PROMPTS) and INTERACTIVE_PROMPT in text):
         return False
     if text.startswith(MESSAGE_PREFIXES):
         return False  # a message the terminal relay typed in (inbox.py), not typed by the person
@@ -112,7 +114,7 @@ def first_request(markdown):
         if not spoken(text):
             continue
         text = text.strip()
-        if (text[len("/goal "):] if text.startswith("/goal ") else text).startswith(CAPSULE_PROMPT):  # 3.7: no removeprefix
+        if (text[len("/goal "):] if text.startswith("/goal ") else text).startswith(CAPSULE_PROMPTS):  # 3.7: no removeprefix
             goal = GOAL.search(text)
             if goal and goal.group(1).strip():
                 return goal.group(1).strip()

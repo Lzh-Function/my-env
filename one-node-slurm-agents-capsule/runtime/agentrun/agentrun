@@ -545,7 +545,7 @@ write_prompt() {
 
     if [ "$mode" = "assist" ] && [ "$launch" = "interactive" ]; then
         cat > "$path" <<EOF || return $?
-You are running inside an HPC agent capsule.
+You are running inside an agent capsule on an on-premises cluster.
 
 Mode: $mode
 Agent: $agent
@@ -575,7 +575,7 @@ EOF
     fi
 
     cat > "$path" <<EOF || return $?
-${prefix}You are running inside an HPC agent capsule.
+${prefix}You are running inside an agent capsule on an on-premises cluster.
 
 Mode: $mode
 Agent: $agent

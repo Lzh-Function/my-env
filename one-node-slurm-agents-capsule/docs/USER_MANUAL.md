@@ -1,6 +1,6 @@
 # agentrun 利用マニュアル
 
-`agentrun` は、Claude Code・Codex・Antigravity（`agy`）を、Slurm の計算ノードの Apptainer コンテナの中で動かすためのコマンドです。3 つのエージェントは同じ扱いで、どれでも同じ機能を使えます。エージェントを省略すると Claude Code を使います。
+`agentrun` は、オンプレミスクラスターで、Claude Code・Codex・Antigravity（`agy`）を Slurm の計算ノード上の Apptainer コンテナで動かすためのコマンドです。3 つのエージェントは同じ扱いで、どれでも同じ機能を使えます。エージェントを省略すると Claude Code を使います。
 
 この版は **v1.0.6** です（[リリースノート](RELEASE_v1.0.6.md)。一つ前は [v1.0.5](RELEASE_v1.0.5.md)）。de3ffe2 から入れ替える人は、先に[入れ替えの手順](UPGRADE_FROM_DE3FFE2.md)を読んでください。
 

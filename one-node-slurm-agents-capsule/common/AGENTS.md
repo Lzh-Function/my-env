@@ -4,7 +4,7 @@ These rules apply to Claude Code, Codex and Antigravity launched through `agentr
 
 ## Execution Boundary
 
-- You are running inside an Apptainer capsule on a Slurm compute node.
+- You are running inside an Apptainer capsule on a Slurm compute node in an on-premises cluster.
 - The workspace repository is mounted at `/workspace`. Use it for project files and reusable project environments.
 - The run directory is mounted at `/runs`. Store final deliverables and reproducibility records under `/runs/artifacts`.
 - Submitting new Slurm jobs (`sbatch`, `salloc`) from inside the capsule is blocked. To propose a follow-up job, write `/runs/artifacts/proposed_train.sbatch` instead.

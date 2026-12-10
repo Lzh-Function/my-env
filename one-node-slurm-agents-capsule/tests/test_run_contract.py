@@ -78,6 +78,9 @@ class RunContractTests(unittest.TestCase):
                 result = self.call("write_prompt", prompt, mode, "codex", self.root, "test goal", launch)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 text = prompt.read_text()
+                self.assertTrue(text.removeprefix("/goal ").startswith(
+                    "You are running inside an agent capsule on an on-premises cluster.\n"))
+                self.assertNotIn("HPC", text)
                 self.assertIn("Artifacts: /runs/artifacts", text)
                 self.assertIn("Reusable environments and tools:", text)
                 self.assertIn("/workspace", text)
