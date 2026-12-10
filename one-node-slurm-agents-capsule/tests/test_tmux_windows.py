@@ -210,6 +210,45 @@ class WindowTests(Base):
     def runs(self):
         return sorted(p for p in (self.repo / ".agent-runs").glob("*_assist_codex*") if not p.is_symlink())
 
+    def test_editor_is_reused_in_existing_sessions_and_recreated_after_exit(self):
+        binary = self.home / ".agentrun/nvim/bin/nvim"
+        binary.parent.mkdir(parents=True)
+        binary.write_text('#!/bin/sh\nprintf "%s\\n" "$NVIM_APPNAME" "$PWD" "$@"\nexec sleep 60\n')
+        binary.chmod(0o755)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertTrue(tmux_windows.ensure_session(self.repo))
+            self.assertFalse(tmux_windows.ensure_session(self.root))
+        self.assertEqual([name for _, name in self.windows()], ["shell", "nvim"])
+        editor = self.windows()[1][0]
+        self.wait(lambda: "agentrun-nvim" in self.pane(editor), "the editor to start")
+        self.assertIn(str(self.repo), self.pane(editor))
+        self.assertIn(str(MODULE.with_name("nvim") / "init.lua"), self.pane(editor))
+        self.assertEqual(self.tmux("show-options", "-wv", "-t", editor, "@agentrun_kind").strip(), "editor")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(tmux_windows.windows(), {})  # the editor is not an agent run
+            self.tmux("rename-window", "-t", editor, "my editor")
+            tmux_windows.ensure_session(self.root)
+        self.assertEqual([name for _, name in self.windows()], ["shell", "my editor"])
+        self.tmux("kill-window", "-t", editor)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            tmux_windows.ensure_session(self.root)
+        self.assertEqual([name for _, name in self.windows()], ["shell", "nvim"])
+        self.assertNotEqual(self.windows()[1][0], editor)
+
+    def test_concurrent_launches_create_only_one_editor(self):
+        binary = self.home / ".agentrun/nvim/bin/nvim"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexec sleep 60\n")
+        binary.chmod(0o755)
+        command = [sys.executable, "-c", "import tmux_windows; tmux_windows.ensure_session('.')"]
+        env = dict(self.env, PYTHONPATH=str(MODULE.parent))
+        processes = [subprocess.Popen(command, cwd=self.repo, env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) for _ in range(3)]
+        for process in processes:
+            output, error = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, 0, output + error)
+        self.assertEqual([name for _, name in self.windows()], ["shell", "nvim"])
+
     def test_from_a_plain_terminal_the_session_runs_in_a_new_window_and_the_terminal_enters_tmux(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)

@@ -67,6 +67,18 @@ tmux のキーは、`Ctrl-b` を押して離してから、次のキーを押し
 
 タブを `Ctrl-b &` で閉じると、そのセッションは止まります。ほかの操作は [tmux の操作](docs/manual/sessions.md#tmux-keys) にあります。
 
+### 4. nvim でファイルを編集する
+
+ファイルツリー付きの LazyVim を使うなら、ログインノードのこのリポジトリで、初回に次を実行します。そのあと `agentrun quick-start` を実行すると、`nvim` タブが開きます。
+
+```bash
+bash runtime/agentrun/setup-nvim.sh
+```
+
+`Ctrl-b w` で `nvim` タブを選びます。`i` で入力を始め、`Esc` でノーマルモードに戻り、`:w` → Enter で保存します。ファイルツリーの表示・非表示は `Space e` で切り替えます。
+
+1 画面上 / 下へのスクロールは `Space k` / `Space j`、半画面ずつなら `Ctrl-u` / `Ctrl-d` です。tmux のタブは `Ctrl-b n`・`Ctrl-b p`・`Ctrl-b w` で操作します。ファイル検索、編集中のファイルの切り替え、終了方法は [nvim の基本操作](docs/manual/sessions.md#nvim) にあります。
+
 ## よく使うコマンド
 
 | したいこと | コマンド |

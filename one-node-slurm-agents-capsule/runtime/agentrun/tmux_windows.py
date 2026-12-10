@@ -32,6 +32,7 @@ started with, perhaps inside an old allocation), so it is written under ~/.agent
 """
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -52,7 +53,7 @@ RUN_OPTION = "@agentrun_run"
 SHELL_OPTION = "@agentrun_shell"
 KIND_OPTION = "@agentrun_kind"
 REPO_OPTION = "@agentrun_repo"
-KINDS = ("session", "overseer", "group")
+KINDS = ("session", "overseer", "group", "editor")
 # Tab colours of the kinds (only on those windows: ~/.tmux.conf and the other tabs stay as they are).
 COLOURS = {"overseer": "yellow", "group": "cyan"}
 DEFAULT_FORMATS = {"window-status-format": "#I:#W#{?window_flags,#{window_flags}, }",
@@ -223,6 +224,15 @@ def has_session():
 
 
 def ensure_session(cwd):
+    """Prepare the shell and one editor window, including in an existing session."""
+    with (private_dir().parent / "tmux.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        made = _ensure_session(cwd)
+        ensure_editor(cwd)
+        return made
+
+
+def _ensure_session(cwd):
     """Make the tmux session `agentrun` if it is not there; its window 0 is a shell in CWD.
     Returns True when it was made now."""
     if has_session():
@@ -243,6 +253,25 @@ def ensure_session(cwd):
     except TmuxError:
         pass
     return True
+
+
+def ensure_editor(cwd):
+    """Start the parent-side LazyVim once; an editor is not an agent run."""
+    kinds = tmux("list-windows", "-t", TARGET, "-F", f"#{{{KIND_OPTION}}}").splitlines()
+    if "editor" in kinds:
+        return
+    binary = Path.home() / ".agentrun/nvim/bin/nvim"
+    if not os.access(binary, os.X_OK):
+        print("nvim tab is not installed. Run bash " +
+              shlex.quote(str(Path(__file__).with_name("setup-nvim.sh"))), file=sys.stderr)
+        return
+    config = Path(__file__).with_name("nvim") / "init.lua"
+    script = write_script([
+        "export NVIM_APPNAME=agentrun-nvim",
+        f'export PATH={shlex.quote(str(binary.parent))}:"$PATH"',
+        f"exec {shlex.quote(str(binary))} -u {shlex.quote(str(config))} .",
+    ], name="nvim")
+    add_window(unique_name("nvim", taken_names()), cwd, script, kind="editor", repo=cwd)
 
 
 def remove(path):
