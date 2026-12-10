@@ -780,7 +780,8 @@ class RelayTests(unittest.TestCase):
         written = []
         messages = relay.Messages(Path(temp.name), "claude", written.append)
         messages.inbox = inbox
-        messages.mirror = type("M", (), {"input_empty": lambda self, agent: True})()
+        messages.mirror = type("M", (), {"input_empty": lambda self, agent: True,
+                                         "current": lambda self: True, "last_change": 0.0})()
         return messages, live, written
 
     def test_nothing_but_the_paste_brackets_is_an_escape(self):
@@ -849,7 +850,8 @@ class RelayTests(unittest.TestCase):
         self.assertFalse(messages.ready(now))
         messages.last_output = now - messages.idle_after_enter - 1
         self.assertTrue(messages.ready(now))
-        messages.mirror = type("M", (), {"input_empty": lambda self, agent: False})()
+        messages.mirror = type("M", (), {"input_empty": lambda self, agent: False,
+                                         "current": lambda self: True, "last_change": 0.0})()
         self.assertFalse(messages.ready(now))  # someone is typing into the box
 
 

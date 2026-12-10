@@ -381,7 +381,7 @@ class OverseerTests(unittest.TestCase):
         text = sent(wait=1)
         self.assertGreaterEqual(time.monotonic() - started, 0.9)  # agy's reply is still open
         self.assertIn("delivered", text)
-        self.assertIn("(at the end of a reply); replied", text)
+        self.assertIn("(via stop hook); replied", text)
         self.assertIn("トークナイザの修正が終わり、テスト待ちです。", text)
         self.assertIn("(typed into the idle session); the agent has not finished its reply yet", text)
         # A session that ended before delivery says so.
@@ -389,6 +389,22 @@ class OverseerTests(unittest.TestCase):
         self.send(own, runs=[agy.name], text="もう一度", quote="進み具合を聞いて")
         shutil.rmtree(agy / "home")
         self.assertIn("not delivered: the session ended", sent(last=1))
+
+    def test_sent_reports_recent_relay_gate_and_hook_context_delivery(self):
+        import inbox
+
+        claude, _, _ = self.three_projects()
+        own = self.own_session("全部のセッションに進み具合を聞いて")
+        self.send(own, runs=[claude.name], text="進み具合を教えて", quote="進み具合を聞いて")
+        sent = lambda: overseer.answer(self.shared, None, {"command": "sent", "args": {}}, own)["text"]
+        self.assertIn("waiting (no recent terminal relay status)", sent())
+        mark = claude / "live" / inbox.RELAY_STATUS
+        inbox.write_json(mark, {"at": time.time(), "reason": "input_pending"})
+        self.assertIn("waiting (the input box is nonempty or cannot be confirmed empty)", sent())
+        inbox.write_json(mark, {"at": time.time() - 100, "reason": "keyboard_active"})
+        self.assertIn("waiting (no recent terminal relay status)", sent())
+        inbox.take(claude / "live", "hook-midturn")
+        self.assertIn("(via tool hook (additional context))", sent())
 
     def test_wait_reply_returns_the_whole_reply_after_the_agent_stopped(self):
         import inbox

@@ -532,7 +532,8 @@ def request_send(runs: list[Run], args: dict, own: Path | None, group: str | Non
                 continue
         lines.append(f"sent: {label} ({message['id']}, {'interactive' if run.interactive() else 'batch'})")
     lines.append("It reaches a working agent at its next tool call or stop, and an idle interactive session once "
-                 "its user has not typed for a minute. Check with `agentrun-sessions sent` (--wait to collect replies).")
+                 "the keyboard quiet period and empty-input checks pass. Check with `agentrun-sessions sent` "
+                 "(--wait to collect replies).")
     return "\n".join(lines)
 
 
@@ -763,6 +764,8 @@ def sent_states(own: Path | None, last: int, runs: list[Run] | None = None) -> l
             state["missing"] = True
         elif not live(run_path):
             state["ended"] = True
+        else:
+            state["waiting_reason"] = inbox.relay_waiting_reason(run_path / "live", record["sent_at"])
         states.append(state)
     return states
 
@@ -784,8 +787,8 @@ def request_sent(runs: list[Run], args: dict, own: Path | None) -> str:
     for state in states:
         head = f"{state['label']}  {state['id']}  sent {local(datetime.fromtimestamp(state['sent_at'], timezone.utc))}"
         if "delivered_at" in state:
-            where = {"terminal": "typed into the idle session", "hook-stop": "at the end of a reply",
-                     "hook-midturn": "during work"}.get(state.get("via"), state.get("via"))
+            where = {"terminal": "typed into the idle session", "hook-stop": "via stop hook",
+                     "hook-midturn": "via tool hook (additional context)"}.get(state.get("via"), state.get("via"))
             status = f"delivered {local(datetime.fromtimestamp(state['delivered_at'], timezone.utc))} ({where})"
             status += "; replied" if "reply" in state else "; the agent has not finished its reply yet"
         elif state.get("unlisted"):
@@ -795,7 +798,8 @@ def request_sent(runs: list[Run], args: dict, own: Path | None) -> str:
         elif state.get("ended"):
             status = "not delivered: the session ended"
         else:
-            status = "waiting (the agent is busy in a long step, or the user is typing / was active in the last minute)"
+            reason = state.get("waiting_reason") or "no recent terminal relay status"
+            status = f"waiting ({reason})"
         block = f"{head}\n    {status}\n    message: {one_line(state['text'], 200)}"
         if state.get("reply"):
             block += "\n    reply:\n" + "\n".join("      " + line for line in sessions.safe_text(state["reply"]).splitlines())

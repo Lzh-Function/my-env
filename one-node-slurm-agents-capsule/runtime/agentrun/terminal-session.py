@@ -144,6 +144,7 @@ def supervise(command):
 
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
 SCREEN_BACKLOG = 8 * 1024 * 1024  # unprocessed output beyond this: the mirror is given up
+SCREEN_SETTLE = 0.02  # collect fragments of a redraw before comparing its visible cells
 SUBMIT_DELAY = 0.3  # between the pasted message and its Enter
 CHECK_INTERVAL = 1.0
 VERIFY_AFTER = 3.0
@@ -156,8 +157,6 @@ RULE_CHARS = set("─━")
 # this long (a CLI at work animates its status line), the Enter is taken as one that started no
 # turn (/model, a menu, Esc) and a message may be typed again.
 IDLE_AFTER_ENTER = 120.0
-# Output made only of these (mode switches, cursor shown or hidden) changes nothing on the screen.
-MODES = re.compile(rb"\x1b\[[?>=<][0-9;:]*[a-zA-Z]")
 
 
 def seconds(name, default):
@@ -387,29 +386,50 @@ class Mirror:
                 self.cursor.attrs = cell(*tuple(self.cursor.attrs)[:size], self.dim)
 
         self.screen = Screen(columns, rows)
+        self.cell = cell  # normalize pyte's initial Char and the later cells with an explicit dim
         self.stream = pyte.ByteStream(self.screen)
         self.lock = threading.Lock()
         self.queue = queue.Queue()
         self.backlog = 0
         self.lost = False
+        self.rendering = False
+        self.settled = threading.Event()
+        self.settled.set()
+        self.last_screen = None
+        self.last_change = time.monotonic()
         threading.Thread(target=self.run, name="screen", daemon=True).start()
 
     def push(self, data):
-        if self.lost:
-            return
         with self.lock:
-            self.backlog += len(data)
-            if self.backlog > SCREEN_BACKLOG:
+            if self.lost:
+                return
+            self.settled.clear()
+            if self.backlog + len(data) > SCREEN_BACKLOG:
                 self.lost = True  # resized later, the CLI redraws and the copy is rebuilt
                 return
+            self.backlog += len(data)
         self.queue.put(data)
 
     def run(self):
         while True:
-            data = self.queue.get()
+            try:
+                data = self.queue.get(timeout=SCREEN_SETTLE if self.rendering else None)
+            except queue.Empty:
+                with self.lock:
+                    if not self.lost:
+                        screen = tuple(tuple(self.cell(*self.screen.buffer[y][x]) for x in range(self.screen.columns))
+                                       for y in range(self.screen.lines))
+                        if screen != self.last_screen:
+                            self.last_screen = screen
+                            self.last_change = time.monotonic()
+                    self.rendering = False
+                    if self.backlog <= 0:
+                        self.settled.set()
+                continue
             if data is None:
                 return
             with self.lock:
+                self.rendering = True
                 try:
                     if not self.lost:
                         self.stream.feed(data)
@@ -428,8 +448,11 @@ class Mirror:
         self.queue.put(None)
 
     def current(self):
+        # A periodic delivery check can coincide with every repaint. Let that repaint settle
+        # instead of postponing the check until the next (possibly coinciding) poll.
+        self.settled.wait(SCREEN_SETTLE * 2)
         with self.lock:
-            return not self.lost and self.backlog <= 0
+            return not self.lost and self.backlog <= 0 and not self.rendering
 
     def lines(self):
         with self.lock:
@@ -517,6 +540,8 @@ class Messages:
         self.verify_at = None
         self.typed_ids = []  # the ids of the messages typed last
         self.held = bytearray()
+        self.last_status = None
+        self.status_at = 0.0
 
     def start(self, rows, columns):
         try:
@@ -533,6 +558,7 @@ class Messages:
         if self.enabled:
             self.enabled = False
             self.log(f"伝言の受け渡しを止めました: {type(error).__name__}: {error}")
+            self.report("disabled", ())
         if self.enter_at is not None:
             self.enter_at = None
             self.write(b"\r")
@@ -561,8 +587,6 @@ class Messages:
             self.disable(error)
 
     def shown(self, data):
-        if MODES.sub(b"", data):  # Antigravity re-sends its terminal modes every few seconds while idle
-            self.last_output = time.monotonic()
         if self.enabled and self.mirror is not None:
             self.mirror.push(data)
 
@@ -607,7 +631,12 @@ class Messages:
             return
         self.next_check = now + CHECK_INTERVAL
         self.keys.flush_stale()
-        if not self.inbox.pending(self.live) or not self.ready(now):
+        pending = self.inbox.pending(self.live)
+        if not pending:
+            return
+        reason = self.waiting_reason(now)
+        self.report(reason, tuple(path.name for path in pending))
+        if reason != "ready":
             return
         messages = self.inbox.take(self.live, "terminal")
         if not messages:
@@ -631,7 +660,17 @@ class Messages:
             return False
 
     def ready(self, now):
+        return self.waiting_reason(now) == "ready"
+
+    def waiting_reason(self, now):
         keys = self.keys
+        if now - keys.last_key < self.quiet:
+            return "keyboard_active"
+        if keys.paste or keys.partial or keys.decoder.getstate()[0]:
+            return "input_pending"
+        if not self.mirror.current():
+            return "screen_unavailable"
+        self.last_output = max(self.last_output, self.mirror.last_change)
         sent = max(keys.last_enter, self.last_inject)
         if self.inbox.stopped_at(self.live) <= sent:
             # The agent has not finished a turn since the last Enter: it works, or that Enter
@@ -639,10 +678,29 @@ class Messages:
             # turn (no Stop hook, no Enter yet) the same applies: a session just started and left
             # waiting for input gets messages once its screen has been still that long.
             if time.time() - sent < self.idle_after_enter or now - self.last_output < self.idle_after_enter:
-                return False
-        if now - keys.last_key < self.quiet or now - self.last_output < self.output_quiet:
-            return False
-        return keys.count == 0 and self.mirror.input_empty(self.agent)
+                return "turn_pending"
+        if now - self.last_output < self.output_quiet:
+            return "output_active"
+        if keys.count not in (0, None) or not self.mirror.input_empty(self.agent):
+            return "input_pending"
+        # Arrows, completion and Esc make the count unknown, not permanently nonempty. Only a
+        # quiet keyboard and a settled, recognizable empty box can establish it again.
+        keys.count = 0
+        return "ready"
+
+    def report(self, reason, pending):
+        """Report a delivery gate, without saving any screen or draft text."""
+        if self.inbox is None:
+            return
+        now = time.monotonic()
+        status = (reason, pending)
+        if status == self.last_status and now - self.status_at < 30:
+            return
+        try:
+            self.inbox.write_json(self.live / self.inbox.RELAY_STATUS, {"at": time.time(), "reason": reason})
+        except OSError as error:
+            self.log(f"配達の待機理由を記録できませんでした: {error}")
+        self.last_status, self.status_at = status, now
 
 
 def pasteable(text):

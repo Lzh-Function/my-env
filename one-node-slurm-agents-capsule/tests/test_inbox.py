@@ -67,6 +67,29 @@ class InboxTests(unittest.TestCase):
         with self.assertRaisesRegex(inbox.InboxError, "undelivered"):
             inbox.put(self.live, "user", "one more")
 
+    def test_relay_status_must_be_recent_known_and_after_the_message(self):
+        path = self.live / inbox.RELAY_STATUS
+        now = time.time()
+        for at, reason, accepted in ((now, "input_pending", True), (now - 91, "input_pending", False),
+                                     (now - 1, "input_pending", False), (now + 10, "input_pending", False),
+                                     (True, "input_pending", False), (float("nan"), "input_pending", False),
+                                     (now, "untrusted text", False), (now, [], False)):
+            with self.subTest(at=at, reason=reason):
+                inbox.write_json(path, {"at": at, "reason": reason})
+                text = inbox.relay_waiting_reason(self.live, now)
+                self.assertEqual(text, inbox.RELAY_REASONS["input_pending"] if accepted else "")
+        path.unlink()
+        outside = self.root / "outside.json"
+        outside.write_text(json.dumps({"at": now, "reason": "input_pending"}))
+        path.symlink_to(outside)
+        self.assertEqual(inbox.relay_waiting_reason(self.live, now), "")
+        path.unlink()
+        os.mkfifo(path)
+        self.assertEqual(inbox.relay_waiting_reason(self.live, now), "")
+        path.unlink()
+        path.write_text("x" * (inbox.MARK_BYTES + 1))
+        self.assertEqual(inbox.relay_waiting_reason(self.live, now), "")
+
     def test_group_turns_may_be_longer(self):
         with self.assertRaises(inbox.InboxError):
             inbox.put(self.live, "user", "x" * (inbox.TEXT_LIMIT + 1))

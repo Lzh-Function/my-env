@@ -411,6 +411,29 @@ def moment(value) -> float:
     return value if math.isfinite(value) and 0 < value < 1e10 else 0.0
 
 
+RELAY_STATUS = ".terminal_relay_status.json"
+RELAY_REASONS = {
+    "ready": "the terminal relay is ready to deliver",
+    "keyboard_active": "waiting for the keyboard quiet period",
+    "screen_unavailable": "the screen mirror is updating or unavailable",
+    "turn_pending": "waiting for the turn to finish or the idle timeout",
+    "output_active": "waiting for visible screen changes to stop",
+    "input_pending": "the input box is nonempty or cannot be confirmed empty",
+    "disabled": "terminal delivery is disabled; waiting for a tool or stop hook",
+}
+
+
+def relay_waiting_reason(live: Path, since: float) -> str:
+    """A recent relay check made after this message was sent, or no known reason."""
+    value = read_mark(live, RELAY_STATUS)
+    if not isinstance(value, dict):
+        return ""
+    at, reason = moment(value.get("at")), value.get("reason")
+    if not at or not since <= at <= time.time() or time.time() - at > 90 or not isinstance(reason, str):
+        return ""
+    return RELAY_REASONS.get(reason, "")
+
+
 def mark_failed(live: Path, error: str) -> None:
     """The turn ended on an error (a usage limit, a failed login...): what waits for a reply stops
     waiting. Written before the stop mark, so that a reader that sees the stop sees this too. The

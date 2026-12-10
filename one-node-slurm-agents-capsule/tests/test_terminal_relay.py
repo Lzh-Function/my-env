@@ -20,6 +20,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 RUNTIME = Path(__file__).resolve().parents[1] / "runtime/agentrun"
 RELAY = RUNTIME / "terminal-session.py"
@@ -47,7 +48,8 @@ def draw(status=""):
     lines = buf.split("\n")
     first = lines[0] if buf else "\x1b[2mTry something\x1b[22m"
     rest = "".join("\r\n  " + line for line in lines[1:])
-    out("\x1b[2J\x1b[Hfake cli\r\n" + status + "\r\n" + "─" * 40 + "\r\n❯ " + first + rest
+    glyph = "›" if os.environ.get("FAKE_AGENT") == "codex" else "❯"
+    out("\x1b[2J\x1b[Hfake cli\r\n" + status + "\r\n" + "─" * 40 + "\r\n" + glyph + " " + first + rest
         + "\r\n" + "─" * 40 + "\r\n")
 
 def stop():
@@ -62,6 +64,8 @@ if os.environ.get("FAKE_STOP_AT_START", "1") == "1":
 decoder = codecs.getincrementaldecoder("utf-8")()
 while True:
     if not select.select([0], [], [], 0.2)[0]:
+        if os.environ.get("FAKE_REDRAW") == "1":
+            draw()
         continue
     text = pending + decoder.decode(os.read(0, 4096))
     pending = ""
@@ -123,6 +127,7 @@ class Session:
         self.slave = slave
         self.before = termios.tcgetattr(slave)
         environment = {**os.environ, "AGENTRUN_DIR": str(self.run), "FAKE_LOG": str(self.log),
+                       "FAKE_AGENT": agent or "",
                        "AGENTRUN_INBOX_QUIET": "1", "AGENTRUN_RELAY_OUTPUT_QUIET": "0.5", **(env or {})}
         if "AGENTRUN_TERMINAL_RELAY" not in (env or {}):
             environment.pop("AGENTRUN_TERMINAL_RELAY", None)  # the default: relayed
@@ -267,13 +272,34 @@ class RelayTests(unittest.TestCase):
         self.assert_delivered(session)
         self.assertEqual(session.submitted(), [s for s in session.submitted() if "hello" in s])
 
-    def test_arrow_key_makes_the_box_unknown_until_enter(self):
-        session = self.session()
+    def test_arrow_on_an_empty_box_recovers_after_the_quiet_period(self):
+        session = self.session(env={"AGENTRUN_INBOX_QUIET": "4"})
         session.type(b"\x1b[D")
         inbox.put(session.live, "user", "hello")
         self.assert_waits(session)
-        session.type(b"\r")
         self.assert_delivered(session)
+
+    def test_arrow_on_a_draft_waits_until_the_draft_is_cleared(self):
+        session = self.session()
+        session.type(b"draft\x1b[D")
+        inbox.put(session.live, "user", "hello")
+        self.assert_waits(session)
+        status = inbox.read_mark(session.live, inbox.RELAY_STATUS)
+        self.assertEqual(status["reason"], "input_pending")
+        session.type(b"\x03")
+        self.assert_delivered(session)
+        self.assertEqual(len(session.submitted()), 1)
+
+    def test_identical_redraws_do_not_hold_idle_delivery(self):
+        for agent in ("claude", "codex"):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as temp:
+                session = Session(temp, agent=agent, env={"FAKE_REDRAW": "1"})
+                try:
+                    inbox.put(session.live, "user", "hello")
+                    self.assert_delivered(session)
+                    self.assertEqual(len(session.submitted()), 1)
+                finally:
+                    session.close()
 
     def test_ctrl_c_clears_the_count(self):
         session = self.session()
@@ -327,14 +353,6 @@ class RelayTests(unittest.TestCase):
         session.wait(lambda: {"size": [120, 40]} in session.events(), "the CLI did not see the new size")
         inbox.put(session.live, "user", "hello")
         self.assert_delivered(session)
-
-    def test_mode_switches_alone_are_not_screen_activity(self):
-        messages = relay.Messages(Path("/nonexistent"), "claude", lambda data: None)
-        messages.last_output = 0.0
-        messages.shown(b"\x1b[?2004h\x1b[>4;2m\x1b[?25l")
-        self.assertEqual(messages.last_output, 0.0)
-        messages.shown(b"\x1b[?25lworking")
-        self.assertGreater(messages.last_output, 0.0)
 
     def test_without_session_json_the_agent_is_the_program_not_a_folder(self):
         # A temporary folder such as /scratch/claude/... used to make every command look like Claude Code.
@@ -414,15 +432,21 @@ class KeysTests(unittest.TestCase):
 class MirrorTests(unittest.TestCase):
     RULE = "─" * 30
 
-    def screen(self, agent, text):
+    def mirror(self, text):
         mirror = relay.Mirror(10, 60)
         self.addCleanup(mirror.stop)
+        self.update(mirror, text)
+        return mirror
+
+    def update(self, mirror, text):
         mirror.push(text.encode())
         deadline = time.monotonic() + 5
         while not mirror.current():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
-        return mirror.input_empty(agent)
+
+    def screen(self, agent, text):
+        return self.mirror(text).input_empty(agent)
 
     def box(self, line, glyph="❯"):
         return f"\x1b[2J\x1b[Hhistory\r\n{self.RULE}\r\n{glyph} {line}\x1b[0m\r\n{self.RULE}\r\nstatus"
@@ -456,9 +480,80 @@ class MirrorTests(unittest.TestCase):
     def test_unknown_agent_is_never_empty(self):
         self.assertFalse(self.screen(None, self.box("")))
 
+    def test_only_visible_changes_count_as_output_activity(self):
+        text = self.box("\x1b[2mTry something\x1b[22m")
+        mirror = self.mirror(text)
+        changed = mirror.last_change
+        for output in ("\x1b[?2004h\x1b[>4;2m\x1b[?25l", "\x1b[0m", "\x1b[H", text):
+            self.update(mirror, output)
+            self.assertEqual(mirror.last_change, changed)
+        # A clear and redraw may arrive in separate reads of the PTY.
+        mirror.push(b"\x1b[2J")
+        self.update(mirror, text)
+        self.assertEqual(mirror.last_change, changed)
+        self.update(mirror, self.box("", "❯").replace("history", "working"))
+        self.assertGreater(mirror.last_change, changed)
+
+    def test_backlog_overflow_can_recover_on_resize(self):
+        mirror = self.mirror(self.box(""))
+        mirror.push(b"x" * (relay.SCREEN_BACKLOG + 1))
+        self.assertFalse(mirror.current())
+        mirror.resize(10, 60)
+        self.update(mirror, self.box(""))
+        self.assertTrue(mirror.input_empty("claude"))
+
 
 class MessagesTests(unittest.TestCase):
     """Keys typed while a message is being pasted wait for its Enter."""
+
+    def test_partial_input_and_nonempty_or_unavailable_screens_do_not_recover(self):
+        with tempfile.TemporaryDirectory() as temp:
+            live = Path(temp) / "live"
+            live.mkdir()
+            inbox.mark_stopped(live)
+            for data, empty, current, expected in (
+                    (b"\x1b[D", True, True, "ready"),
+                    (b"\x1b[D", False, True, "input_pending"),
+                    (b"\x1b[D", True, False, "screen_unavailable"),
+                    (b"draft", True, True, "input_pending"),
+                    (b"\x1b[D\x1b[200~", True, True, "input_pending"),
+                    (b"\x1b[D\xe3", True, True, "input_pending"),
+                    (b"\x1b[", True, True, "input_pending")):
+                with self.subTest(data=data, empty=empty, current=current):
+                    messages = relay.Messages(Path(temp), "claude", lambda data: None)
+                    messages.inbox = inbox
+                    messages.mirror = type("M", (), {"input_empty": lambda self, agent, value=empty: value,
+                                                     "current": lambda self, value=current: value,
+                                                     "last_change": 0.0})()
+                    messages.keys.feed(data)
+                    messages.keys.last_key = messages.last_output = time.monotonic() - 100
+                    self.assertEqual(messages.waiting_reason(time.monotonic()), expected)
+                    if expected == "ready":
+                        self.assertEqual(messages.keys.count, 0)
+
+    def test_status_write_failure_does_not_disable_delivery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            live = Path(temp) / "live"
+            live.mkdir()
+            inbox.put(live, "user", "hello")
+            inbox.mark_stopped(live)
+            written = []
+            messages = relay.Messages(Path(temp), "claude", written.append)
+            messages.inbox = inbox
+            messages.mirror = type("M", (), {"input_empty": lambda self, agent: True,
+                                             "current": lambda self: True, "last_change": 0.0})()
+            messages.keys.last_key = messages.last_output = time.monotonic() - 100
+            original = inbox.write_json
+
+            def write(path, value):
+                if path.name == inbox.RELAY_STATUS:
+                    raise OSError("read only")
+                return original(path, value)
+
+            with patch.object(inbox, "write_json", side_effect=write):
+                messages.tick()
+            self.assertTrue(messages.enabled)
+            self.assertTrue(written[0].startswith(relay.PASTE_START.encode()))
 
     def test_keys_are_held_during_injection(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -507,7 +602,7 @@ class DelegationNoteTests(unittest.TestCase):
         self.messages = relay.Messages(self.run, "claude", self.written.append)
         self.messages.inbox = inbox
         self.messages.mirror = type("M", (), {"input_empty": lambda self, agent: True})()
-        self.messages.ready = lambda now: True
+        self.messages.waiting_reason = lambda now: "ready"
 
     def state(self, status, updated_at, folder=None):
         folder = folder or self.run / "delegations/d-20261208-101500-abcdef"
