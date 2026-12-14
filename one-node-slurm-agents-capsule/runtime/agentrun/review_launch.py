@@ -233,6 +233,7 @@ def main():
         "run": str(run),
         "repo": str(repo),
         "primary_agent": args.agent,
+        "orchestrator": env["AGENTRUN_ROLE"] == "orchestrator",
         "worker_home": str(Path.home()),
         "reviewer_store": str(args.reviewer_store.resolve()),
         "installer": str(runtime_source / "install-agent.sh"),

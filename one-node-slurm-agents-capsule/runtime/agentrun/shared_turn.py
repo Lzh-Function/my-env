@@ -80,7 +80,9 @@ def run_turn(service, route, spec, stop, record):
             service.config["installer"], service.config["cache"], binary=service.binary(provider, stop),
             model=route["model"], effort=route.get("effort"), **({"gpu": False} if writer else {}))
         peer.env.update(AGENTRUN_DELEGATION_ID=ident, CUDA_VISIBLE_DEVICES="")
+        marker = service.runs / "orchestration" / ("owner-" + ident)
         try:
+            safe_files.write(marker, ident, service.runs)
             check_model_selection(provider, route, peer.list_models(stop))
             before, files = evidence(service.workspace, spec["paths"])
             record(before=before)
@@ -119,6 +121,7 @@ def run_turn(service, route, spec, stop, record):
                 peer.close()
             finally:
                 sweep(ident)
+                marker.unlink(missing_ok=True)
                 after, _ = evidence(service.workspace, spec["paths"])
                 record(after=after)
         if not writer and after != before:

@@ -36,7 +36,7 @@ SKILLS = Path("/home/sandbox/ai-agent-config/common/skills")
 SKILLS_OVERRIDE = "AGENTRUN_DELEGATE_SKILLS_DIR"  # tests point this at their own skill folder
 # Skills that belong to the requesting session, not to a delegate: the run's output files, cross-review and
 # delegation itself (a delegate may not start either).
-SKIPPED_SKILLS = ("agentrun-contract", "cross-review", "delegate")
+SKIPPED_SKILLS = ("agentrun-contract", "cross-review", "delegate", "orchestrate")
 # Claude Code runs with --setting-sources "", so it reads no skill folder of its HOME; the skills come as a
 # session-only plugin (--plugin-dir) in the runtime folder, which delegate_guard protects.
 CLAUDE_PLUGIN = "skills-plugin"

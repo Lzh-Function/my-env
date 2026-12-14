@@ -294,6 +294,24 @@ def main():
     parser = argparse.ArgumentParser(prog="agent-delegate", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("mcp", help="Expose the same operations over stdio MCP")
+    sub.add_parser("policy", help="Show the orchestrator's current delegation policy")
+    task = sub.add_parser("task", help="Submit work to the interactive orchestrator")
+    for field in ("task", "capability"):
+        task.add_argument("--" + field, required=True)
+    for field in ("acceptance", "size", "language", "plan-id", "request-id", "policy-digest", "override", "reason"):
+        task.add_argument("--" + field)
+    task.add_argument("--optional", action="store_false", dest="required", default=None)
+    task.add_argument("--path", action="append", dest="paths")
+    task.add_argument("--depends-on", action="append")
+    status = sub.add_parser("task-status", help="List tasks, optionally by plan or ID")
+    status.add_argument("task_id", nargs="?")
+    status.add_argument("--plan-id")
+    sub.add_parser("task-result", help="Read untrusted reports and evidence").add_argument("task_id")
+    control = sub.add_parser("task-control", help="Act on one task")
+    control.add_argument("task_id")
+    control.add_argument("operation", choices=("cancel", "reply", "retry", "confirm", "repair", "recheck"))
+    control.add_argument("--message")
+    control.add_argument("--request-id")
     agents = sub.add_parser("agents", help="Which agents can take delegated work")
     agents.add_argument("--refresh", action="store_true", help="Also list each CLI's models (may install it)")
     start = sub.add_parser("start", help="Start a delegation in a private copy of the repository")
@@ -355,7 +373,7 @@ def main():
         if name != "apply":
             command.add_argument("--wait-seconds", type=float, default=0, help="Wait up to this (max 20)")
     options = vars(parser.parse_args())
-    action = options.pop("action")
+    action = options.pop("action").replace("-", "_")
     if action == "mcp":
         os.environ.setdefault("UV_CACHE_DIR", "/cache/uv")
         os.environ[MCP_PARENT] = str(os.getppid())

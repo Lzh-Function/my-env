@@ -3246,7 +3246,7 @@ command_resume() {
     local -a RESUME_SAVED_ARGS=()
     remember_review_environment
     local -a overrides=()
-    local resume_name="" resume_name_given=0 wanted_agent=""
+    local resume_name="" resume_name_given=0 wanted_agent="" explicit_role=""
     # Set when --agent names another agent than the run's: a new conversation with the run's settings.
     local SWITCH_FROM="" SWITCH_FROM_AGENT=""
     while [ "$#" -gt 0 ]; do
@@ -3265,6 +3265,7 @@ command_resume() {
             --fresh-config) RESUME_FRESH_CONFIG=1; shift ;;
             --role|--time|--mem|--cpus|--bind|--partition|--gpus|--repo|--goal|--secrets-file|--overlap)
                 [ "$#" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; return 2; }
+                if [ "$1" = --role ]; then explicit_role="$2"; fi
                 overrides+=("$1" "$2"); shift 2 ;;
             --no-binds|--allow-fuse|--no-allow-fuse|--no-secrets|--no-gh-broker|--gh-broker|--no-hold|--no-tmux)
                 overrides+=("$1"); shift ;;
@@ -3319,7 +3320,7 @@ command_resume() {
     fi
     if [ "$PARENT_ROLE" = orchestrator ]; then
         printf '  role: orchestrator (自動委任あり)\n'
-        if [ "$(cd "$REPO" && pwd -P)" != "$(cd "${values[1]}" && pwd -P)" ] && ! [[ " ${overrides[*]} " == *" --role orchestrator "* ]]; then
+        if [ "$(cd "$REPO" && pwd -P)" != "$(cd "${values[1]}" && pwd -P)" ] && [ "$explicit_role" != orchestrator ]; then
             printf '別の作業先には --role を明示してください。\n' >&2
             return 2
         fi

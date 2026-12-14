@@ -15,7 +15,7 @@ import safe_files
 PROBE = "true agentrun-orchestrator-probe"
 READS = {"Read", "read_file", "view_file", "view_file_outline", "view_code_item",
          "view_content_chunk", "list_dir", "find_by_name", "grep_search"}
-CONTROL = re.compile(r"agent-delegate (?:policy|task(?:-status|-result|-control)?)(?: [a-zA-Z0-9_./= -]+)?")
+CONTROL = re.compile(r"agent-delegate (?:policy|task(?:-status|-result|-control)?)(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'))*")
 
 
 @contextlib.contextmanager
@@ -47,11 +47,13 @@ def parent_hook(payload, before, run=None):
     # Only plain control invocations, never pipelines, redirects, expansions or multiple commands.
     if name == "Bash" and CONTROL.fullmatch(command):
         return
+    if name == "Bash" and args.get("run_in_background"):
+        raise ValueError("Parent background work cannot hold a workspace lease")
     token = hashlib.sha256(json.dumps([name, args, payload.get("tool_use_id")],
                                       sort_keys=True).encode()).hexdigest()
     probe = name == "Bash" and command == PROBE
     with gate(run, True) as state:
-        if state.get("quarantine"):
+        if state.get("quarantine") or any((run / "orchestration").glob("owner-d-*")):
             raise ValueError("Workspace ownership uncertain. Inspect the run before resuming.")
         if name in READS:
             return  # these CLI tools have no matching post hook

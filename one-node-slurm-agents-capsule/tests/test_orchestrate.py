@@ -1,4 +1,6 @@
 """Synthetic providers drive the actual CLI adapters, hooks, model selection and service."""
+import json
+import time
 import threading
 import unittest
 
@@ -46,3 +48,105 @@ class SharedTurns(Team):
             self.assertEqual(record["before"] == record["after"], role == "read")
         self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
         self.assertIn("changed by claude", (self.workspace / "README.md").read_text())
+
+
+class Tasks(Team):
+    def setUp(self):
+        super().setUp()
+        from routing import HOST_FILE
+        self.policy = json.loads(HOST_FILE.read_text())
+        self.policy["enabled"] = True
+        self.policy["profiles"] = {key: dict(agent=agent, model=MODELS[agent]) for key, agent in
+                                   (("primary", "claude"), ("writer", "antigravity"), ("other", "codex"))}
+        self.path = self.root / "routing.json"
+        self.update()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+
+    def update(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.policy))
+        tmp.replace(self.path)
+
+    def submit(self, name, **kwargs):
+        args = dict(plan_id="demo", task="investigate", capability="investigation",
+                    paths=["README.md"], request_id=name)
+        return self.s.call("task", args | kwargs)
+
+    def wait(self, key, status=None, timeout=30):
+        from orchestrate import LIVE
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            result = self.s.call("task_result", dict(task_id=key))
+            if result["status"] == status or (not status and result["status"] not in LIVE):
+                return result
+            time.sleep(.02)
+        self.fail(str(result)[:2000])
+
+    def control(self, key, op, text="Checked against acceptance criteria"):
+        return self.s.call("task_control", dict(task_id=key, operation=op, message=text))
+
+    def test_dependencies_idempotency_policy_and_recovery(self):
+        digest = self.s.call("policy", {})["policy_digest"]
+        self.assertEqual(self.submit("small", capability="implementation", size="small")["executor"], "parent")
+        key = self.submit("one")["task_id"]
+        self.assertTrue(self.submit("one")["repeated"])
+        with self.assertRaisesRegex(ValueError, "different content"):
+            self.submit("one", task="changed")
+        with self.assertRaisesRegex(ValueError, "Unknown task"):
+            self.submit("two", depends_on=["missing"])
+        second = self.submit("two", depends_on=[key])
+        self.assertEqual(second["status"], "waiting")
+        cancelled = self.submit("three", depends_on=[key], required=False)["task_id"]
+        self.control(cancelled, "cancel")
+        self.assertFalse(self.wait(cancelled)["attempts"])
+        self.policy["profiles"]["primary"] = dict(agent="antigravity", model=MODELS["antigravity"])
+        self.update()
+        with self.assertRaisesRegex(ValueError, "Reclassify"):
+            self.submit("four", policy_digest=digest)
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.control(key, "confirm")
+        old = self.wait(second["task_id"])
+        self.assertEqual(old["attempts"][0]["route"]["agent"], "claude")
+        self.assertEqual(old["status"], "verified", old)
+        self.control(second["task_id"], "confirm")
+        self.assertTrue(self.s.call("task_status", {"plan_id": "demo"})["completed"])
+        reload = self.submit("four")
+        self.assertEqual(reload["resolved_profile"]["agent"], "antigravity")
+        self.assertEqual(self.wait(reload["task_id"])["status"], "verified")
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.assertEqual(self.submit("one")["status"], "completed")
+        events = (self.runs / "orchestration/events.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["seq"] for line in events], list(range(1, len(events)+1)))
+        self.assertNotIn("SECRET-TEXT", str(self.notices()))
+
+    def test_question_and_individual_stop(self):
+        key = self.submit("q", capability="documentation", language="ja", task="mode=needs-input")["task_id"]
+        report = self.wait(key)
+        self.assertEqual(report["status"], "needs_input", report)
+        self.control(key, "reply", "mode=write")
+        self.assertEqual(self.wait(key)["status"], "verified")
+        hanging = self.submit("w", capability="documentation", language="ja", task="mode=write-hang")["task_id"]
+        self.wait(hanging, "running")
+        queued = self.submit("z")["task_id"]
+        self.control(queued, "cancel")
+        self.assertEqual(self.wait(queued)["attempts"], [])
+        self.control(hanging, "cancel")
+        self.assertEqual(self.wait(hanging)["status"], "cancelled")
+        self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
+
+    def test_invalid_disabled_and_revoked(self):
+        key = self.submit("first")["task_id"]
+        second = self.submit("next", depends_on=[key])["task_id"]
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.policy["enabled"] = False
+        self.update()
+        self.control(key, "confirm")
+        self.assertEqual(self.wait(second)["status"], "failed")
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            self.submit("disabled")
+        self.path.write_text("{")
+        with self.assertRaises(ValueError):
+            self.submit("invalid")
+        with self.assertRaises(ValueError):
+            self.start(self.s, "claude")
