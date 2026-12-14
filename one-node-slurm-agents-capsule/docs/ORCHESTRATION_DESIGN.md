@@ -1,6 +1,6 @@
 # Provider-symmetric, delegate-first orchestration
 
-**Draft PR [#5](https://github.com/Lzh-Function/my-env/pull/5) includes the P0–P3 implementation. P4 evaluation is pending.**
+**[PR #6](https://github.com/Lzh-Function/my-env/pull/6) continues #5. See the [P4 evaluation](ORCHESTRATION_EVALUATION.md) for measured results and remaining cluster checks.**
 
 Tracking: [Issue #4](https://github.com/Lzh-Function/my-env/issues/4).
 
@@ -31,7 +31,7 @@ In current do_start even in_place performs fingerprint, snapshot and project rul
 
 ## 3. Role and policy
 
-Proposed launch interface (not implemented):
+Interactive launch interface
 
 ```sh
 agentrun assist --agent claude --role orchestrator

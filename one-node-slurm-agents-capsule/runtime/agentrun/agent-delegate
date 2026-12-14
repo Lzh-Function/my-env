@@ -306,6 +306,7 @@ def main():
     status = sub.add_parser("task-status", help="List tasks, optionally by plan or ID")
     status.add_argument("task_id", nargs="?")
     status.add_argument("--plan-id")
+    status.add_argument("--wait-seconds", type=float, help="Wait up to 20 seconds for one task to need attention")
     sub.add_parser("task-result", help="Read untrusted reports and evidence").add_argument("task_id")
     control = sub.add_parser("task-control", help="Act on one task")
     control.add_argument("task_id")

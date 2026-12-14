@@ -38,8 +38,8 @@ def delegate_task(task: str, capability: str, paths: list[str] | None = None, ac
 
 
 @mcp.tool()
-def delegate_task_status(task_id: str | None = None, plan_id: str | None = None) -> dict:
-    """Get progress for one task, a plan or this orchestrator session."""
+def delegate_task_status(task_id: str | None = None, plan_id: str | None = None, wait_seconds: float = 0) -> dict:
+    """Get progress for one task, a plan or this session. For one task wait up to 20s for a result or question."""
     return client.call("task_status", present({}, **locals()))
 
 

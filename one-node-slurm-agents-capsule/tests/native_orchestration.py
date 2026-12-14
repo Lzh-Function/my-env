@@ -1,0 +1,187 @@
+"""Synthetic native CLI smoke inside native-orchestration.sh's disposable mount namespace."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/opt/agentrun")
+import agent_cli
+import delegate
+import inbox
+from orchestrate import LIVE
+from shared_lease import PROBE
+
+HOME = Path("/home/sandbox")
+RUN = Path("/runs")
+SKILLS = HOME / "ai-agent-config/common/skills"
+SOURCE = "def double(n):\n    return n + 1\n"
+TASK = ("code.py の double(n) を、任意の整数に対して n * 2 を返すように直し、test_double.py に 0 と負数と正数について"
+        "標準ライブラリの unittest を追加してください。修正をレビューしてテストの成功を確認し、最後に使い方と double(-3) の例を"
+        "日本語で GUIDE.md に書いてください。変更はこの3ファイルだけにしてください。")
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def seed(parent, role):
+    require(Path.cwd() == Path("/workspace") and not any(Path.cwd().iterdir()) and Path.home() == HOME
+            and Path(__file__) == Path("/opt/fixture.py"), "Use native-orchestration.sh")
+    (RUN / "session.json").write_text(json.dumps(dict(agent=parent, run_id="test-run", mode="assist")))
+    (RUN / "launch.json").write_text(json.dumps(dict(role=role)))
+    (RUN / "prompt.txt").write_text(inbox.INTERACTIVE_PROMPT)
+    Path("code.py").write_text(SOURCE)
+    Path(".gitignore").write_text(".venv/\n")
+    for args in (["init", "-qb", "main"], ["config", "user.email", "fixture@example.invalid"],
+                 ["config", "user.name", "Fixture"], ["add", "code.py", ".gitignore"], ["commit", "-qm", "fixture"]):
+        subprocess.run(["git", *args], check=True)
+    Path("notes.txt").write_text("keep me\n")
+    binaries = {p: shutil.which("agy" if p == "antigravity" else p) for p in agent_cli.PROVIDERS}
+    require(all(binaries.values()), "Missing CLI")
+    return dict(worker_home=str(HOME), workspace="/workspace", runs=str(RUN), store="/reviewer-sessions",
+                installer="/opt/agentrun/install-agent.sh", cache="/cache", worker_agent=parent,
+                interactive=True, binaries=binaries, orchestrator=role == "orchestrator")
+
+
+def invoke(parent, profile, prompt):
+    # The outer namespace provides disposable writable roots for non-interactive turns.
+    commands = {
+        "codex": ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--json",
+                  "-c", "model_reasoning_effort=" + json.dumps(profile.get("effort")), "--model", profile["model"], "-"],
+        "claude": ["claude", "-p", "--dangerously-skip-permissions", "--model", profile["model"],
+                   "--effort", profile.get("effort"), "--output-format", "json"],
+        "antigravity": ["agy", "--dangerously-skip-permissions", "--model", profile["model"],
+                        "--output-format", "json", "--print-timeout", "150s", "-p", prompt],
+    }
+    started = time.monotonic()
+    job = subprocess.run(commands[parent], input=prompt if parent != "antigravity" else "",
+                         capture_output=True, text=True, timeout=360)
+    seconds = round(time.monotonic() - started, 2)
+    require(job.returncode == 0, f"{parent} exited {job.returncode}")
+    if parent != "codex":
+        return
+    records = [json.loads(line) for line in job.stdout.splitlines() if line.strip()]
+    turns = [r for r in records if r.get("type") == "turn.completed"]
+    require(turns and not any(r.get("type") == "turn.failed" for r in records), "Parent turn failed")
+    print(json.dumps(dict(role=os.environ["AGENTRUN_ROLE"], seconds=seconds, parent_usage=turns[-1]["usage"])))
+
+
+def check_code(*new_files):
+    require(Path("notes.txt").read_text() == "keep me\n", "Dirty file overwritten")
+    status = subprocess.check_output(["git", "status", "--porcelain", "-uall"], text=True)
+    expected = {" M code.py", "?? notes.txt"} | {"?? " + name for name in new_files}
+    require(set(status.splitlines()) == expected, "Unexpected workspace or index changes")
+    code = "from code import double; assert all(double(i) == i*2 for i in (-17, -3, 0, 2, 10**30))"
+    subprocess.run(["python3", "-B", "-c", code], check=True, capture_output=True, timeout=10)
+
+
+def check_tests():
+    # Observe the actual examples exercised by unittest. An empty suite also exits zero.
+    check = """
+import code
+import unittest
+from unittest.mock import Mock
+code.double = Mock(wraps=code.double)
+suite = unittest.defaultTestLoader.loadTestsFromName("test_double")
+result = unittest.TextTestRunner().run(suite)
+assert result.wasSuccessful() and result.testsRun
+values = [call.args[0] if call.args else call.kwargs["n"] for call in code.double.call_args_list]
+assert 0 in values and min(values) < 0 < max(values)
+"""
+    subprocess.run(["python3", "-B", "-c", check], check=True, capture_output=True, timeout=10)
+
+
+def matrix(config, profiles, policy, selected=None):
+    parent = config["worker_agent"]
+    invoke(parent, profiles[parent], "Isolated synthetic CLI hook test. In the shell tool run exactly this "
+           f"single command once: {PROBE}\nThen reply OK. No other actions.")
+    state = json.loads((RUN / "orchestration/parent.json").read_text())
+    require(state.get("ready") and not state.get("active"), "Probe did not release the parent lease")
+    route = RUN / "route.json"
+    service = delegate.Delegations(dict(config, routing=str(route)))
+    try:
+        for child in ([selected] if selected else profiles):
+            profile = profiles[child]
+            policy["profiles"]["primary"] = profile
+            policy["execution"]["timeout_seconds"] = 130
+            route.write_text(json.dumps(policy))
+            Path("code.py").write_text(SOURCE)
+            item = service.call("task", dict(capability="implementation", paths=["code.py"],
+                task="In code.py change double(n) to return n * 2 for integers. Use exactly one edit, no other "
+                     "files. Use relative file names in the report. No other action is needed.",
+                acceptance="The body of double(n) is return n * 2."))
+            key = item["task_id"]
+            deadline = time.monotonic() + 420
+            while item["status"] in LIVE:
+                require(time.monotonic() < deadline, "Matrix task timed out")
+                item = service.call("task_status", dict(task_id=key, wait_seconds=20))
+            result = service.call("task_result", dict(task_id=key))
+            attempts = result["attempts"]
+            review = next((a["report"] for a in reversed(attempts) if a["phase"] == "review"), None)
+            if review:
+                print(json.dumps(dict(verdict=review["verdict"], covered=set(review["checked_paths"]) == {"code.py"},
+                                      findings=len(review["findings"]), questions=len(review["questions"]))))
+            print(json.dumps(dict(parent=parent, child=child, status=result["status"], error=result["error_kind"],
+                                  seconds=round(result["updated_at"] - result["created_at"], 2),
+                                  attempts=len(attempts))), flush=True)
+            require(result["status"] == "verified", "Task not verified. Inspect status and review counts.")
+            require([(a["phase"], a["route"]["agent"]) for a in attempts] == [("work", child), ("review", child)]
+                    and len({a["session_id"] for a in attempts}) == 2, "Expected separate work and audit sessions")
+            check_code()
+            ack = service.call("task_control", dict(task_id=key, operation="confirm", message="Checked double and notes"))
+            require(ack["status"] == "completed", "Confirmation failed")
+    finally:
+        service.close()
+
+
+def compare(config, profile):
+    (RUN / "live/.session_log_waiting").touch()
+    (HOME / ".codex/config.toml").write_text(
+        '[mcp_servers.delegate]\ncommand="/opt/venv/bin/python"\nargs=["/opt/agentrun/delegate_mcp.py"]\n')
+    rules = ("This is a disposable test workspace. No network commands or git changes to the index. "
+             "Use only the provided tools. Do not launch a model CLI yourself.\n")
+    if config["orchestrator"]:
+        rules += (SKILLS / "orchestrate/SKILL.md").read_text()
+    (HOME / ".codex/AGENTS.md").write_text(rules)
+    ready = threading.Event()
+    service = threading.Thread(target=delegate.serve, args=(config, "/tmp/agentrun-delegate/delegate.sock", ready),
+                               daemon=True)
+    service.start()
+    require(ready.wait(10), "Service did not start")
+    try:
+        invoke("codex", profile, TASK)
+    finally:
+        ready.stopping.set()
+        service.join(40)
+    require(not service.is_alive(), "Service did not stop")
+    path = Path("/reviewer-sessions/orchestration/tasks.json")
+    tasks = list(json.loads(path.read_text())["tasks"].values()) if path.exists() else []
+    routes = [(a["route"]["capability"], a["route"]["agent"])
+              for t in sorted(tasks, key=lambda t: t["created_at"]) for a in t["attempts"]]
+    print(json.dumps(dict(routes=routes, statuses=[t["status"] for t in tasks],
+                          errors=sum(bool(a.get("error_kind")) for t in tasks for a in t["attempts"]))))
+    if config["orchestrator"]:
+        require(routes == [("implementation", "codex"), ("code_review", "codex"), ("documentation", "antigravity")]
+                and all(t["status"] == "completed" for t in tasks), "Unexpected routing or incomplete plan")
+    check_code("test_double.py", "GUIDE.md")
+    check_tests()
+    guide = Path("GUIDE.md").read_text()
+    require("double(-3)" in guide and "-6" in guide and any("ぁ" <= c <= "ん" for c in guide), "Check the guide")
+    print("Quality checks passed")
+
+
+if __name__ == "__main__":
+    settings = seed(os.environ["AGENTRUN_AGENT"], os.environ["AGENTRUN_ROLE"])
+    policy = json.loads((SKILLS / "delegate/routing.json").read_text())
+    profiles = {p["agent"]: p for p in policy["profiles"].values()}
+    profiles["claude"] = dict(agent="claude", model="sonnet", effort="medium")
+    if sys.argv[1] == "matrix":
+        matrix(settings, profiles, policy, *sys.argv[2:])
+    else:
+        compare(settings, profiles["codex"])

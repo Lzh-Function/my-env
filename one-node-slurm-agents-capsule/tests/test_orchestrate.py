@@ -1,10 +1,12 @@
 """Synthetic providers drive the actual CLI adapters, hooks, model selection and service."""
+import importlib.util
 import json
 import time
 import threading
 import os
 import subprocess
 import sys
+import unittest
 from unittest.mock import patch
 
 from test_cross_review import FAKE as READER
@@ -118,6 +120,24 @@ class Configured(Team):
 
 
 class Tasks(Configured):
+    def test_status_waits_for_review_and_emits_observation_events(self):
+        key = self.submit("wait", capability="implementation", task="mode=write")["task_id"]
+        for args in (dict(wait_seconds=1), dict(task_id=key, wait_seconds=21),
+                     dict(task_id=key, wait_seconds=True)):
+            with self.assertRaises(ValueError):
+                self.s.call("task_status", args)
+        final = self.s.call("task_status", dict(task_id=key, wait_seconds=20))
+        self.assertEqual(final["status"], "verified", final)
+        events = [json.loads(line) for line in (self.runs / "orchestration/events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["phase"], e["capability"], e["agent"], e["access"]) for e in events
+                          if e["status"] in ("running", "reviewing")],
+                         [("work", "implementation", "claude", "write"),
+                          ("review", "code_review", "claude", "read")])
+        self.assertTrue(all(e["task_id"] == key and e["parent_run_id"] == "r1" for e in events))
+        self.assertNotIn("mode=write", str(events))
+        self.assertNotIn("README.md", str(events))
+        self.assertNotIn("SECRET-TEXT", str(events))
+
     def test_dependencies_idempotency_policy_and_recovery(self):
         digest = self.s.call("policy", {})["policy_digest"]
         self.assertEqual(self.submit("small", capability="implementation", size="small")["executor"], "parent")
@@ -263,6 +283,7 @@ class Matrix(Configured):
                     self.control(key, "confirm")
                     print("matrix", parent, child, round(time.monotonic() - started, 3))
 
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "Run with uv --with mcp==1.26.0 for real MCP tests")
     def test_cli_mcp_shared_state(self):
         import test_delegate_service as fixtures
         import delegate_mcp
@@ -276,7 +297,8 @@ class Matrix(Configured):
                    "--request-id", "same")
         key = json.loads(cli(*request).stdout)["task_id"]
         with patch.object(delegate_mcp.client, "RUNTIME", self.socket_dir):
-            self.assertEqual(delegate_mcp.delegate_task_status(key)["task_id"], key)
+            self.assertEqual(delegate_mcp.delegate_task_status(key, wait_seconds=20)["status"], "verified")
+            self.assertEqual(json.loads(cli("task-status", key, "--wait-seconds", "20").stdout)["status"], "verified")
             self.assertEqual(delegate_mcp.delegate_task_result(key)["task"], "inspect")
             repeated = delegate_mcp.delegate_task("inspect", "investigation", paths=["README.md"], request_id="same")
             self.assertEqual(repeated["task_id"], key)

@@ -26,6 +26,35 @@ def execute(args, expected=0, **kwargs):
 PEER = {"codex": "claude", "claude": "codex", "antigravity": "codex"}
 
 
+def check_orchestrator(agent, hooks):
+    rules = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md"}
+    assert "# Interactive role: orchestrator" in (Path.home() / rules[agent]).read_text()
+    command = "true agentrun-orchestrator-probe"
+    for event, hook in (("PreToolUse", "block_dangerous_command.py"), ("PostToolUse", "record_file_changes.py")):
+        args = [str(hooks / "worker_hook.py")]
+        body = dict(tool_name="Bash", tool_input=dict(command=command))
+        if agent == "antigravity":
+            args.extend(["--antigravity", event])
+            body = dict(hookEventName=event, toolCall=dict(name="run_command", args={"CommandLine": command}))
+        execute([*args, str(hooks / hook)], input=json.dumps(body))
+
+    def call(*args):
+        return json.loads(execute(["agent-delegate", *args]).stdout)
+
+    policy = call("policy")
+    assert policy["hooks_ready"] and policy["enabled"], policy
+    for peer in PEER:
+        item = call("task", "--capability", "investigation", "--path", "code.py", "--task", "Read code.py",
+                    "--override", peer, "--reason", "Offline provider matrix", "--plan-id", "matrix")
+        key = item["task_id"]
+        call("task-status", key, "--wait-seconds", "20")
+        item = call("task-result", key)
+        assert item["status"] == "verified", item
+        assert item["attempts"][0]["report"]["summary"] == peer + " read code.py"
+        call("task-control", key, "confirm", "--message", "Checked code.py")
+    assert call("task-status", "--plan-id", "matrix")["completed"]
+
+
 def check_features(agent, options):
     hooks = Path("/home/sandbox/ai-agent-config/common/hooks")
     skills = Path("/home/sandbox/ai-agent-config/common/skills")
@@ -90,6 +119,16 @@ def check_features(agent, options):
         Path("/runs/artifacts/overseer.txt").write_text("\n".join(replies))
     if options.get("secrets"):
         assert os.environ["HF_TOKEN"] == "CAPSULE_SYNTHETIC_HF_TOKEN"
+    if options.get("review") or options.get("review_negative") or options.get("orchestrator"):
+        # Seed the exact production uv command's dependency cache; runtime has
+        # no external network and uses the real uv executable and MCP SDK.
+        shutil.copytree("/opt/test-uv-cache", "/cache/uv", dirs_exist_ok=True)
+        os.environ["UV_OFFLINE"] = "1"
+    if options.get("orchestrator"):
+        assert os.environ["AGENTRUN_ROLE"] == "orchestrator"
+        check_orchestrator(agent, hooks)
+    else:
+        assert os.environ["AGENTRUN_ROLE"] == "worker"
     if options.get("hooks"):
         for script, command in (
             ("check_pip_forbidden.py", "pip install x"),
@@ -155,11 +194,6 @@ def check_features(agent, options):
                 ["gh", *args], check=False, capture_output=True, text=True, timeout=15
             )
             assert rejected.returncode != 0, rejected
-    if options.get("review") or options.get("review_negative"):
-        # Seed the exact production uv command's dependency cache; runtime has
-        # no external network and uses the real uv executable and MCP SDK.
-        shutil.copytree("/opt/test-uv-cache", "/cache/uv", dirs_exist_ok=True)
-        os.environ["UV_OFFLINE"] = "1"
     if options.get("review"):
         sys.path.insert(0, "/opt/test-deps/lib/python3.12/site-packages")
         asyncio.run(review_dialogue(options["review"], agent, options.get("reviewer")))

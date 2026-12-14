@@ -605,6 +605,29 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(resumed.finish(), 0, resumed.output)
                 self.ended(resumed)
 
+    def test_orchestrator_matrix(self):
+        # Only the isolated Compose volume receives a live policy. No real CLI or account.
+        path = CAPSULE / "common/skills/delegate/routing.json"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        policy = json.loads(original)
+        policy["enabled"] = True
+        for agent in AGENTS:
+            policy["profiles"][agent] = dict(agent=agent, model="fixture-review-model")
+        path.write_text(json.dumps(policy))
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                repo = self.repo("orchestrator-" + agent)
+                self.options(repo, orchestrator=True)
+                # Leave the same five-minute shutdown margin as a production delegation.
+                session = self.assist(repo, agent, limit="00:10:00", extra=("--role", "orchestrator"))
+                run = session.until(("AGENT_READY:" + agent + ":").encode(), seconds=135)
+                self.assertEqual(session.finish(), 0, session.output)
+                self.ended(session)
+                events = (run / "orchestration/events.jsonl").read_text().splitlines()
+                self.assertEqual(sum(json.loads(line)["status"] == "completed" for line in events), 3)
+                self.assertFalse(list(run.glob("delegations/*/work")))
+
     def test_cancel_live_job_and_reject_concurrent_run(self):
         repo = self.repo("cancel-lock")
         self.options(repo, hold=True)
@@ -1596,6 +1619,7 @@ class Runner(unittest.TextTestRunner):
 # about the same length. A test missing here counts as DEFAULT_SECONDS; a stale figure only makes
 # the groups less even, never drops a test.
 SECONDS = {
+    "test_orchestrator_matrix": 120,  # Initial estimate from local Docker with Slurm and Apptainer.
     "test_cross_review_every_provider_cli_mcp_and_central_archive": 112,
     "test_scheduler_timeout_restores_terminal_and_allows_resume_for_every_agent": 75,
     "test_group_chat_runs_three_overseers_and_a_moderator_in_a_hold_job": 62,

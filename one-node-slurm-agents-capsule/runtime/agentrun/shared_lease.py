@@ -15,7 +15,8 @@ import safe_files
 PROBE = "true agentrun-orchestrator-probe"
 READS = {"Read", "read_file", "view_file", "view_file_outline", "view_code_item",
          "view_content_chunk", "list_dir", "find_by_name", "grep_search"}
-CONTROL = re.compile(r"agent-delegate (?:policy|task(?:-status|-result|-control)?)(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'))*")
+CONTROL = re.compile(r"""agent-delegate (?:policy|task(?:-status|-result|-control)?)"""
+                     r"""(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'|"[^"\n$`\\]*"))*""")
 
 
 @contextlib.contextmanager

@@ -1,11 +1,11 @@
 # 複数の CLI に作業を振り分ける
 
-対話中の Claude Code、Codex、Antigravity のどれでも親になれます。親が依頼を調査、実装、監査、文書作成などに分けて担当を決め、結果を確認して返します。実機評価前の機能です。通常の起動は従来の worker のままです。
+対話中の Claude Code、Codex、Antigravity のどれでも親になれます。親が依頼を調査、実装、監査、文書作成などに分けて担当を決め、結果を確認して返します。通常の起動は従来の worker のままです。利用する前に[検証結果と適用範囲](../ORCHESTRATION_EVALUATION.md)を確認してください。
 
 ## 有効化と設定変更
 
 1. 作業内容やファイルを各プロバイダに送ってよいプロジェクトで、利用枠と認証を確認します。通常の対話セッション内の `agent-delegate agents --refresh` で利用可能なモデルと effort を確認できます。
-2. リポジトリ直下の [ROUTING.json](../../../ROUTING.json) を編集します。リンク先は [common/skills/delegate/routing.json](../../common/skills/delegate/routing.json) です。ファイルを置き換えるエディタではリンク先を開いてください。各 profile の `model` に実際の CLI ID を入力し、最上位の `enabled` を `true` にします。Antigravity は effort を含むモデル ID を選びます。鍵は書き込まないでください。
+2. リポジトリ直下の [ROUTING.json](../../../ROUTING.json) を編集します。リンク先は [common/skills/delegate/routing.json](../../common/skills/delegate/routing.json) です。ファイルを置き換えるエディタではリンク先を開いてください。初期値は実装・監査が `gpt-6.3-astra` の `medium`、日本語文書が `gemini-4-neon-medium` です。利用できる ID を確認して最上位の `enabled` を `true` にします。Antigravity は effort を含むモデル ID を選びます。鍵は書き込まないでください。
 3. ホストで設定を確認し、目的のプロジェクトで起動します。親の指定は `claude`、`codex`、`antigravity` から選べます。
 
 ```sh
@@ -31,10 +31,13 @@ agentrun assist --agent claude --role orchestrator
 | `delegate_policy` | `agent-delegate policy` | 現行の判断基準とフックの準備状態 |
 | `delegate_task` | `agent-delegate task --capability investigation --task '通知経路の調査' --path src/notify.py` | タスクの受付 |
 | `delegate_task_status` | `agent-delegate task-status --plan-id PLAN` | 進捗と待機理由 |
+| `delegate_task_status` | `agent-delegate task-status ID --wait-seconds 20` | 結果や質問が届くまで最長20秒待機 |
 | `delegate_task_result` | `agent-delegate task-result ID` | 報告、質問、監査、試行履歴 |
 | `delegate_task_control` | `agent-delegate task-control ID cancel` | 個別停止、回答、差し戻し、確認 |
 
 同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。再送には同じ `request_id` を使います。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。
+
+実装ルールに `review_capability` があるときは監査が自動で始まります。レビュアーは対象のコードとテスト内容を読み、親がテストを実行して結果を確認します。実行結果の確認だけを求められた場合は、親がコマンドと結果を確認し、機密情報を除いた要約を添えて `recheck` を使えます。
 
 ## 作業の保護と復旧
 

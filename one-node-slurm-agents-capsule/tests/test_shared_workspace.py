@@ -54,8 +54,12 @@ class Lease(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parent_hook(edit, True, run)
             parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate task-status"}), True, run)
-            with self.assertRaises(ValueError):
-                parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate policy; touch a"}), True, run)
+            confirm = 'agent-delegate task-control t-1 confirm --message "テスト 3 件成功"'
+            parent_hook(dict(tool_name="Bash", tool_input={"command": confirm}), True, run)
+            for command in ("agent-delegate policy; touch a", confirm + " > a", confirm + ' "$(touch a)"',
+                            confirm + ' "`touch a`"'):
+                with self.assertRaises(ValueError):
+                    parent_hook(dict(tool_name="Bash", tool_input={"command": command}), True, run)
         parent_hook(edit, True, run)
         parent_hook(probe, False, run)
         with self.assertRaises(ValueError):

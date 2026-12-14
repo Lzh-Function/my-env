@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -48,6 +49,7 @@ class Coordinator:
     def __init__(self, service):
         self.service = service
         self.pool = TaskPool()
+        self.changed = threading.Condition(self.pool.lock)
         self.root = service.runs / "orchestration"
         self.path = service.store / "orchestration/tasks.json"
         service.store.mkdir(parents=True, exist_ok=True)
@@ -87,9 +89,14 @@ class Coordinator:
         task.update(status=status, updated_at=time.time(), error_kind=kind, error=error)
         self.data["sequence"] += 1
         self.save()
+        route = task["current"]
         event = dict(seq=self.data["sequence"], timestamp=task["updated_at"], task_id=task["task_id"],
+                     run_id=self.service.run_id, parent_run_id=task["run_id"], phase=task["phase"],
+                     capability=route["capability"], agent=route["agent"], access=route["access"],
                      status=status, plan_id=task["plan_id"], attempt=len(task["attempts"]), error_kind=kind)
         safe_files.append(self.root / "events.jsonl", canonical(event) + b"\n", self.service.runs)
+        with self.changed:
+            self.changed.notify_all()
         if status not in LIVE and status != "completed" and not self.pool.closed:
             try:
                 inbox.put(self.service.live, "delegate", "Task " + task["task_id"] + " " + status +
@@ -131,8 +138,13 @@ class Coordinator:
                         classification=policy.classification, rules=policy.rules,
                         profiles=policy.profiles, limits=policy.limits)
         if action == "task_status":
+            wait = self.service.wait_seconds(args.get("wait_seconds", 0))
             if "task_id" in args:
-                return self.summary(self.get(args["task_id"]))
+                task = self.get(args["task_id"])
+                if wait:
+                    self.changed.wait_for(lambda: task["status"] not in LIVE or self.pool.closed, timeout=wait)
+                return self.summary(task)
+            require(not wait, "Supply task_id to wait for one task")
             tasks = [self.summary(t) for t in self.tasks.values()
                      if "plan_id" not in args or t["plan_id"] == args["plan_id"]]
             required = [t for t in tasks if t["required"]]

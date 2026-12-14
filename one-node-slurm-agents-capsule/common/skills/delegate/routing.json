@@ -11,12 +11,12 @@
   "profiles": {
     "primary": {
       "agent": "codex",
-      "model": null,
-      "effort": null
+      "model": "gpt-6.3-astra",
+      "effort": "medium"
     },
     "writer": {
       "agent": "antigravity",
-      "model": null
+      "model": "gemini-4-neon-medium"
     }
   },
   "rules": [

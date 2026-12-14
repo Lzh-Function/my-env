@@ -34,6 +34,29 @@ def option(*names):
     return next((ARGS[ARGS.index(name) + 1] for name in names if name in ARGS), None)
 
 
+def emit_result(ident, result):
+    if AGENT == "codex":
+        Path(ARGS[ARGS.index("-o") + 1]).write_text(json.dumps(result))
+        print(json.dumps({"type": "thread.started", "thread_id": ident}))
+        print(json.dumps({"type": "turn.completed"}))
+    elif AGENT == "agy":
+        print(json.dumps({"event": "init", "conversation_id": ident, "init": {"cwd": str(Path.cwd())}}))
+        print(json.dumps({"event": "result", "result": {"conversation_id": ident, "status": "SUCCESS",
+                                                        "structured_output": result}}))
+    else:
+        print(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "session_id": ident,
+                    "structured_output": result,
+                }
+            )
+        )
+
+
 def transcript(ident, prompt, answer):
     if AGENT == "codex":
         path = HOME / f".codex/sessions/2026/10/21/rollout-{ident}.jsonl"
@@ -180,7 +203,9 @@ if ARGS == ["--version"]:
 if "--help" in ARGS:
     print(
         "--json --output-schema --ignore-user-config --ignore-rules --restricted --safe-mode "
-        "--tools --strict-mcp-config --permission-prompts --json-schema",
+        "--tools --strict-mcp-config --permission-prompts --json-schema "
+        "--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --skip-git-repo-check "
+        "--dangerously-skip-permissions --output-format --setting-sources --settings --resume --plugin-dir",
         # agy prints its usage to stderr.
         file=sys.stderr if AGENT == "agy" else sys.stdout,
     )
@@ -230,6 +255,14 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
     raw = sys.stdin.read()
     if AGENT == "agy":  # one stream-json user event carries the prompt
         raw = json.loads(raw.splitlines()[0])["message"]["content"]
+    if raw.startswith("Read-only investigation."):
+        assert Path("source/code.py").read_text() == "value = 1\n"
+        assert not Path("source/workspace-write.txt").exists()
+        ident = str(uuid.uuid4())
+        result = dict(status="done", summary=PROVIDER + " read code.py", questions=[],
+                      commands_run=[], artifacts=[], notes="")
+        emit_result(ident, result)
+        raise SystemExit(0)
     context = json.loads(raw.split("\n", 1)[1])
     mode = next(p.read_text().strip() for p in Path("brief").rglob("*") if p.is_file())
     ident = (
@@ -306,30 +339,11 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
             json.dumps({"session": ident, "args": ARGS, "round": context["round"]})
             + "\n"
         )
-    if AGENT == "codex":
-        Path(ARGS[ARGS.index("-o") + 1]).write_text(json.dumps(result))
-        print(json.dumps({"type": "thread.started", "thread_id": ident}))
-        print(json.dumps({"type": "turn.completed"}))
-    elif AGENT == "agy":
-        print(json.dumps({"event": "init", "conversation_id": ident, "init": {"cwd": str(Path.cwd())}}))
-        print(json.dumps({"event": "result", "result": {"conversation_id": ident, "status": "SUCCESS",
-                                                        "structured_output": result}}))
-    else:
-        print(
-            json.dumps(
-                {
-                    "type": "result",
-                    "subtype": "success",
-                    "is_error": False,
-                    "session_id": ident,
-                    "structured_output": result,
-                }
-            )
-        )
+    emit_result(ident, result)
     raise SystemExit(0)
 
 assert Path("/workspace").is_dir() and os.getuid() == 1000
-assert os.environ.get("AGENTRUN_ROLE") == "worker"
+assert os.environ.get("AGENTRUN_ROLE") in ("worker", "orchestrator")
 assert os.environ["SLURMD_NODENAME"] == "compute"
 # Runs ask for 1 CPU; a session in a hold job shares the whole node (the scenario says how many).
 # The node's 4 CPUs are Slurm's view; the machine running the test may have fewer to bind.
