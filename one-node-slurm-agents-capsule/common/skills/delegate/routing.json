@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "enabled": false,
+  "classification": {
+    "implementation": "コードやテストの追加・修正。表記のみの局所修正は small、挙動が変わるものや複数ファイルに及ぶ変更は standard とする。",
+    "code_review": "実装とは別の会話で行う独立したコード監査。",
+    "documentation": "説明書や手順書の作成・更新。language は成果物の言語。日本語は ja。",
+    "conversation": "相談、要件の確認、方針の決定。",
+    "investigation": "コードを変更せず根拠を調べる。異なる観点は別タスクにする。"
+  },
+  "profiles": {
+    "primary": {
+      "agent": "codex",
+      "model": null,
+      "effort": null
+    },
+    "writer": {
+      "agent": "antigravity",
+      "model": null
+    }
+  },
+  "rules": [
+    {
+      "id": "conversation",
+      "enabled": true,
+      "when": {
+        "capability": "conversation"
+      },
+      "executor": "parent"
+    },
+    {
+      "id": "small-edit",
+      "enabled": true,
+      "when": {
+        "capability": "implementation",
+        "size": "small"
+      },
+      "executor": "parent"
+    },
+    {
+      "id": "implement",
+      "enabled": true,
+      "when": {
+        "capability": "implementation"
+      },
+      "profile": "primary",
+      "review_capability": "code_review"
+    },
+    {
+      "id": "review",
+      "enabled": true,
+      "when": {
+        "capability": "code_review"
+      },
+      "profile": "primary",
+      "access": "read"
+    },
+    {
+      "id": "docs-ja",
+      "enabled": true,
+      "when": {
+        "capability": "documentation",
+        "language": "ja"
+      },
+      "profile": "writer"
+    },
+    {
+      "id": "investigate",
+      "enabled": true,
+      "when": {
+        "capability": "investigation"
+      },
+      "profile": "primary",
+      "access": "read"
+    }
+  ],
+  "defaults": {
+    "unmatched": "report_to_parent",
+    "on_rate_limit": "report_to_parent"
+  },
+  "execution": {
+    "max_active_tasks": 3,
+    "max_review_rounds": 2,
+    "max_retries": 1,
+    "timeout_seconds": 1800
+  }
+}

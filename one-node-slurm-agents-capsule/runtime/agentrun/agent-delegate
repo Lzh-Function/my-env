@@ -114,7 +114,7 @@ def service_environment():
         if reason:
             raise Unavailable("委任先や監査担当の中からは委任できません（プロセス " + str(pid) + " が "
                               + reason + "）")
-        if found is None and index >= first and env.get("AGENTRUN_ROLE") == "worker":
+        if found is None and index >= first and env.get("AGENTRUN_ROLE") in ("worker", "orchestrator"):
             found = env
     return found if found is not None else chain[first][1]
 
@@ -174,6 +174,9 @@ def build_config(env):
         found = found or review_binary(agent, runs, values["cache"])
         if found:
             binaries[agent] = found
+    launch = runs / "launch.json"
+    if launch.is_file() and json.loads(launch.read_text()).get("role") == "orchestrator":
+        values["orchestrator"] = True
     return dict(values, worker_agent=worker_agent, interactive=inbox.interactive(runs), binaries=binaries)
 
 

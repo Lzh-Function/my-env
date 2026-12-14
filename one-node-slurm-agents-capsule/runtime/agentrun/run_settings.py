@@ -339,6 +339,8 @@ def replayed_bind(spec, repo=""):
 def args(run):
     data = load(run)
     result = []
+    if data.get("role") == "orchestrator":
+        result.extend(["--role", "orchestrator"])
     shared = shared_job(run, data)
     for key in VALUE_OPTIONS:
         if shared and key in SHARED_JOB_OPTIONS:
@@ -539,6 +541,7 @@ def main():
     parser.add_argument("--secrets-file", default="")
     parser.add_argument("--gh-env-file", default="")
     parser.add_argument("--overlap-job", default="")
+    parser.add_argument("--role", choices=("worker", "orchestrator"), default="worker")
     parser.add_argument("--hold-job", default="")
     options = parser.parse_args()
     run = options.run.resolve()
@@ -559,6 +562,8 @@ def main():
                 key: os.environ[key] for key in REVIEW_ENV if key in os.environ
             },
         }
+        if options.role == "orchestrator":
+            data["role"] = options.role
         for key in ("overlap_job", "hold_job"):
             if getattr(options, key):
                 # Never replayed (the shared allocation is gone by the time a run is resumed);
