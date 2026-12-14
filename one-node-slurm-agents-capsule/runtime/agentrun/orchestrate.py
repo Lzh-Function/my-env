@@ -10,6 +10,7 @@ from pathlib import Path
 import delegate_config
 import inbox
 import safe_files
+import task_review
 from review_snapshot import canonical, digest
 from routing import NAME, Policy, keys, require
 from shared_lease import gate
@@ -18,7 +19,7 @@ from shared_workspace import evidence, validate_paths
 from task_pool import TaskPool
 
 ACTIONS = {"policy", "task", "task_status", "task_result", "task_control"}
-LIVE = {"waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
+LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
 NEXT = {"needs_input": "reply", "verified": "confirm", "changes_requested": "repair",
         "unknown": "inspect live changes", "stale": "inspect changed inputs", "failed": "inspect error"}
@@ -185,7 +186,8 @@ class Coordinator:
                     required=args.get("required", True), run_id=self.service.run_id,
                     task=message(args.get("task")), acceptance=message(args.get("acceptance", "Parent checks result")),
                     paths=paths, route=route, current=route, reason=message(args["reason"]) if "reason" in args else None,
-                    limits=policy.limits, fallback=fallback(policy, route), retry=0, attempts=[], round=0,
+                    limits=policy.limits, fallback=fallback(policy, route), work_fallback=fallback(policy, route),
+                    retry=0, attempts=[], round=0,
                     created_at=time.time(), messages=[], phase="work")
 
     def advance(self):
@@ -224,6 +226,9 @@ class Coordinator:
             "Selected rule or profile revoked")
         spec = dict(task=task["task"], acceptance=task["acceptance"], paths=task["paths"],
                     timeout=task["limits"]["timeout_seconds"])
+        if task["phase"] == "review":
+            spec.update(audit=True, expected=task["evidence"], original=task["original"],
+                        previous_sessions=[a.get("session_id") for a in task["attempts"]])
         if task["depends_on"]:
             # Only parent-accepted conclusions can cross provider boundaries.
             spec["task"] += "\nAccepted prerequisites:\n" + "\n".join(
@@ -259,13 +264,41 @@ class Coordinator:
                             kind, str(error)[:500])
         elif report["status"] != "done":
             self.transition(task, report["status"])
+        elif task["phase"] == "review":
+            if task_review.accepted(report, task["paths"]):
+                self.transition(task, "verified")
+            elif task["round"] >= task["limits"]["max_review_rounds"]:
+                self.transition(task, "blocked", "review_limit")
+            else:
+                self.transition(task, "changes_requested", "unresolved_findings")
         else:
             task["evidence"] = last["after"]
             if task["current"].get("review_capability"):
-                self.transition(task, "blocked", "review_required")
+                task.setdefault("original", next(a["before"] for a in task["attempts"] if "launched_at" in a))
+                task["implementer"] = task["current"]
+                self.transition(task, "execution_done")
+                self.review(task)
             else:
                 self.transition(task, "verified")
         self.advance()
+
+    def review(self, task):
+        if not task["paths"]:
+            self.transition(task, "blocked", "missing_scope", "Submit an explicit review scope")
+            return
+        if self.pool.closed:
+            self.transition(task, "unknown", "service_interrupted")
+            return
+        try:
+            policy = self.policy()
+            route = policy.resolve(task["route"]["review_capability"])
+            require(route.get("access") == "read", "Review must use a reader")
+        except (ValueError, OSError) as error:
+            self.transition(task, "blocked", "review_policy", str(error)[:500])
+            return
+        task.update(phase="review", current=route, fallback=fallback(policy, route), retry=0,
+                    round=task["round"] + 1)
+        self.schedule(task)
 
     def control(self, task, args):
         op, status = args.get("operation"), task["status"]
@@ -284,6 +317,26 @@ class Coordinator:
                 else:
                     task["acceptance_evidence"] = note
                     self.transition(task, "completed")
+        elif op in ("repair", "recheck"):
+            require(task["route"].get("review_capability") and task.get("original") and task["paths"]
+                    and status in ("changes_requested", "blocked", "stale", "verified", "completed")
+                    and task["round"] < task["limits"]["max_review_rounds"], "No review round available")
+            note = message(args.get("message"))
+            with gate(self.service.runs, False) as parent:
+                require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
+                current, _ = evidence(self.service.workspace, task["paths"])
+                if op == "repair":
+                    require(status == "changes_requested" and current == task["evidence"],
+                            "Recheck changed files before repair")
+                    task.update(phase="work", current=task["implementer"], retry=0, fallback=task["work_fallback"])
+                    task["messages"].append(note)
+                else:
+                    task.update(evidence=current)
+                    task["messages"].append(note)
+            if op == "repair":
+                self.schedule(task)
+            else:
+                self.review(task)
         elif op in ("reply", "retry"):
             require(status == ("needs_input" if op == "reply" else "failed"), "Invalid state for this operation")
             require(len(task["attempts"]) < 16, "Attempt limit reached")

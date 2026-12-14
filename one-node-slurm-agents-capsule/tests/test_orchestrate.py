@@ -18,6 +18,13 @@ mode='read'
 manifest=json.loads(Path('manifest.json').read_text())
 result=dict(status='done',summary=provider+' observed '+Path('source/README.md').read_text(),
             questions=[],commands_run=[],artifacts=[],notes='')
+if 'target_id' in manifest:
+    assert Path('before/README.md').read_text() == 'hello\n'
+    problem = 'mode=write finding' in prompt and 'fixed' not in prompt
+    result=dict(status='done', summary='review', target_id=manifest['target_id'],questions=[],
+                verdict='request_changes' if problem else 'approve',
+                checked_paths=list(manifest['after']['hashes']),
+                findings=['README.md:1 fix'] if problem else [])
 """ + READER[READER.index("if provider=='codex':\n    path=home"):READER.index("with (home/'calls.jsonl'")]
 SCRIPT = WRITER.replace("if '--help' in args:", f"""
 if os.environ['AGENTRUN_ROLE']=='reviewer':
@@ -150,3 +157,33 @@ class Tasks(Team):
             self.submit("invalid")
         with self.assertRaises(ValueError):
             self.start(self.s, "claude")
+
+    def test_same_provider_review_repair_and_limit(self):
+        key = self.submit("code", capability="implementation", task="mode=write finding")["task_id"]
+        first = self.wait(key)
+        self.assertEqual(first["status"], "changes_requested", first)
+        with self.assertRaises(ValueError):
+            self.control(key, "confirm")
+        self.control(key, "repair", "fixed mode=write")
+        second = self.wait(key)
+        self.assertEqual(second["status"], "verified", second)
+        self.assertEqual(second["round"], 2)
+        self.assertEqual(len(set(a["session_id"] for a in second["attempts"])), 4)
+        self.assertEqual(len(set(a["route"]["agent"] for a in second["attempts"])), 1)
+        self.control(key, "confirm")
+        with self.assertRaises(ValueError):
+            self.control(key, "recheck")
+
+    def test_stale_and_hot_reload_auditor_only(self):
+        key = self.submit("code", capability="implementation", task="mode=write")["task_id"]
+        self.wait(key, "running")
+        self.policy["rules"][3]["profile"] = "writer"
+        self.update()
+        done = self.wait(key)
+        self.assertEqual(done["status"], "verified", done)
+        self.assertEqual([a["route"]["agent"] for a in done["attempts"]], ["claude", "antigravity"])
+        (self.workspace / "README.md").write_text("external edit\n")
+        self.assertEqual(self.control(key, "confirm")["status"], "stale")
+        self.control(key, "recheck", "Include the external change")
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.assertEqual(self.control(key, "confirm")["status"], "completed")
