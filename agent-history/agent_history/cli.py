@@ -121,7 +121,7 @@ def main(argv=None):
         found = conversations(db, words, options.agent, options.project)
         if options.command == "export-md":
             hidden = conversations(db, (), options.agent, options.project, noise=True)
-            export_markdown(found, options.directory.expanduser().resolve(), hidden, host.resolve(options.host)[0])
+            export_markdown(found, options.directory.expanduser().absolute(), hidden, host.resolve(options.host)[0])
         else:
             if options.limit < 1:
                 raise ValueError("--limit は 1 以上にしてください")

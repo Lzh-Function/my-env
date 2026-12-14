@@ -1,7 +1,7 @@
 """List, search, rename and export archived local conversations.
 
 Reading never changes the archives: rename writes only titles.json next to the index,
-and export-md writes only into the directory it is given (plus its state file there).
+and export-md hands managed Wiki destinations to the Wiki importer.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from datetime import datetime
 from functools import cached_property
 from pathlib import Path
 
+from . import wiki
 from .archive import history_root
 from .obsidian_note import FORMAT, obsidian_body, zone
 
@@ -47,7 +48,7 @@ def safe_text(text):
 def spoken(text):
     """Whether a "user" turn is something the person actually asked."""
     text = text.strip()
-    if not text:
+    if not text or text == "Side conversation boundary.":
         return False
     command = COMMAND.search(text) if text.startswith("<") else None
     if command:
@@ -152,7 +153,13 @@ class Conversation:
     @property
     def noise(self):
         """Opened and closed without asking anything."""
-        return not any(spoken(text) for text in user_turns(self.markdown))
+        boundary = False
+        for text in user_turns(self.markdown):
+            if spoken(text):
+                return False
+            boundary |= text.strip() == "Side conversation boundary."
+        # 境界の後に実際の返答や作業がある場合は残す。
+        return not (boundary and ("\n### Assistant · " in self.markdown or "<details>" in self.markdown))
 
     def label(self, titles=None):
         renamed = (titles if titles is not None else load_titles()).get(self.key, {})
@@ -288,6 +295,13 @@ def ours(file, name):
 
 
 def export_markdown(found, directory, hidden=(), host=""):
+    root = wiki.destination(directory)
+    if root is not None:
+        return wiki.deliver(root, host, found, hidden, _write_markdown)
+    _write_markdown(found, directory.resolve(), hidden, host)
+
+
+def _write_markdown(found, directory, hidden, host):
     """Write one Obsidian note per conversation; touch only notes this command wrote.
 
     A note renamed or moved inside the export folder is found again by the session_id in its
@@ -296,6 +310,10 @@ def export_markdown(found, directory, hidden=(), host=""):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     state_path = directory / EXPORT_STATE
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    for entry in state.values():
+        target = directory / entry["file"]
+        if target.resolve() != target or not target.is_relative_to(directory) or target.suffix != ".md":
+            raise ValueError("書き出し台帳にディレクトリ外またはリンク経由のパスがあります")
     scanned = None
 
     def locate(conversation):
@@ -378,6 +396,7 @@ def export_markdown(found, directory, hidden=(), host=""):
         note += f"、名前か場所が変わったノート {followed} 件を見つけました（今後もその名前と場所のまま更新します）"
     print(f"書き出しました: 新規 {counts['new']} 件、更新 {counts['updated']} 件、"
           f"変更なし {counts['same']} 件{note} → {directory}")
+    return state
 
 
 def find_conversation(found, ident):

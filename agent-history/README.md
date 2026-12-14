@@ -125,3 +125,18 @@ python3 -m unittest discover -s tests
 ```
 
 偽の `$HOME` に 3 つの CLI の形式の会話を置き、保存・一覧・検索・書き出し・名前の変更・フックの登録と解除・Stop フックからの保存を確かめます。モデルは呼びません。
+
+## LLM-Wiki のセッション原本へ渡す場合
+
+更新済みの LLM-Wiki と `uv` がある端末では、これまでの出力先をそのまま指定できます。
+
+```bash
+agent-history host                         # Wiki に登録した端末名を確認
+agent-history export-md ~/workspace/LLM-Wiki/35_Agent_Sessions/10_Session_History
+```
+
+この保存先では `~/<端末名>-history-staging` に書き出し、その回に選んだ会話だけを Wiki の `session_history.py pull` に渡します。Wiki が整理名と削除済みの版を管理します。`--agent`・`--project`・`--no-sync` はそのまま使えます。自動の境界通知だけで終了した会話は通常の出力から除きます。通常の書き出し先やサーバーからの rsync の手順は変わりません。
+
+- 標準の Wiki は `~/workspace/LLM-Wiki` または my-env と同じ親ディレクトリの `LLM-Wiki` です。別の場所にある場合は、信頼する Wiki のルートを `LLM_WIKI_ROOT` に設定します。指定した Wiki のスクリプトが実行されます。
+- 端末名の設定が必要な場合は一度だけ `agent-history host set home-wsl` のように登録します。作業フォルダを指定する環境変数は、例えば home-wsl なら `HOME_WSL_HISTORY_STAGE` です。端末ごとに専用のフォルダを使います。
+- マウント・同期・Wiki の更新を確認してから実行します。ロック中や取り込み失敗時は、原因を解消して同じコマンドを再実行します。出力済みのファイルは作業フォルダに残ります。原本への直接出力には切り替わりません。
