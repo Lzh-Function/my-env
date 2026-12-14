@@ -1,6 +1,7 @@
 # Provider-symmetric, delegate-first orchestration
 
-Status: Proposed (design RFC; no runtime changes yet).
+**Draft PR [#5](https://github.com/Lzh-Function/my-env/pull/5) includes the P0–P3 implementation. P4 evaluation is pending.**
+
 Tracking: [Issue #4](https://github.com/Lzh-Function/my-env/issues/4).
 
 ## 1. Design goals
@@ -162,4 +163,4 @@ Integrate with #2 (observation/dashboard) by emitting events; use #3 (Harness La
 
 No distributed multi-host scheduler, arbitrary generated workflow code, hostile-code isolation, guaranteed exact attribution of every write, or automatic rollback in the initial scope. Shared is opt-in at the orchestrator-role level; no changes to current user settings on merge of this RFC. Keep legacy modes usable. First implementation should be small, testable and incremental. The design chooses a single cooperative writer and structured JSON as defaults for simplicity, not because the user explicitly required either. Revisit after benchmark evidence.
 
-This PR is a design artifact only. It does not implement the APIs, change active routing, or claim tests have passed.
+This RFC records the design goals and acceptance criteria. See the [orchestration manual](manual/orchestration.md) for the current CLI, configuration and limits. Automatic delegation is disabled by default in [ROUTING.json](../../ROUTING.json). Live provider behavior and cross-run locking on the target cluster still need validation.
