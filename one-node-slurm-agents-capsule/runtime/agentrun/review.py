@@ -363,6 +363,8 @@ class Reviews:
         return value
 
     def call(self, action, params):
+        if self.config.get("orchestrator") and action not in ("models", "status", "events", "cancel"):
+            raise ValueError("Use delegate_task for independent review in orchestrator sessions")
         self.local.inputs = {}
         try:
             return self.handle(action, params)

@@ -173,6 +173,14 @@ def write_index(index_path: Path, seen: dict) -> None:
 
 
 def main() -> int:
+    if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        sys.path.insert(0, "/opt/agentrun")
+        from shared_lease import parent_hook
+        context = parent_hook(json.load(sys.stdin), False)
+        if context:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                      "additionalContext": context}}, ensure_ascii=False))
+        return 0
     sys.stdin.read()  # the tool payload is not needed
     live = RUN / "live"
     live.mkdir(parents=True, exist_ok=True)

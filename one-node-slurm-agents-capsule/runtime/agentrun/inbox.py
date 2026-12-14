@@ -309,6 +309,9 @@ def delegation_nearby(run: Path, at: float) -> bool:
     larger than STATE_BYTES, not a JSON object) is skipped. OSError when the delegations folder is there
     but cannot be listed (a link included)."""
     run = Path(run)
+    if (run / "orchestration/events.jsonl").exists():
+        # Shared writers can reach the inbox. Retain the conservative warning throughout this run.
+        return True
     folder = run / "delegations"
     if not os.path.lexists(folder):
         return False
