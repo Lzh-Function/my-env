@@ -2130,6 +2130,7 @@ command_validate() {
         runtime/agentrun/history_export.py \
         runtime/agentrun/history_index.py \
         runtime/agentrun/history_notes.py \
+        runtime/agentrun/history_orchestration.py \
         runtime/agentrun/obsidian_note.py \
         runtime/agentrun/history_schedule.py \
         runtime/agentrun/active.py \

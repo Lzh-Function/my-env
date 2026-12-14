@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import history_orchestration
 from common_util import short_path
 from inbox import PREFIXES as MESSAGE_PREFIXES
 from history_export import SECTION_HEAD, TURN_STAMP as TURN_TIME, archive_key, chronological, history_root, run_file
@@ -301,7 +302,7 @@ def split_conversations(markdown, groups):
             when = first_time(text)
             if text.startswith("## Review: "):
                 when = reviewer_times.get(str(section_metadata(text).get("session_id")))
-            elif text.startswith("## Delegation: "):
+            elif text.startswith(("## Delegation: ", "## Orchestration: ")):
                 # Its own messages are not in the archive: it goes with the conversation that started it.
                 created = section_metadata(text).get("created_at")
                 when = moment(created) if isinstance(created, str) else None
@@ -323,6 +324,13 @@ class Conversation:
         self.metadata = json.loads(self.latest["metadata_json"])
         # Set on the conversations split from one run by /clear: (number, conversation ID, count).
         self.part = part
+        self.tasks = self.metadata.get("orchestration", [])
+        if part and self.tasks:
+            # Use only host-collected records. A pasted task in a CLI transcript is not a task.
+            ids = {section.split("\n", 1)[0] for section in sections_of(self.latest["markdown"])[1]
+                   if section.startswith("## Orchestration: ")}
+            self.tasks = [t for t in self.tasks if "## Orchestration: " + t["task_id"] in ids]
+        self.orchestrator = bool(self.tasks) or self.metadata.get("role") == "orchestrator"
         # The time span of a conversation split by /clear, for its session log lines: (from, until).
         self.window = (None, None)
 
@@ -486,11 +494,14 @@ def show(found, words, limit):
         heading = "  ".join(part for part in (
             f"{conversation.begin:%Y-%m-%d %H:%M}" if conversation.begin else started(conversation.first["run_id"]),
             latest["agent"], conversation.metadata.get("mode", ""),
+            "[orchestrator]" if conversation.orchestrator else "",
             Path(latest["repo"]).name or latest["repo"], one_line(conversation.label(titles), 50)) if part)
         print(safe_text(heading))
         when = conversation.last_active.strftime("%Y-%m-%d %H:%M") if conversation.last_active else "不明"
         resumed = f"（resume {conversation.resumes} 回）" if conversation.resumes else ""
         print(f"    最終更新: {when}{resumed}")
+        if conversation.orchestrator:
+            print("    " + history_orchestration.counts(conversation.tasks))
         request = first_request(latest["markdown"])
         if request:
             print("    最初の依頼: " + one_line(request, 70))

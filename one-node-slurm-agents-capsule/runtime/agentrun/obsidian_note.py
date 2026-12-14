@@ -11,14 +11,17 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 
+import history_orchestration
+
 # Bump when the note layout changes so export-md rewrites notes it wrote earlier.
-FORMAT = 9
+FORMAT = 10
 
 TURN = re.compile(r"### (User|Assistant) · (.*)")
 SESSION = re.compile(r"## Session: (.*) \((worker|reviewer), (codex|claude|antigravity)\)")
 REVIEW = re.compile(r"## Review: (.*)")
 REVIEW_FILE = re.compile(r"### (conversation\.md|review_findings\.json|response\.json)")
 DELEGATION = re.compile(r"## Delegation: (.*)")
+ORCHESTRATION = re.compile(r"## Orchestration: (t-[0-9a-f]{20})")
 # history_export.DELEGATION_RESULT (not imported: history_export imports this module).
 DELEGATION_RESULT = re.compile(r"### Delegate report \((result\.md), quoted as data\)")
 SUMMARY = re.compile(r"<summary>(.*)</summary>")
@@ -39,7 +42,8 @@ REVIEW_FILES = {"conversation.md": ("quote", "監査のやり取り"),
                 "response.json": ("abstract", "指摘への返答")}
 # Headings followed by a blank line and a fenced block: (token kind, pattern).
 SECTIONS = (("session", SESSION), ("review", REVIEW), ("review-file", REVIEW_FILE),
-            ("delegation", DELEGATION), ("delegation-result", DELEGATION_RESULT))
+            ("delegation", DELEGATION), ("delegation-result", DELEGATION_RESULT),
+            ("orchestration", ORCHESTRATION))
 
 
 def zone():
@@ -233,7 +237,67 @@ def folded(kind, block):
     return [[BEGIN.format(kind)], block, [END]]
 
 
-def obsidian_body(markdown, tz=None):
+def task_block(task, tz):
+    """One closed callout per assignment. Reports are single-line quoted data."""
+    def literal(value):
+        # Escape Markdown syntax even inside a report containing backticks, links or block markers.
+        return re.sub(r"([\\`*_{}\[\]<>#%|~$!^])", r"\\\1", value)
+
+    def model(route):
+        return " / ".join(literal(route[key]) for key in ("agent", "model", "effort") if key in route)
+
+    def paths(values):
+        return "、".join(literal(value) for value in values)
+
+    labels = {"implementation": "実装", "documentation": "文書作成", "investigation": "調査",
+              "code_review": "コードレビュー"}
+    outcomes = {"approve": "承認", "request_changes": "変更要求", "incomplete": "確認不足",
+                "completed": "完了", "verified": "親の確認待ち", "done": "作業終了"}
+    role = labels.get(task["capability"], literal(task["capability"]))
+    target = task["paths"][0] if task["paths"] else task["plan_id"]
+    target = literal(target[:60] + ("…" if len(target) > 60 else ""))
+    status = outcomes.get(task["status"], task["status"])
+    title = f"{role} · {target} · {status} · {model(task['route'])}"
+    body = [f"計画 `{task['plan_id']}` / タスク `{task['task_id']}` / {short_time(task['created_at'], tz)}"]
+    if task["depends_on"]:
+        body.append("- 依存先　" + paths(task["depends_on"]))
+    if task["paths"]:
+        body.append("- 対象　" + paths(task["paths"]))
+    if task["parallel"]:
+        body.append("- 並列編集")
+    if task["replans"]:
+        body.append(f"- 再計画 {task['replans']} 回")
+    if task.get("error_kind"):
+        body.append("- エラー　" + literal(task["error_kind"]))
+    for number, attempt in enumerate(task["attempts"], 1):
+        phase = "レビュー" if attempt["phase"] == "review" else role
+        outcome = attempt.get("error_kind") or attempt.get("verdict") or attempt.get("status") or "結果未記録"
+        body += ["", f"**{number}. {phase}** · {model(attempt)} · {outcomes.get(outcome, literal(outcome))}"]
+        details = ["代替モデル"] if attempt.get("fallback") else []
+        if attempt.get("reported_model"):
+            details.append("実行モデル " + literal(attempt["reported_model"]))
+        if attempt.get("revision"):
+            details.append(f"再計画 {attempt['revision']} 回目")
+        if "seconds" in attempt:
+            details.append(f"{attempt['seconds']} 秒")
+        for key, label in (("input_tokens", "入力"), ("output_tokens", "出力"), ("tokens", "計")):
+            if key in attempt:
+                details.append(f"{label} {attempt[key]:,} トークン")
+        if details:
+            body.append("- " + " / ".join(details))
+        if attempt.get("summary"):
+            body.append("- 報告　" + literal(attempt["summary"]))
+        if attempt.get("changed_paths"):
+            body.append("- 変更を確認したファイル　" + paths(attempt["changed_paths"]))
+        if attempt.get("artifacts") and attempt["artifacts"] != attempt.get("changed_paths"):
+            body.append("- 成果物　" + paths(attempt["artifacts"]))
+        body.extend("- 指摘　" + literal(finding) for finding in attempt.get("findings", []))
+    if task.get("acceptance_evidence"):
+        body += ["", "**親の確認**　" + literal(task["acceptance_evidence"])]
+    return folded("delegate", callout("info", title, body))
+
+
+def obsidian_body(markdown, tz=None, tasks=None):
     tz = tz or zone()
     items = list(tokens(markdown))
     out, provider, index = [[GUIDE]], "claude", 0
@@ -260,6 +324,10 @@ def obsidian_body(markdown, tz=None):
             # result.md quotes the delegate's own report: shown as a quote, never as conversation.
             body = readable(trimmed(item[2][2]))
             out += folded("delegate", callout("quote", "委任先の報告（result.md。データとして読むもの）", body))
+        elif kind == "orchestration":
+            # Tasks below come from the collector's metadata, never from arbitrary transcript text.
+            if tasks is None:
+                out += folded("delegate", callout("info", "タスクの記録", code(*item[2][:3])))
         elif kind == "turn":
             role, stamp = item[1], item[2]
             when = short_time(stamp, tz)
@@ -289,6 +357,10 @@ def obsidian_body(markdown, tz=None):
             if body:
                 out.append(readable(body))
         index += 1
-    if any(item[0] == "delegation" for item in items):
+    if tasks is not None:
+        out.append(["## Orchestration", "", history_orchestration.counts(tasks)])
+        for task in tasks:
+            out += task_block(task, tz)
+    if tasks or any(item[0] in ("delegation", "orchestration") for item in items):
         out[0] = [DELEGATE_GUIDE]
     return "\n\n".join("\n".join(block) for block in out) + "\n"

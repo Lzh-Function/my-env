@@ -143,7 +143,7 @@ tests/slurm/docker/run.sh ClusterTests.test_hold_job_keeps_sessions_independent_
 
 - frontmatter のキーを足したり名前を変えたりするときは、リリースの前にユーザー経由で Vault 側に知らせる。
 - ノートを書き直すときも、`date`、`title`、`session_id`、`agent`、`project` の値と、ファイル名は変えない。
-- ノートの形式を変えて FORMAT の番号を上げたら、push の知らせに新しい番号を書く（agent-history は現在 FORMAT=3、agentrun は FORMAT=9）。agentrun の FORMAT 9 は、委任した作業の節を足したもの。Vault 側への連絡の文は用意したので、リリースの前にユーザーが Vault 側に伝える。
+- ノートの形式を変えて FORMAT の番号を上げたら、push の知らせに新しい番号を書く（agent-history は現在 FORMAT=3、agentrun は FORMAT=10）。agentrun の FORMAT 10 は Orchestration の件数とタスクごとの折りたたみを追加。frontmatter と既存の `delegate` マーカーはそのまま。
 - `host` が決まらないときは、キーもタグも書かない（空の値や `unknown` は書かない）。ホスト ID は `david02`、`miyabi`、`home-wsl`、`mizuno-lab-wsl` の 4 つ。`david02` は agentrun のノートにだけ使う。
 - agentrun のノートの `host` は、`agentrun history host set david02` で登録した名前だけを使う（`~/.agentrun/history/config.json`）。クラスタで書き出す前に 1 回登録しておく。ログインノードのホスト名は使わない。
 - 書き出し先は Vault の外に置く。Vault はフォルダの直下だけを読む（サブフォルダは読まない）ので、サブフォルダに分ける設定を足すなら既定はオフにする。

@@ -307,20 +307,20 @@ class ExportTests(Base):
 
 
 class NoteTests(Base):
-    def test_format_is_nine_and_older_notes_are_rewritten_once(self):
-        self.assertEqual(obsidian_note.FORMAT, 9)
+    def test_older_notes_are_rewritten_once(self):
+        self.assertEqual(obsidian_note.FORMAT, 10)
         self.codex()
         collector.archive(self.run)
         vault = self.root / "vault"
         self.assertIn("新規 1 件", self.history_cli("export-md", str(vault)))
         state_path = vault / ".agentrun-export.json"
         saved = json.loads(state_path.read_text())
-        self.assertEqual([entry["format"] for entry in saved.values()], [9])
+        self.assertEqual([entry["format"] for entry in saved.values()], [10])
         note = next(vault.glob("*.md"))
         before = note.read_text()
-        # A note written by FORMAT 8 is written again (the same text: it has no delegations).
+        # A note written by FORMAT 9 is written again (the same text: it has no orchestration).
         for entry in saved.values():
-            entry["format"] = 8
+            entry["format"] = 9
         state_path.write_text(json.dumps(saved))
         self.assertIn("新規 0 件、更新 1 件、変更なし 0 件", self.history_cli("export-md", str(vault)))
         self.assertIn("新規 0 件、更新 0 件、変更なし 1 件", self.history_cli("export-md", str(vault)))
