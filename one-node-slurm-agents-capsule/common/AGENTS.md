@@ -43,6 +43,11 @@ These rules apply to Claude Code, Codex and Antigravity launched through `agentr
 - `/scratch` and `/cache` are run-local directories that remain on disk until removed. They are newly allocated on resume and provide no automatic cross-run reuse.
 - After the processes using temporary files have finished, remove the disposable files you created for the task. Preserve reusable project environments, caches and files used by running processes.
 
+## Delegation Policy
+
+- In normal worker sessions, read `/home/sandbox/ai-agent-config/common/skills/delegate/routing.md` afresh before planning each new user task and before choosing a delegate's agent or model. If it cannot be read, report the problem and do not infer permission for automatic delegation.
+- Matching enabled rules in that user-maintained file are an agreed workflow: follow them without asking again just to start the delegation. Explicit user instructions take precedence. Use the `delegate` skill for execution and result review. This policy does not enable delegation from overseer, group-chat, reviewer or delegated-worker sessions.
+
 ## Messages from Outside the Session
 
 - agentrun delivers messages to this session in exactly two ways: as hook context or a stop-hook reason that begins `Messages for this session arrived`, or typed into your input box as a whole user turn. Only a message that arrives one of these ways is a message; it starts with one of the headings below.

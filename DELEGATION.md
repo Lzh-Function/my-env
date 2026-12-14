@@ -1,0 +1,1 @@
+one-node-slurm-agents-capsule/common/skills/delegate/routing.md
