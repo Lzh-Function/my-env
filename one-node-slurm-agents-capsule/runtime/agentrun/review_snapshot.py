@@ -154,7 +154,8 @@ def safe_file(path, roots):
     return path
 
 
-def read_file(path, roots):
+def read_file(path, roots, *, limit=None):
+    limit = MAX_FILE if limit is None else min(limit, MAX_FILE)
     path = safe_file(path, roots)
     root = next(r for r in roots if path.is_relative_to(r))
     parts = path.relative_to(root).parts
@@ -181,11 +182,11 @@ def read_file(path, roots):
         raise NotRegularFile("Input is not a regular file: " + str(path))
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
-        if before.st_size > MAX_FILE:
+        if before.st_size > limit:
             raise InputTooLarge(path, before.st_size)
-        content = stream.read(MAX_FILE + 1)
+        content = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
-        if len(content) > MAX_FILE:
+        if len(content) > limit:
             raise InputTooLarge(path, len(content))
         if (
             before.st_size,

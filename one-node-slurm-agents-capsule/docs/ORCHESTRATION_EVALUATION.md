@@ -1,0 +1,95 @@
+# Shared orchestration evaluation
+
+[Issue #4](https://github.com/Lzh-Function/my-env/issues/4) · [PR #6](https://github.com/Lzh-Function/my-env/pull/6) · [Setup and recovery](manual/orchestration.md)
+
+On 2026-12-14 the local WSL2 machine ran Claude Code 2.1.346, Codex CLI 0.177.4 and agy 1.5.30. The CLI catalogs accepted the following selections. Account entitlements can differ. The runtime checks the catalog again before dispatch.
+
+| Use | CLI | Model selection | Effort |
+| --- | --- | --- | --- |
+| Implementation and review | Codex | `gpt-6.3-astra` | `medium` |
+| Japanese documentation | agy | `gemini-4-neon-medium` | Included in the ID |
+| Claude matrix cases | Claude Code | `sonnet`, resolved to `claude-sonnet-5-5` | `medium` |
+
+The table describes the original P4 measurements at `99368ed`. The first two rows are editable in [ROUTING.json](../../ROUTING.json). The Claude selection is specific to the smoke test. The tests used disposable repositories with synthetic contents. The current defaults enable delegation when the user chooses the orchestrator role and use high effort for automatic reviews.
+
+## Parallel editing and replanning
+
+The follow-up native test used a Codex parent probe and a driver that submitted two independent edits to separate Codex sessions. The driver requested standard and large work. The coordinator selected medium and high respectively. The two implementation turns overlapped for 13.64 seconds. Both independent reviews used high effort. The driver revised a pending investigation to depend on both implementations, preserving its ID and receiving revision 1. The small investigation used low effort. All three tasks completed after checking both functions, the unrelated dirty file and the Git index.
+
+The driver controls the task graph in this test. The natural-language test below lets the parent choose the graph. It accepts separate tasks for implementation and tests if the scopes are disjoint and each task receives its own independent audit. The Japanese guide must still go to agy.
+
+With the updated skill and the same Japanese request, the parent independently chose scoped edits for `code.py`, `test_double.py` and `GUIDE.md`. The first run exposed a fixture assumption that code and tests always formed a single task. After the fixture was updated to check coverage and review per task, a fresh run completed both Codex implementations, two separate Codex reviews and the agy guide with zero provider errors. Both modes passed the output, example coverage, dirty file and Git index checks. Worker took 25.24 s and orchestrator took 120.67 s. These are single-run observations. The timings in the next section describe the original P4 comparison.
+
+## Native CLI matrix
+
+Each real parent CLI ran the probe through its tool hooks. The driver then submitted the same one-file change through the coordinator for each provider. Each cell required a guarded write, a read-only review by the same provider in a different conversation, a preserved untracked file and successful confirmation. The driver selected the routes for these nine cases. The next section tests whether the parent chooses them itself.
+
+Elapsed seconds from task creation to verification in the first local run, rounded to the nearest second, excluding the parent probe and confirmation.
+
+| Parent | Codex writes and reviews | Claude writes and reviews | agy writes and reviews |
+| --- | ---: | ---: | ---: |
+| Codex | 33 | 19 | 51 |
+| Claude | 36 | 17 | 59 |
+| agy | 37 | 18 | 55 |
+
+All 9 pairs completed on the first run with 18 successful provider turns and zero retries. In a second run 8 pairs completed. The agy parent with a Claude child stopped at `changes_requested` (`unresolved_findings`). The original finding was not retained. A fresh run of that pair with the same task passed in 15.83 seconds with full review coverage and zero findings. This was a separate run. The driver never confirms a rejected change. It now reports the verdict, coverage and counts without logging the review text.
+
+The tests use noninteractive CLI input with interactive session metadata. This exercises the native hooks and provider transports. Human typing and terminal rendering are outside this measurement.
+
+## One natural-language request
+
+The same Codex parent received the same Japanese request in two clean fixtures. Fix `double(n)`, add tests for zero, negative and positive integers, review the fix, verify the tests and write a Japanese guide with an example for `double(-3)`. The prompt did not request delegation. The worker used direct edits. The orchestrator used the common skill and the delegation MCP server.
+
+| Outcome | Worker | Orchestrator |
+| --- | ---: | ---: |
+| Requested roles performed by delegates | 0/3 | 3/3 |
+| Delegated roles matching the preferred route | — | 3/3 |
+| Failed provider attempts / extra attempts | 0 / 0 | 0 / 0 |
+| Parent elapsed time | 30.17 s | 145.99 s |
+| Parent input tokens, including cache hits | 70,721 | 266,690 |
+| Cached input tokens | 66,304 | 237,952 |
+| Parent output tokens | 684 | 1,445 |
+| Correct result, tests, Japanese example and original notes | Pass | Pass |
+
+The orchestrator sent the code and tests to Codex, received an independent Codex review, confirmed integration and assigned the guide to agy. Each run passed the external integer checks and the generated tests. The guide contained the expected negative example and the unrelated dirty file survived. The parent usage fields come from Codex's completed turn. Delegate tokens are separate. For this small change the extra review and handoffs cost time and parent context. One sample per mode cannot establish a general quality or speed advantage.
+
+An earlier trial exhausted both review rounds because a static reviewer requested test output it could not see. The reviewer now checks code and test coverage, and the parent must verify execution before confirming. If the assignment explicitly requires a test log, it still belongs in the review scope. The same request then completed without a repair.
+
+## Workspace overhead
+
+[The offline benchmark](../tests/benchmark_orchestration.py) runs the real delegation service with a fixed synthetic writer. Each fresh Git repository has an unrelated 8 MiB untracked file, an ignored 8 MiB virtual environment fixture and a pre-existing edit. The three modes rotate order over three trials each. The benchmark times one write through integration with independent review disabled for all three. It checks the resulting files, original notes and both large files.
+
+| Median | Time to writer adapter | Time through integration | Bytes in work/ | Bytes in objects/ |
+| --- | ---: | ---: | ---: | ---: |
+| isolated | 437 ms | 821 ms | 8,390,171 | 8,391,553 |
+| in_place | 414 ms | 764 ms | 0 | 8,391,905 |
+| shared | 250 ms | 570 ms | 0 | 0 |
+
+Sizes are logical file lengths remaining in the two delegation directories. The service still writes status, logs and bounded evidence. These figures measure neither total device writes nor SSD lifetime. The compound regression also fails on calls to full snapshot, checkout, fingerprint, diff or review capture.
+
+## Reproduction
+
+Run from `one-node-slurm-agents-capsule`. These checks use fixture providers. The last command starts an isolated Docker Compose cluster with real Slurm and Apptainer and requires the [Docker test prerequisites](../tests/slurm/docker/README.md).
+
+```sh
+uv run --no-project --with mcp==1.26.0 --with pyyaml==6.0.3 python tests/run_parallel.py -j 8
+python3 tests/benchmark_orchestration.py
+SLURM_TEST_PARTS=cluster tests/slurm/docker/run.sh ClusterTests.test_orchestrator_matrix ClusterTests.test_cancel_live_job_and_reject_concurrent_run
+```
+
+**The following commands contact model providers and consume quota.** Use a trusted checkout with approved logins for all three providers. The Linux launcher requires bubblewrap with user namespaces, Git, uv, a recent system Python, standalone Codex, Claude Code and agy on PATH. It stages logins with the runtime's home adapter in a private temporary directory, mounts the runtime and skills read-only and creates a synthetic workspace. Network access is available. The launcher removes the temporary homes on exit. It prints timings, counts and verdicts. Keep native logs and credentials out of the repository.
+
+```sh
+tests/native-orchestration.sh --live matrix
+tests/native-orchestration.sh --live matrix antigravity claude  # one parent/child pair
+tests/native-orchestration.sh --live parallel
+tests/native-orchestration.sh --live compare
+```
+
+## Operations and remaining checks
+
+A local observer can read `/runs/orchestration/events.jsonl` in sequence order. Each transition identifies the run, original parent run, plan, task, phase, capability, provider, access mode, attempt count, status, timestamp and error kind. Prompts, reports and file contents stay out of the event stream. Treat identifiers as local data. No dashboard or external collector is required.
+
+On the Docker cluster all nine read-only routes completed through the provider fixtures, Slurm and Apptainer. A second launch for the same repository was rejected while the first job ran. Cancelling the first job released the lock. The 1,174 regression tests passed across the host and Docker, including one test that required Apptainer.
+
+The native runs use a separate Linux namespace on WSL2. Keep one managed run per repository. Before deployment on the target HPC system, verify live CLI access inside the site's Apptainer image, the scheduler's remaining-time check and exclusion across the site's shared filesystem from different hosts. Allow more than five minutes of remaining allocation time when starting work.

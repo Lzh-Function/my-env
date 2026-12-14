@@ -212,11 +212,17 @@ def main():
     # --cleanenv drops host variables; recover only the saved review settings.
     launch_file = run / "launch.json"
     if launch_file.is_file():
-        values = json.loads(launch_file.read_text()).get("review_env", {})
+        launch = json.loads(launch_file.read_text())
+        if launch.get("role") == "orchestrator":
+            if (run / "overseer.json").exists():
+                raise ValueError("An overseer cannot orchestrate")
+            env["AGENTRUN_ROLE"] = "orchestrator"
+        values = launch.get("review_env", {})
         env.update({key: value for key, value in values.items()
                     if key in REVIEW_ENV and isinstance(value, str)})
     env.setdefault("MCP_TIMEOUT", "120000")
-    baseline = worker_start(repo)
+    baseline = ({"head": None, "status": None, "recorded_at": time.time()}
+                if env["AGENTRUN_ROLE"] == "orchestrator" else worker_start(repo))
     atomic_json(run / "reviews/worker-start.json", baseline)
     atomic_json(
         run / "reviews/auth-readiness.json",
@@ -227,6 +233,7 @@ def main():
         "run": str(run),
         "repo": str(repo),
         "primary_agent": args.agent,
+        "orchestrator": env["AGENTRUN_ROLE"] == "orchestrator",
         "worker_home": str(Path.home()),
         "reviewer_store": str(args.reviewer_store.resolve()),
         "installer": str(runtime_source / "install-agent.sh"),

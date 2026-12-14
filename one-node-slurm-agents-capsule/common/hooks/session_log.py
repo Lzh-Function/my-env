@@ -135,7 +135,12 @@ def midturn(payload: dict) -> str | None:
                 "rules say for its heading. For the two user-message headings, first show the source and "
                 "quote the full body in a normal user-visible reply before handling the request, then continue.\n\n" + note)
     reason = progress(payload)
-    return "\n\n".join(part for part in (note, reason) if part) or None
+    guidance = None
+    if payload.get("hook_event_name") == "PreInvocation" and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        sys.path.insert(0, "/opt/agentrun")
+        from shared_lease import context
+        guidance = context(RUN)
+    return "\n\n".join(part for part in (note, reason, guidance) if part) or None
 
 
 def progress(payload: dict) -> str | None:

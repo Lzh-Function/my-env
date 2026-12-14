@@ -245,8 +245,10 @@ def export_markdown(found, directory, hidden=()):
         if not header:
             raise ValueError(f"unexpected archive layout: {latest['archive_id']}")
         (directory / name).parent.mkdir(parents=True, exist_ok=True)
+        tasks = conversation.tasks if conversation.orchestrator else None
+        body = obsidian_body(latest["markdown"][header.end():], tz, tasks)
         write_private(directory / name, frontmatter(conversation, label, host)
-                      + "\n" + with_session_log(obsidian_body(latest["markdown"][header.end():], tz), conversation))
+                      + "\n" + with_session_log(body, conversation))
         if previous and previous["file"] != name:
             (directory / previous["file"]).unlink(missing_ok=True)  # the title changed
             taken.discard(previous["file"])

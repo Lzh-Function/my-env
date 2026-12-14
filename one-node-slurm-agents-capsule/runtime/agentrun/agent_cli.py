@@ -552,7 +552,15 @@ class ProviderCLI:
                 raw = credential.read_bytes()
                 if not self._new_credential(credential, raw, relative):
                     continue
-                replace_bytes(self.worker_home / relative, raw)
+                target = self.worker_home / relative
+                if hasattr(self, "refresh_lock"):
+                    # Another parallel turn may already have published a newer login.
+                    with self.refresh_lock:
+                        if target.is_symlink() or not target.is_file() or target.read_bytes() != self.credential_baseline[relative]:
+                            continue
+                        replace_bytes(target, raw)
+                else:
+                    replace_bytes(target, raw)
                 self.credential_baseline[relative] = raw
             except (OSError, ValueError) as error:
                 print(self.LABEL_JA + "の認証の同期に失敗しました: " + str(error), file=sys.stderr)

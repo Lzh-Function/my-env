@@ -605,6 +605,42 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(resumed.finish(), 0, resumed.output)
                 self.ended(resumed)
 
+    def test_orchestrator_matrix(self):
+        # Use the shipped opt-in policy with offline fixture catalogs. No real CLI or account.
+        path = CAPSULE / "common/skills/delegate/routing.json"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        policy = json.loads(original)
+        self.assertTrue(policy["enabled"])
+        for agent in AGENTS:
+            policy["profiles"][agent] = dict(agent=agent, model="fixture-review-model")
+        for profile in ("primary", "writer"):
+            policy["profiles"][profile]["model"] = "fixture-review-model"
+        path.write_text(json.dumps(policy))
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                repo = self.repo("orchestrator-" + agent)
+                self.options(repo, orchestrator=True)
+                # Leave the same five-minute shutdown margin as a production delegation.
+                session = self.assist(repo, agent, limit="00:10:00", extra=("--role", "orchestrator"))
+                run = session.until(("AGENT_READY:" + agent + ":").encode(), seconds=135)
+                self.assertEqual(session.finish(), 0, session.output)
+                self.ended(session)
+                events = (run / "orchestration/events.jsonl").read_text().splitlines()
+                count = 6 if agent == "codex" else 3
+                self.assertEqual(sum(json.loads(line)["status"] == "completed" for line in events), count)
+                saved, markdown = self.archived(run)
+                metadata = json.loads(Path(saved["markdown"]).with_name("metadata.json").read_text())
+                self.assertEqual(metadata["role"], "orchestrator")
+                self.assertEqual(markdown.count("\n## Orchestration: "), count)
+                self.assertEqual([t["status"] for t in metadata["orchestration"]], ["completed"] * count)
+                self.assertEqual({t["route"]["agent"] for t in metadata["orchestration"]}, set(AGENTS))
+                if agent == "codex":
+                    follow = next(t for t in metadata["orchestration"] if t["replans"])
+                    self.assertEqual(len(follow["depends_on"]), 2)
+                    self.assertEqual(follow["attempts"][0]["effort"], "low")
+                self.assertFalse(list(run.glob("delegations/*/work")))
+
     def test_cancel_live_job_and_reject_concurrent_run(self):
         repo = self.repo("cancel-lock")
         self.options(repo, hold=True)
@@ -1065,7 +1101,7 @@ class ClusterTests(unittest.TestCase):
         )
         # mode 4 = resume, run 1, preview, where = a job of its own (Enter), mem, cpus, time, no binds,
         # name (as it is), launch
-        replies = ["4", "1", "y", "", "", "", "", "n", "", "y"]
+        replies = ["4", "1", "y", "n", "", "", "", "", "n", "", "y"]
         prompts = re.compile(
             "番号を入力 \\(Enter=1, :back=戻る, :cancel=キャンセル\\) |(?:\x1b\\[\\?2004h)?> |\\(:back=戻る, :cancel=キャンセル\\): ".encode()
         )
@@ -1596,6 +1632,7 @@ class Runner(unittest.TextTestRunner):
 # about the same length. A test missing here counts as DEFAULT_SECONDS; a stale figure only makes
 # the groups less even, never drops a test.
 SECONDS = {
+    "test_orchestrator_matrix": 120,  # Initial estimate from local Docker with Slurm and Apptainer.
     "test_cross_review_every_provider_cli_mcp_and_central_archive": 112,
     "test_scheduler_timeout_restores_terminal_and_allows_resume_for_every_agent": 75,
     "test_group_chat_runs_three_overseers_and_a_moderator_in_a_hold_job": 62,

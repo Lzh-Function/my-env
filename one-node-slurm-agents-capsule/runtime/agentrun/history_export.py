@@ -1,6 +1,6 @@
 """Convert native transcripts into Markdown snapshots and a local SQLite index."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -14,9 +14,10 @@ import sqlite3
 import stat
 import tempfile
 
+import history_orchestration
 import safe_files
 from obsidian_note import COMPACTED, EMPTY
-from sessions import AGY_REQUEST, NATIVE_ID
+from sessions import AGY_REQUEST, NATIVE_ID, read_json
 
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -25,7 +26,7 @@ RUN_ID = NATIVE_ID
 # A delegation's heading counts only in the shape export writes (ID, blank line, JSON fence), so that the
 # line in a tool's output (the agent reading an archive, say) does not split a session.
 SECTION_HEAD = re.compile(r"^## (?:Session: |Review: |Delegation: d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}\n\n`{3,}json\n"
-                          r"|Archive notes$)", re.MULTILINE)
+                          r"|Orchestration: t-[0-9a-f]{20}\n\n`{3,}json\n|Archive notes$)", re.MULTILINE)
 SESSION_ROLE = re.compile(r"## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)\n")
 AGY_LOGS = ".gemini/antigravity-cli/brain/*/.system_generated/logs"
 TURN_STAMP = re.compile(r"^### (?:User|Assistant) · (\S+)$", re.MULTILINE)
@@ -718,6 +719,16 @@ def export_run(run, data, store):
         delegated = delegations(run, warnings, store if data.get("parent_run_id") else None, data["run_id"])
         parts.extend(section for _, section in delegated)
         info = {k: data[k] for k in ("run_id", "agent", "repo", "mode", "session_key", "parent_run_id") if k in data}
+        launch = read_json(run / "launch.json")
+        if isinstance(launch, dict) and launch.get("role") == "orchestrator":
+            info["role"] = "orchestrator"
+        tasks = history_orchestration.snapshot(store, data, warnings)
+        if tasks:
+            info["orchestration"] = tasks
+            # Keep each task in its own section so /clear and full-text search see only
+            # the tasks of that conversation. JSON strings cannot create turn headings.
+            for task in tasks:
+                parts.append(f"\n## Orchestration: {task['task_id']}\n\n{fence(json_text(task), 'json')}")
         # The agent writes artifacts/: never through a link; a title that is not UTF-8 is no title.
         title_lines = (run_file(run, "artifacts/run_title.txt", 64 * 1024, errors="strict") or "").strip().splitlines()
         if title_lines:  # else the agent has not written a title (yet)
@@ -735,7 +746,8 @@ def export_run(run, data, store):
         if log:
             info["session_log"] = log
             atomic_text(target / "session_log.md", log_text)
-        markdown = "# Conversation archive\n\n" + fence(json_text({k: v for k, v in info.items() if k not in ("transcripts", "session_log")}), "json")
+        header = {k: v for k, v in info.items() if k not in ("transcripts", "session_log", "orchestration")}
+        markdown = "# Conversation archive\n\n" + fence(json_text(header), "json")
         markdown += "".join(parts) if parts else f"\n{EMPTY}\n"
         markdown = chronological(markdown)
         if warnings:
@@ -744,7 +756,7 @@ def export_run(run, data, store):
         atomic_text(markdown_path, markdown)
         atomic_text(target / "metadata.json", json_text(info) + "\n")
         database = root / "index.sqlite3"
-        with sqlite3.connect(database, timeout=30) as db:
+        with closing(sqlite3.connect(database, timeout=30)) as db, db:
             os.chmod(database, 0o600)
             db.execute("""CREATE TABLE IF NOT EXISTS conversations (
                 archive_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, run_parent TEXT NOT NULL,

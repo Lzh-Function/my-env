@@ -671,6 +671,10 @@ class Delegations:
             except OSError as error:
                 log("cannot set aside the work copy of discarded delegation " + ident + ": " + str(error))
         self.remove_later(trash)
+        self.coordinator = None
+        if self.interactive and config.get("orchestrator"):
+            from orchestrate import Coordinator
+            self.coordinator = Coordinator(self)
         if not session_end:
             threading.Thread(target=self.watch_cancel_requests, daemon=True, name="delegation-host-cancel").start()
 
@@ -842,7 +846,8 @@ class Delegations:
         """Stop CLI process groups a previous service left running (it was killed), checking each one's
         identity (start time and boot) so a reused PID is never signalled."""
         groups = []
-        for path in [*self.root.glob("d-*/turns/*/status.json"),
+        for path in [*self.root.glob("d-*/exchange/status.json"),
+                     *self.root.glob("d-*/turns/*/status.json"),
                      *self.root.glob("d-*/turns/*/" + REPAIR_FOLDER + "/status.json"),
                      *self.root.glob("d-*/runtime/*/status.json"),
                      *self.root.glob("install/*/*/status.json")]:
@@ -882,6 +887,12 @@ class Delegations:
         params = {key: value for key, value in params.items() if value is not None}
         if action == "ping":
             return {"ok": True}
+        if self.coordinator:
+            from orchestrate import ACTIONS
+            if action in ACTIONS:
+                return self.coordinator.call(action, params)
+            if action in ("start", "reply", "retry", "apply"):
+                raise ValueError("Use delegate_task in orchestrator sessions. Legacy work needs a worker run.")
         if action == "agents":
             return self.agents(params)
         if action in ("wait", "status", "result", "cancel", "discard", "events"):
@@ -2938,6 +2949,8 @@ class Delegations:
         """Stop every turn and wait up to seconds in all for each to record its end (interrupted, with
         its patch): a SIGTERM at the end of the session comes here through serve()."""
         self.stopping.set()
+        if self.coordinator:
+            self.coordinator.pool.close(seconds)
         with self.lock:
             self.closing = True
             jobs = list(self.jobs.values())
@@ -3322,6 +3335,14 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             refusal = refuse_caller(self.request)
             if refusal:
+                # The client sends one line before reading. Closing immediately
+                # after connect can break its send or reset the refusal reply.
+                # Drain only a bounded line and never parse or dispatch it.
+                self.request.settimeout(2)
+                try:
+                    self.rfile.readline(REQUEST_LIMIT + 1)
+                except TimeoutError:
+                    pass
                 raise PermissionError(refusal)
             raw = self.rfile.readline(REQUEST_LIMIT + 1)
             if len(raw) > REQUEST_LIMIT:

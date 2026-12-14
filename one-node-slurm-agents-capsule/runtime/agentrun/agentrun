@@ -18,6 +18,7 @@ usage() {
     cat <<'USAGE'
 Usage:
   agentrun agents
+  agentrun routing check | explain --capability NAME [--size SIZE] [--language LANG]
   agentrun sync-claude
   agentrun sync-codex
   agentrun sync-antigravity
@@ -96,6 +97,7 @@ Usage:
   agentrun auth reset --agent NAME
 
 Options:
+  --role orchestrator  interactive assist only: enable policy-driven delegation for this project
   --agent NAME        codex, claude or antigravity (default: claude)
   --repo PATH         repository path, default: .
   --goal PATH         goal.yaml path
@@ -985,6 +987,7 @@ template_state_args() {
     local bind repo
     repo="$(cd "$REPO" && pwd)" || return $?
     TEMPLATE_STATE=(--repo "$repo")
+    if [ "${PARENT_ROLE:-worker}" = orchestrator ]; then TEMPLATE_STATE+=(--role orchestrator); fi
     [ -z "$MEM" ] || TEMPLATE_STATE+=(--mem "$MEM")
     [ -z "$CPUS" ] || TEMPLATE_STATE+=(--cpus "$CPUS")
     [ -z "$TIME_LIMIT" ] || TEMPLATE_STATE+=(--time "$TIME_LIMIT")
@@ -1550,6 +1553,7 @@ EOF
 # to a half-prepared launch.
 write_plan() {
     local mode="$1" agent="$2" repo="$3" goal="$4" gpus="$5" time_limit="$6" prompt="$7" run_dir="$8" partition="${9:-}" launch="${10:-batch}"
+    check_parent_role "$mode" "$launch" || return $?
     local cpus mem _runs_dir _run_base
     cpus="${CPUS:-$(profile_cpus "$mode")}"
     mem="${MEM:-$(profile_mem "$mode")}"
@@ -1605,6 +1609,12 @@ write_plan() {
     fi
     # Registered extensions (agentrun extension add): recorded in the run, hooks into its settings.
     extension_tool apply "$run_dir" "$agent" "$ROOT_DIR" || return $?
+    if [ "${PARENT_ROLE:-worker}" = orchestrator ]; then
+        local rules="$run_dir/container_config/rules.md"
+        [ -f "$rules" ] || cp "$ROOT_DIR/common/AGENTS.md" "$rules" || return $?
+        printf '\n# Interactive role: orchestrator\n' >> "$rules" || return $?
+        cat "$ROOT_DIR/common/skills/orchestrate/SKILL.md" >> "$rules" || return $?
+    fi
     if gh_broker_enabled; then
         cat > "$run_dir/home/.gitconfig" <<'GITCONFIG' || return $?
 [url "agentrun://github.com/"]
@@ -1644,6 +1654,7 @@ GITCONFIG
     local -a saved_options=(save "$run_dir" "--repo=$repo" "--mem=$mem" "--cpus=$cpus"
         "--time=$time_limit" "--partition=$partition" "--gpus=$gpus" "--goal=$goal"
         "--secrets-file=${SECRETS_FILE:-}" "--gh-env-file=${GH_ENV_FILE:-}" "--overlap-job=${OVERLAP_JOB:-}")
+    if [ "${PARENT_ROLE:-worker}" = orchestrator ]; then saved_options+=(--role orchestrator); fi
     local saved_bind
     for saved_bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do saved_options+=("--bind=$saved_bind"); done
     if fuse_enabled; then saved_options+=(--allow-fuse); fi
@@ -2119,6 +2130,7 @@ command_validate() {
         runtime/agentrun/history_export.py \
         runtime/agentrun/history_index.py \
         runtime/agentrun/history_notes.py \
+        runtime/agentrun/history_orchestration.py \
         runtime/agentrun/obsidian_note.py \
         runtime/agentrun/history_schedule.py \
         runtime/agentrun/active.py \
@@ -2395,7 +2407,16 @@ command_doctor() {
     return "$failed"
 }
 
+check_parent_role() {
+    [ "${PARENT_ROLE:-worker}" = orchestrator ] || return 0
+    if [ "$1" != assist ] || [ "$2" != interactive ] || [ "${OVERSEER:-0}" != 0 ]; then
+        printf 'orchestrator は通常の対話 assist 専用です。\n' >&2
+        return 2
+    fi
+}
+
 parse_run_args() {
+    PARENT_ROLE=worker
     AGENT="$DEFAULT_AGENT"
     REPO="."
     GOAL=""
@@ -2429,6 +2450,11 @@ parse_run_args() {
         case "$1" in
             --agent) require_supported_agent "$2" || return $?; AGENT="$2"; shift 2 ;;
             --repo) REPO="$2"; shift 2 ;;
+            --role)
+                case "${2:-}" in
+                    worker|orchestrator) PARENT_ROLE="$2"; shift 2 ;;
+                    *) printf 'Specify --role worker or orchestrator\n' >&2; return 2 ;;
+                esac ;;
             --goal) GOAL="$2"; shift 2 ;;
             --gpus) GPUS="$2"; shift 2 ;;
             --mem) MEM="$2"; shift 2 ;;
@@ -2559,6 +2585,7 @@ command_dry_run() {
     require_overlap_launch "$mode" || return $?
     local launch="batch"
     if interactive_launch "$mode"; then launch="interactive"; fi
+    check_parent_role "$mode" "$launch" || return $?
     if [ "$launch" = interactive ]; then
         [ -z "$PROMPT" ] || printf '警告: 対話の assist では PROMPT を使いません\n' >&2
         PROMPT=""
@@ -2575,6 +2602,7 @@ command_dry_run() {
     id="$(run_id "$mode" "$AGENT")"
     run_dir="$PWD/.agent-runs/$id"
     printf 'run_id: %s\nselected_profile: %s\nselected_agent: %s\nrepo: %s\nhost_run_directory: %s\n' "$id" "$mode" "$AGENT" "$REPO" "$run_dir"
+    if [ "$PARENT_ROLE" = orchestrator ]; then printf 'role: orchestrator\n'; fi
     if [ -n "$HOLD_JOB" ]; then
         printf 'launch_method: hold job %s (queued; the hold job starts it as a step with srun --overlap)\n' "$HOLD_JOB"
         printf 'hold_job: %s\n' "$OVERLAP_SUMMARY"
@@ -2904,6 +2932,7 @@ command_prepare() {
     require_overlap_launch "$mode" || return $?
     local launch="batch"
     if interactive_launch "$mode"; then launch="interactive"; fi
+    check_parent_role "$mode" "$launch" || return $?
     if [ "$launch" = interactive ]; then
         [ -z "$PROMPT" ] || printf '警告: 対話の assist では PROMPT を使いません\n' >&2
         PROMPT=""
@@ -3166,6 +3195,7 @@ resume_fuse_saved() {
 # Usage: resume_settings_reach_out SESSION_REPO SOURCE_RUN
 resume_settings_reach_out() {
     local session_repo="$1" source="${2:-}" default repo_real source_real runs_parent bind saved_path index
+    [ "${PARENT_ROLE:-worker}" != orchestrator ] || return 0
     for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do
         ! resume_value_saved --bind "$bind" || return 0
     done
@@ -3219,7 +3249,7 @@ command_resume() {
     local -a RESUME_SAVED_ARGS=()
     remember_review_environment
     local -a overrides=()
-    local resume_name="" resume_name_given=0 wanted_agent=""
+    local resume_name="" resume_name_given=0 wanted_agent="" explicit_role=""
     # Set when --agent names another agent than the run's: a new conversation with the run's settings.
     local SWITCH_FROM="" SWITCH_FROM_AGENT=""
     while [ "$#" -gt 0 ]; do
@@ -3236,8 +3266,9 @@ command_resume() {
                 resume_name_given=1; shift 2 ;;
             --preview) preview=1; shift ;;
             --fresh-config) RESUME_FRESH_CONFIG=1; shift ;;
-            --time|--mem|--cpus|--bind|--partition|--gpus|--repo|--goal|--secrets-file|--overlap)
+            --role|--time|--mem|--cpus|--bind|--partition|--gpus|--repo|--goal|--secrets-file|--overlap)
                 [ "$#" -ge 2 ] || { printf '%s には値が必要です\n' "$1" >&2; return 2; }
+                if [ "$1" = --role ]; then explicit_role="$2"; fi
                 overrides+=("$1" "$2"); shift 2 ;;
             --no-binds|--allow-fuse|--no-allow-fuse|--no-secrets|--no-gh-broker|--gh-broker|--no-hold|--no-tmux)
                 overrides+=("$1"); shift ;;
@@ -3289,6 +3320,13 @@ command_resume() {
     if [ -n "$OVERLAP_JOB" ]; then
         require_overlap_repo "$(cd "$REPO" && pwd)" || return $?
         apply_overlap_job || return $?
+    fi
+    if [ "$PARENT_ROLE" = orchestrator ]; then
+        printf '  role: orchestrator (自動委任あり)\n'
+        if [ "$(cd "$REPO" && pwd -P)" != "$(cd "${values[1]}" && pwd -P)" ] && [ "$explicit_role" != orchestrator ]; then
+            printf '別の作業先には --role を明示してください。\n' >&2
+            return 2
+        fi
     fi
     resume_summary "$source" || return $?
     # launch.json is in the run folder, which its container could write: settings that reach out of
@@ -3598,6 +3636,7 @@ main() {
     [ -n "$command" ] || { usage; exit 2; }
     shift || true
     case "$command" in
+        routing) python3 "$ROOT_DIR/runtime/agentrun/routing.py" "$@" ;;
         agents) command_agents "$@" ;;
         sync-claude) command_sync_agent claude "$@" ;;
         sync-codex) command_sync_agent codex "$@" ;;

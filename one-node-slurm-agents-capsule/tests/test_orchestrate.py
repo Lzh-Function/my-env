@@ -1,0 +1,528 @@
+"""Synthetic providers drive the actual CLI adapters, hooks, model selection and service."""
+import importlib.util
+import json
+import time
+import threading
+import os
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from test_cross_review import FAKE as READER
+from test_delegate_service import FAKE as WRITER, ROOT, RUNTIME, Fixture
+from shared_lease import PROBE, parent_hook
+from shared_turn import run_turn
+
+MODELS = {"codex": "gpt-test", "claude": "opus", "antigravity": "fake-flash-low"}
+# Share protocol emulation with the two existing suites. The reader never receives the writer conversation.
+CATALOG = READER[READER.index("home=Path"):READER.index("assert os.environ['AGENTRUN_ROLE']")]
+READER_SCRIPT = READER[:READER.index("repair=prompt")] + r"""
+ident=str(uuid.uuid4())
+mode='read'
+if 'parallel-probe' in prompt:
+    import time
+    folder=Path(os.environ['AGENTRUN_DIR']).parents[2]
+    (folder/("arrived-"+provider)).touch()
+    deadline=time.monotonic()+10
+    while len(list(folder.glob("arrived-*")))!=2:
+        assert time.monotonic()<deadline, "investigations failed to overlap"
+        time.sleep(.05)
+if 'rate-probe' in prompt and provider=='claude':
+    print('quota exceeded',file=sys.stderr)
+    sys.exit(1)
+manifest=json.loads(Path('manifest.json').read_text())
+if prompt.startswith("Propose scoped text edits"):
+    name=next(iter(manifest['hashes']))
+    assert all(p.relative_to("source").as_posix() in manifest["hashes"] for p in Path("source").rglob("*") if p.is_file())
+    old=(Path('source')/name).read_text() if manifest["hashes"][name] else ""
+    if "overlap-edit" in prompt:
+        import time
+        folder=Path(os.environ["AGENTRUN_DIR"]).parents[2]
+        (folder/("editing-"+ident)).touch()
+        deadline=time.monotonic()+8
+        while len(list(folder.glob("editing-*"))) < 2:
+            assert time.monotonic()<deadline, "parallel edits did not overlap"
+            time.sleep(.02)
+    result=dict(status="done",summary=provider+" edited "+name,questions=[],
+                edits=[dict(path="notes.txt" if "wrong-target" in prompt else name,
+                            old=old,new=old+"edited\n")])
+elif 'target_id' in manifest:
+    if 'README.md' in manifest['before']['hashes'] and 'README.md' not in manifest['before'].get('uncaptured', []):
+        assert Path('before/README.md').read_text() == 'hello\n'
+    problem = 'mode=write finding' in prompt and 'fixed' not in prompt
+    result=dict(status='done', summary='review', target_id=manifest['target_id'],questions=[],
+                verdict='request_changes' if problem else 'approve',
+                checked_paths=list(manifest['after']['hashes']),
+                findings=['README.md:1 fix'] if problem else [])
+else:
+    result=dict(status='done',summary=provider+' observed '+Path('source/README.md').read_text(),
+                questions=[],commands_run=[],artifacts=[],notes='')
+""" + READER[READER.index("if provider=='codex':\n    path=home"):READER.index("with (home/'calls.jsonl'")]
+SCRIPT = WRITER.replace("if '--help' in args:", f"""
+if os.environ['AGENTRUN_ROLE']=='reviewer':
+    exec({READER_SCRIPT!r})
+    sys.exit(0)
+{CATALOG}
+if '--help' in args:""")
+
+
+SCRIPT = SCRIPT.replace("if mode in ('write', 'write-hang'):", """
+if 'join-probe' in prompt:
+    assert 'claude observed' in prompt and 'antigravity observed' in prompt
+if mode=='manual':
+    assert provider=='antigravity' and 'implementation verified' in prompt
+    Path('MANUAL.ja.md').write_text('通知の重複を防止します。')
+if mode in ('write', 'write-hang'):""")
+
+
+class Team(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.binary.write_text(SCRIPT)
+        payload = dict(tool_name="Bash", tool_input={"command": PROBE})
+        parent_hook(payload, True, self.runs)
+        parent_hook(payload, False, self.runs)
+
+
+class SharedTurns(Team):
+    def test_reader_and_writer(self):
+        service = self.service()
+        for role in ("read", "write"):
+            record = {}
+            result = run_turn(service, dict(agent="claude", model="opus", access=role),
+                              dict(task="mode=write", acceptance="", timeout=10, paths=["README.md"]),
+                              threading.Event(), record.update)
+            self.assertEqual(result["status"], "done")
+            self.assertEqual(record["before"] == record["after"], role == "read")
+        self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
+        self.assertIn("changed by claude", (self.workspace / "README.md").read_text())
+
+
+class Configured(Team):
+    def setUp(self):
+        super().setUp()
+        from routing import HOST_FILE
+        self.policy = json.loads(HOST_FILE.read_text())
+        self.policy["enabled"] = True
+        self.policy["profiles"] = {key: dict(agent=agent, model=MODELS[agent]) for key, agent in
+                                   (("primary", "claude"), ("writer", "antigravity"), ("other", "codex"))}
+        self.path = self.root / "routing.json"
+        self.update()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+
+    def update(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.policy))
+        tmp.replace(self.path)
+
+    def submit(self, name, **kwargs):
+        args = dict(plan_id="demo", task="investigate", capability="investigation",
+                    paths=["README.md"], request_id=name)
+        return self.s.call("task", args | kwargs)
+
+    def wait(self, key, status=None, timeout=30):
+        from orchestrate import LIVE
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            result = self.s.call("task_result", dict(task_id=key))
+            if result["status"] == status or (not status and result["status"] not in LIVE):
+                return result
+            time.sleep(.02)
+        self.fail(str(result)[:2000])
+
+    def control(self, key, op, text="Checked against acceptance criteria"):
+        return self.s.call("task_control", dict(task_id=key, operation=op, message=text))
+
+
+class Tasks(Configured):
+    def test_parallel_scoped_writers_and_reviews(self):
+        import scoped_edits
+
+        both_publishing = threading.Barrier(2, timeout=8)
+        publish = scoped_edits.publish
+
+        def simultaneous(*args):
+            both_publishing.wait()
+            return publish(*args)
+
+        self.enterContext(patch.object(scoped_edits, "publish", simultaneous))
+        self.policy["profiles"]["primary"]["by_size"] = {"large": {"effort": "high"}}
+        self.update()
+        left, right = [self.submit("edit-" + size, task="overlap-edit", capability="implementation",
+                                   size=size, parallel=True, paths=[path])["task_id"]
+                       for path, size in [("README.md", "standard"), ("src/new.py", "large")]]
+        attempts = []
+        for key in (left, right):
+            item = self.wait(key)
+            self.assertEqual(item["status"], "verified", item.get("error"))
+            write, review = item["attempts"]
+            self.assertNotEqual(write["session_id"], review["session_id"])
+            self.assertEqual(review["route"]["effort"], "high")
+            attempts.append(write)
+            self.control(key, "confirm")
+        self.assertLess(max(a["launched_at"] for a in attempts), min(a["ended_at"] for a in attempts))
+        self.assertEqual(attempts[1]["route"]["effort"], "high")
+        self.assertEqual((self.workspace / "README.md").read_text(), "hello\nedited\n")
+        self.assertEqual((self.workspace / "src/new.py").read_text(), "edited\n")
+        self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
+        self.assertTrue(self.s.call("task_status", dict(plan_id="demo"))["completed"])
+
+    def test_parallel_rejects_unsafe_proposals(self):
+        for paths in ([], ["nested", "nested/file"], ["file", "FILE"], [".gitignore"]):
+            with self.assertRaises(ValueError):
+                self.submit("bad", parallel=True, capability="implementation", paths=paths)
+        key = self.submit("wrong", task="wrong-target", capability="implementation", parallel=True)["task_id"]
+        self.assertEqual(self.wait(key)["status"], "failed")
+        self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
+        self.assertEqual((self.workspace / "README.md").read_text(), "hello\n")
+
+    def test_replan_graph_and_preserve_contract(self):
+        left = self.submit("left")["task_id"]
+        right = self.submit("right")["task_id"]
+        key = self.submit("next", depends_on=[left])["task_id"]
+        child = self.submit("last", depends_on=[key])["task_id"]
+        different = self.submit("other", plan_id="other")["task_id"]
+        request = dict(task_id=key, operation="replan", message="Compare the two conclusions",
+                       override="other", size="large", effort="high", depends_on=[left, right],
+                       task="Compare evidence", request_id="revision")
+        for deps in ([child], [key], [different], [right, right]):
+            with self.assertRaises(ValueError):
+                self.s.call("task_control", dict(request, depends_on=deps))
+        updated = self.s.call("task_control", request)
+        self.assertEqual(updated["revision"], 1)
+        self.assertTrue(self.s.call("task_control", request)["repeated"])
+        self.assertEqual(updated["resolved_profile"]["agent"], "codex")
+        self.assertEqual(updated["resolved_profile"]["effort"], "high")
+        self.assertEqual(self.wait(left)["status"], "verified")
+        self.control(left, "confirm")
+        self.assertEqual(self.wait(key, "waiting")["attempts"], [])
+        self.assertEqual(self.wait(right)["status"], "verified")
+        self.control(right, "confirm")
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.control(key, "confirm")
+        self.assertEqual(self.wait(child)["status"], "verified")
+        with self.assertRaises(ValueError):
+            self.control(key, "replan")
+
+    def test_findings_switch_the_implementer_without_resetting_audit(self):
+        key = self.submit("issue", task="mode=write finding", capability="implementation")["task_id"]
+        self.assertEqual(self.wait(key)["status"], "changes_requested")
+        args = dict(task_id=key, operation="replan", override="other", message="fixed mode=write")
+        with self.assertRaises(ValueError):
+            self.s.call("task_control", dict(args, paths=["different"]))
+        self.s.call("task_control", args)
+        done = self.wait(key)
+        self.assertEqual(done["status"], "verified", done.get("error"))
+        self.assertEqual(done["round"], 2)
+        self.assertEqual([a["route"]["agent"] for a in done["attempts"]],
+                         ["claude", "claude", "codex", "claude"])
+        self.assertEqual(done["attempts"][2]["route"]["size"], "large")
+        self.assertEqual(self.control(key, "confirm")["status"], "completed")
+
+    def test_replan_budget_and_dependency_recovery(self):
+        self.policy["execution"]["max_replans"] = 1
+        self.update()
+        gate = self.submit("gate")["task_id"]
+        first = self.submit("first", depends_on=[gate])["task_id"]
+        later = self.submit("later", depends_on=[gate])["task_id"]
+        updated = dict(operation="replan", task_id=first, depends_on=[later], message="Need later evidence")
+        self.s.call("task_control", updated)
+        with self.assertRaisesRegex(ValueError, "limit"):
+            self.s.call("task_control", updated)
+        self.control(gate, "cancel")
+        self.assertEqual(self.wait(first)["status"], "dependency_failed")
+        self.assertEqual(self.wait(later)["status"], "dependency_failed")
+        self.s.call("task_control", dict(updated, task_id=later, depends_on=[]))
+        self.assertEqual(self.wait(later)["status"], "verified")
+
+    def test_status_waits_for_review_and_emits_observation_events(self):
+        key = self.submit("wait", capability="implementation", task="mode=write")["task_id"]
+        for args in (dict(wait_seconds=1), dict(task_id=key, wait_seconds=21),
+                     dict(task_id=key, wait_seconds=True)):
+            with self.assertRaises(ValueError):
+                self.s.call("task_status", args)
+        final = self.s.call("task_status", dict(task_id=key, wait_seconds=20))
+        self.assertEqual(final["status"], "verified", final)
+        events = [json.loads(line) for line in (self.runs / "orchestration/events.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["phase"], e["capability"], e["agent"], e["access"]) for e in events
+                          if e["status"] in ("running", "reviewing")],
+                         [("work", "implementation", "claude", "write"),
+                          ("review", "code_review", "claude", "read")])
+        self.assertTrue(all(e["task_id"] == key and e["parent_run_id"] == "r1" for e in events))
+        self.assertNotIn("mode=write", str(events))
+        self.assertNotIn("README.md", str(events))
+        self.assertNotIn("SECRET-TEXT", str(events))
+
+    def test_dependencies_idempotency_policy_and_recovery(self):
+        digest = self.s.call("policy", {})["policy_digest"]
+        self.assertEqual(self.submit("small", capability="implementation", size="small")["executor"], "parent")
+        key = self.submit("one")["task_id"]
+        self.assertTrue(self.submit("one")["repeated"])
+        with self.assertRaisesRegex(ValueError, "different content"):
+            self.submit("one", task="changed")
+        with self.assertRaisesRegex(ValueError, "Unknown task"):
+            self.submit("two", depends_on=["missing"])
+        second = self.submit("two", depends_on=[key])
+        self.assertEqual(second["status"], "waiting")
+        cancelled = self.submit("three", depends_on=[key], required=False)["task_id"]
+        self.control(cancelled, "cancel")
+        self.assertFalse(self.wait(cancelled)["attempts"])
+        self.policy["profiles"]["primary"] = dict(agent="antigravity", model=MODELS["antigravity"])
+        self.update()
+        with self.assertRaisesRegex(ValueError, "Reclassify"):
+            self.submit("four", policy_digest=digest)
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.control(key, "confirm")
+        old = self.wait(second["task_id"])
+        self.assertEqual(old["attempts"][0]["route"]["agent"], "claude")
+        self.assertEqual(old["status"], "verified", old)
+        self.control(second["task_id"], "confirm")
+        self.assertTrue(self.s.call("task_status", {"plan_id": "demo"})["completed"])
+        reload = self.submit("four")
+        self.assertEqual(reload["resolved_profile"]["agent"], "antigravity")
+        self.assertEqual(self.wait(reload["task_id"])["status"], "verified")
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.assertEqual(self.submit("one")["status"], "completed")
+        events = (self.runs / "orchestration/events.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["seq"] for line in events], list(range(1, len(events)+1)))
+        self.assertNotIn("SECRET-TEXT", str(self.notices()))
+
+    def test_question_and_individual_stop(self):
+        key = self.submit("q", capability="documentation", language="ja", task="mode=needs-input")["task_id"]
+        report = self.wait(key)
+        self.assertEqual(report["status"], "needs_input", report)
+        self.control(key, "reply", "mode=write")
+        self.assertEqual(self.wait(key)["status"], "verified")
+        hanging = self.submit("w", capability="documentation", language="ja", task="mode=write-hang")["task_id"]
+        self.wait(hanging, "running")
+        queued = self.submit("z")["task_id"]
+        self.control(queued, "cancel")
+        self.assertEqual(self.wait(queued)["attempts"], [])
+        self.control(hanging, "cancel")
+        self.assertEqual(self.wait(hanging)["status"], "cancelled")
+        self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
+
+    def test_invalid_disabled_and_revoked(self):
+        key = self.submit("first")["task_id"]
+        second = self.submit("next", depends_on=[key])["task_id"]
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.policy["enabled"] = False
+        self.update()
+        self.control(key, "confirm")
+        self.assertEqual(self.wait(second)["status"], "failed")
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            self.submit("disabled")
+        self.path.write_text("{")
+        with self.assertRaises(ValueError):
+            self.submit("invalid")
+        with self.assertRaises(ValueError):
+            self.start(self.s, "claude")
+
+    def test_same_provider_review_repair_and_limit(self):
+        key = self.submit("code", capability="implementation", task="mode=write finding")["task_id"]
+        first = self.wait(key)
+        self.assertEqual(first["status"], "changes_requested", first)
+        with self.assertRaises(ValueError):
+            self.control(key, "confirm")
+        self.control(key, "repair", "fixed mode=write")
+        second = self.wait(key)
+        self.assertEqual(second["status"], "verified", second)
+        self.assertEqual(second["round"], 2)
+        self.assertEqual(len(set(a["session_id"] for a in second["attempts"])), 4)
+        self.assertEqual(len(set(a["route"]["agent"] for a in second["attempts"])), 1)
+        self.control(key, "confirm")
+        with self.assertRaises(ValueError):
+            self.control(key, "recheck")
+
+    def test_stale_and_hot_reload_auditor_only(self):
+        key = self.submit("code", capability="implementation", task="mode=write")["task_id"]
+        self.wait(key, "running")
+        self.policy["rules"][3]["profile"] = "writer"
+        self.update()
+        done = self.wait(key)
+        self.assertEqual(done["status"], "verified", done)
+        self.assertEqual([a["route"]["agent"] for a in done["attempts"]], ["claude", "antigravity"])
+        (self.workspace / "README.md").write_text("external edit\n")
+        self.assertEqual(self.control(key, "confirm")["status"], "stale")
+        self.control(key, "recheck", "Include the external change")
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.assertEqual(self.control(key, "confirm")["status"], "completed")
+
+
+class Matrix(Configured):
+    def parent(self, provider):
+        """Replay each parent's native tool payload through its own configured entry points."""
+        import delegate_config
+        hooks = ROOT / "common/hooks"
+        skills = self.root / "skills"
+        (skills / "delegate").mkdir(parents=True, exist_ok=True)
+        (skills / "delegate/routing.json").write_bytes(self.path.read_bytes())
+        env = dict(os.environ, PYTHONPATH=str(RUNTIME), AGENTRUN_ROLE="orchestrator", AGENTRUN_DIR=str(self.runs),
+                   AGENTRUN_AGENT=provider, **{delegate_config.SKILLS_OVERRIDE: str(skills)})
+        (self.runs / "orchestration/parent.json").unlink(missing_ok=True)
+        for event, hook in (("PreToolUse", "block_dangerous_command.py"),
+                            ("PostToolUse", "record_file_changes.py"), ("PreInvocation", "session_log.py")):
+            if event == "PreInvocation" and provider != "antigravity":
+                continue
+            cmd = [sys.executable]
+            body = dict(tool_name="Bash", tool_input={"command": PROBE}, hook_event_name=event)
+            if provider != "claude":
+                cmd.append(str(hooks / "worker_hook.py"))
+            if provider == "antigravity":
+                cmd.extend(["--antigravity", event])
+                body = dict(toolCall=dict(name="run_command", args={"CommandLine": PROBE}), hookEventName=event)
+            result = subprocess.run(cmd + [str(hooks / hook)], input=json.dumps(body), env=env,
+                                    capture_output=True, text=True, check=True, timeout=10)
+        self.assertIn("delegate_policy", result.stdout, result.stderr)
+        self.assertTrue(self.s.call("policy", {})["hooks_ready"])
+
+    def test_three_parents_three_implementers(self):
+        for parent in MODELS:
+            self.s.close()
+            (self.runs / "session.json").write_text(json.dumps(dict(agent=parent, run_id="r1")))
+            self.s = self.service(worker_agent=parent, orchestrator=True, routing=str(self.path))
+            self.parent(parent)
+            for child, model in MODELS.items():
+                with self.subTest(parent=parent, child=child):
+                    self.policy["profiles"]["primary"] = dict(agent=child, model=model)
+                    self.update()
+                    (self.workspace / "README.md").write_text("hello\n")
+                    started = time.monotonic()
+                    key = self.submit(parent+"-"+child, capability="implementation", task="mode=write")["task_id"]
+                    done = self.wait(key)
+                    self.assertEqual(done["status"], "verified", str(done.get("error")))
+                    self.assertEqual([attempt["route"]["agent"] for attempt in done["attempts"]], [child, child])
+                    self.assertEqual(len({attempt["session_id"] for attempt in done["attempts"]}), 2)
+                    self.assertEqual((self.workspace / "README.md").read_text(), "hello\nchanged by " + child + "\n")
+                    self.control(key, "confirm")
+                    print("matrix", parent, child, round(time.monotonic() - started, 3))
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "Run with uv --with mcp==1.26.0 for real MCP tests")
+    def test_cli_mcp_shared_state(self):
+        import test_delegate_service as fixtures
+        import delegate_mcp
+
+        self.s.close()
+        self.short_socket_dir = fixtures.Transport.short_socket_dir.__get__(self)
+        fixtures.Transport.serve(self, orchestrator=True, routing=str(self.path))
+        cli = fixtures.Transport.cli.__get__(self)
+        self.assertTrue(json.loads(cli("policy").stdout)["enabled"])
+        request = ("task", "--task", "inspect", "--capability", "investigation", "--path", "README.md",
+                   "--request-id", "same")
+        key = json.loads(cli(*request).stdout)["task_id"]
+        with patch.object(delegate_mcp.client, "RUNTIME", self.socket_dir):
+            self.assertEqual(delegate_mcp.delegate_task_status(key, wait_seconds=20)["status"], "verified")
+            self.assertEqual(json.loads(cli("task-status", key, "--wait-seconds", "20").stdout)["status"], "verified")
+            self.assertEqual(delegate_mcp.delegate_task_result(key)["task"], "inspect")
+            repeated = delegate_mcp.delegate_task("inspect", "investigation", paths=["README.md"], request_id="same")
+            self.assertEqual(repeated["task_id"], key)
+            self.assertTrue(repeated["repeated"])
+            held = json.loads(cli("task", "--task", "change", "--capability", "implementation", "--parallel",
+                                  "--path", "README.md", "--plan-id", repeated["plan_id"], "--depends-on", key).stdout)
+            self.assertTrue(held["parallel"])
+            edit = held["task_id"]
+            revised = delegate_mcp.delegate_task_control(edit, "replan", "More context", request_id="adjust",
+                                                       parallel=False, size="large", effort="high")
+            self.assertFalse(revised["parallel"])
+            again = json.loads(cli("task-control", edit, "replan", "--message", "More context",
+                                   "--request-id", "adjust", "--no-parallel", "--size", "large", "--effort", "high").stdout)
+            self.assertTrue(again["repeated"])
+            self.assertEqual(again["revision"], 1)
+            self.assertEqual(again["resolved_profile"]["effort"], "high")
+        self.assertTrue(json.loads(cli(*request).stdout)["repeated"])
+
+
+class Evaluation(Configured):
+    def test_compound_join_no_tree_operations(self):
+        from contextlib import ExitStack
+        import delegate_tree
+        import review_snapshot
+        venv = self.workspace / ".venv"
+        venv.mkdir()
+        (venv / "data").write_bytes(b"z" * (4 * 1024 * 1024))
+        (self.workspace / ".gitignore").write_text(".venv/\n")
+        with ExitStack() as stack:
+            for func in ("snapshot", "checkout", "fingerprint", "diff"):
+                stack.enter_context(patch.object(delegate_tree, func, side_effect=AssertionError(func)))
+            stack.enter_context(patch.object(review_snapshot, "capture", side_effect=AssertionError("capture")))
+            started = time.monotonic()
+            left = self.submit("A", task="parallel-probe notifications")["task_id"]
+            right = self.submit("B", task="parallel-probe resume", override="writer", reason="second view")["task_id"]
+            work = self.submit("C", capability="implementation", task="join-probe mode=write",
+                               depends_on=[left, right])["task_id"]
+            docs = self.submit("D", capability="documentation", task="mode=manual", language="ja",
+                               paths=["MANUAL.ja.md"], depends_on=[work])["task_id"]
+            attempts = []
+            for key in (left, right):
+                result = self.wait(key)
+                self.assertEqual(result["status"], "verified", result.get("error"))
+                attempt = result["attempts"][0]
+                attempts.append(attempt)
+                self.control(key, "confirm", attempt["report"]["summary"])
+            overlap = min(a["ended_at"] for a in attempts) - max(a["launched_at"] for a in attempts)
+            self.assertGreater(overlap, 0)
+            self.assertEqual(self.wait(work)["status"], "verified")
+            self.control(work, "confirm", "implementation verified")
+            self.assertEqual(self.wait(docs)["status"], "verified")
+            self.control(docs, "confirm")
+            self.assertTrue(self.s.call("task_status", dict(plan_id="demo"))["completed"])
+            self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
+            self.assertIn("通知", (self.workspace / "MANUAL.ja.md").read_text())
+            self.assertEqual((venv / "data").stat().st_size, 4 * 1024 * 1024)
+            self.assertFalse(list(self.runs.glob("delegations/*/work")))
+            self.assertFalse(list(self.runs.glob("delegations/*/objects")))
+            print("compound seconds / overlap", round(time.monotonic()-started, 3), round(overlap, 3))
+
+    def test_budget_fallback_auth_and_uncertain_write(self):
+        self.policy["execution"]["max_retries"] = 0
+        self.policy["rules"][-1]["on_rate_limit"] = "writer"
+        self.update()
+        key = self.submit("a", task="rate-probe")["task_id"]
+        done = self.wait(key)
+        self.assertEqual(done["status"], "verified", done.get("error"))
+        self.assertEqual([a["route"]["agent"] for a in done["attempts"]], ["claude", "antigravity"])
+        key = self.submit("b", capability="implementation", task="mode=no-canary")["task_id"]
+        done = self.wait(key)
+        self.assertEqual((done["status"], done["error_kind"]), ("unknown", "guards_inactive"))
+        self.assertEqual(len(done["attempts"]), 1)
+        (self.worker_home / ".claude/.credentials.json").unlink()
+        key = self.submit("c")["task_id"]
+        self.assertEqual(self.wait(key)["error_kind"], "missing_authentication")
+
+    def test_stopped_service_no_replay(self):
+        key = self.submit("inspect")["task_id"]
+        self.wait(key)
+        self.s.close()
+        path = self.root / "store/orchestration/tasks.json"
+        data = json.loads(path.read_text())
+        data["tasks"][key]["status"] = "running"
+        path.write_text(json.dumps(data))
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.assertEqual(self.submit("inspect")["status"], "unknown")
+        self.assertEqual(len(self.wait(key)["attempts"]), 1)
+
+    def test_scope_requires_explicit_confirmation_and_changed_dependency_blocks(self):
+        key = self.submit("edit", task="mode=write", capability="implementation", paths=[])["task_id"]
+        self.assertEqual(self.wait(key)["status"], "needs_scope")
+        with self.assertRaises(ValueError):
+            self.control(key, "confirm")
+        self.s.call("task_control", dict(operation="scope", task_id=key, paths=["README.md"],
+                                         message="Reviewed scope for a current version audit"))
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.control(key, "confirm")
+        (self.workspace / "README.md").write_text("new version")
+        doc = self.submit("new", depends_on=[key])["task_id"]
+        self.assertEqual(self.wait(doc)["status"], "stale")
+
+    def test_disk_full_and_review_budget(self):
+        with patch.object(self.s, "disk_low", return_value="disk low"):
+            key = self.submit("space")["task_id"]
+            self.assertEqual(self.wait(key)["error_kind"], "disk_low")
+        self.policy["execution"]["max_review_rounds"] = 1
+        self.update()
+        key = self.submit("limited", task="mode=write finding", capability="implementation")["task_id"]
+        self.assertEqual(self.wait(key)["error_kind"], "review_limit")
+        with self.assertRaises(ValueError):
+            self.control(key, "repair")

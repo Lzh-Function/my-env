@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -88,6 +89,60 @@ def claude_records():
     ]
 
 
+def orchestration(run, store):
+    """A code change with a correction and a second independent review."""
+    (run / "launch.json").write_text(json.dumps({"role": "orchestrator"}))
+    writer = {"agent": "codex", "model": "example-coder", "effort": "medium", "capability": "implementation"}
+    reviewer = dict(writer, effort="high", capability="code_review")
+    path = "plot_results.py"
+
+    def work(before, after, summary):
+        return {
+            "route": writer,
+            "phase": "work",
+            "elapsed": 6.5,
+            "usage": {"input_tokens": 850, "output_tokens": 120},
+            "before": {"hashes": {path: before}},
+            "after": {"hashes": {path: after}},
+            "report": {"status": "done", "summary": summary, "artifacts": [path]},
+        }
+
+    def review(summary, findings):
+        return {
+            "route": reviewer,
+            "phase": "review",
+            "elapsed": 4.1,
+            "report": {
+                "status": "done",
+                "summary": summary,
+                "verdict": "request_changes" if findings else "approve",
+                "findings": findings,
+            },
+        }
+
+    key = "t-0123456789abcdef0123"
+    task = {
+        "task_id": key,
+        "run_id": run.name,
+        "plan_id": "figure-2",
+        "route": writer,
+        "status": "completed",
+        "created_at": datetime.fromisoformat("2026-11-20T02:00:22+00:00").timestamp(),
+        "paths": [path],
+        "depends_on": [],
+        "acceptance_evidence": "図を再描画し、保存した画像で凡例の位置を確認。",
+        "attempts": [
+            work("a", "b", "凡例をグラフの右外に移動。"),
+            review("保存時の余白に問題あり。", ["右端で凡例が切れる可能性があります。"]),
+            work("b", "c", "保存時に凡例を含む範囲を指定。"),
+            review("保存範囲の指定を確認。", []),
+        ],
+    }
+    folder = store / "reviewers/orchestration"
+    folder.mkdir()
+    (folder / "tasks.json").write_text(json.dumps({"tasks": {key: task}}))
+
+
 def agy_records():
     return [
         {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
@@ -140,6 +195,7 @@ def build(temp):
 
     run, store = start("20261120_110000_assist_claude", "claude", "paper")
     write_jsonl(store / ".claude/projects/-workspace" / f"{CLAUDE_ID}.jsonl", claude_records())
+    orchestration(run, store)
     title(run, "図の凡例の修正")
     log(run, "2026-11-20 11:01 図2の凡例を枠の外に移して再描画した")
     collector.archive(run)
@@ -177,7 +233,7 @@ def main(out=HERE):
         def clean(text):
             text = text.replace(str(temp), SHOWN_HOME).replace(real, shown)
             text = text.replace(f'"archive_host": "{socket.gethostname()}"', '"archive_host": "login01"')
-            text = re.sub(r'("(?:archived_at|created_at|updated_at)": )("[^"]+"|[0-9.]+)', rf'\1"{ARCHIVED_AT}"', text)
+            text = re.sub(r'("(?:archived_at|updated_at)": )("[^"]+"|[0-9.]+)', rf'\1"{ARCHIVED_AT}"', text)
             return re.sub(r'^(archived_at: )"[^"]+"', rf'\1"{ARCHIVED_AT}"', text, flags=re.MULTILINE)
 
         for folder in ("archive", "obsidian"):
