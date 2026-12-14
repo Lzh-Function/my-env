@@ -3114,10 +3114,11 @@ class Transport(Fixture):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
 
-    def raw(self, env):
+    def raw(self, env, delay=0):
         """One status request from a separate process with env."""
-        code = ("import json, socket, sys\n"
+        code = ("import json, socket, sys, time\n"
                 "s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])\n"
+                f"time.sleep({delay})\n"
                 "s.sendall(b'{\"action\": \"status\", \"params\": {}}\\n')\n"
                 "print(s.makefile('rb').readline().decode())\n")
         result = subprocess.run([sys.executable, "-c", code, str(self.socket_dir / "delegate.sock")], env=env,
@@ -3235,6 +3236,11 @@ class Transport(Fixture):
                                       old).stdout)
         self.assertEqual(json.loads(self.cli("wait", started["id"], "--timeout", "60").stdout)["status"], "done")
         self.assertEqual(json.loads(self.cli("result", started["id"]).stdout)["continue_from"], old)
+
+    def test_refused_caller_can_finish_sending_after_connect(self):
+        self.serve()
+        reply = self.raw(dict(os.environ, AGENTRUN_ROLE="reviewer"), delay=0.15)
+        self.assertIn("Delegation refused", reply["error"])
 
     def test_callers_inside_a_delegate_or_reviewer_are_refused(self):
         self.serve()

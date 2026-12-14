@@ -3335,6 +3335,14 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             refusal = refuse_caller(self.request)
             if refusal:
+                # The client sends one line before reading. Closing immediately
+                # after connect can break its send or reset the refusal reply.
+                # Drain only a bounded line and never parse or dispatch it.
+                self.request.settimeout(2)
+                try:
+                    self.rfile.readline(REQUEST_LIMIT + 1)
+                except TimeoutError:
+                    pass
                 raise PermissionError(refusal)
             raw = self.rfile.readline(REQUEST_LIMIT + 1)
             if len(raw) > REQUEST_LIMIT:
