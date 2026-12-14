@@ -221,7 +221,8 @@ def main():
         env.update({key: value for key, value in values.items()
                     if key in REVIEW_ENV and isinstance(value, str)})
     env.setdefault("MCP_TIMEOUT", "120000")
-    baseline = worker_start(repo)
+    baseline = ({"head": None, "status": None, "recorded_at": time.time()}
+                if env["AGENTRUN_ROLE"] == "orchestrator" else worker_start(repo))
     atomic_json(run / "reviews/worker-start.json", baseline)
     atomic_json(
         run / "reviews/auth-readiness.json",

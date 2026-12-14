@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,6 +22,8 @@ def extract_branch_name(cmd: str) -> str:
 
 
 def main() -> int:
+    if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        return 0
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw)
