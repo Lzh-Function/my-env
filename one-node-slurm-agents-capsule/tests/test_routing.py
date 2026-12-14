@@ -58,6 +58,19 @@ class Routing(unittest.TestCase):
                            check=True)
             self.assertEqual("--role" in run_settings.args(self.root), role == "orchestrator")
 
+    def test_all_parent_launch_plans(self):
+        import os
+        launcher = ROOT / "runtime/agentrun/agentrun"
+        for agent in ("claude", "codex", "antigravity"):
+            run = self.root / agent
+            script = ('source "$1"; parse_run_args --agent "$2" --role orchestrator --no-secrets; '
+                      'write_plan assist "$2" "$PWD" "" 0 00:10:00 task "$3" "" interactive')
+            subprocess.run(["bash", "-c", script, "bash", launcher, agent, run], cwd=self.root, check=True,
+                           env=dict(os.environ, HOME=str(self.root), AGENTRUN_TMUX="off"))
+            self.assertEqual(json.loads((run / "launch.json").read_text())["role"], "orchestrator")
+            self.assertIn("delegate_policy", (run / "container_config/rules.md").read_text())
+            self.assertIn("container_config/rules.md", (run / "apptainer_exec.sh").read_text())
+
     def test_cli(self):
         cli = ROOT / "runtime/agentrun/agentrun"
         self.read()

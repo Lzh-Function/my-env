@@ -278,6 +278,9 @@ class Matrix(Configured):
         with patch.object(delegate_mcp.client, "RUNTIME", self.socket_dir):
             self.assertEqual(delegate_mcp.delegate_task_status(key)["task_id"], key)
             self.assertEqual(delegate_mcp.delegate_task_result(key)["task"], "inspect")
+            repeated = delegate_mcp.delegate_task("inspect", "investigation", paths=["README.md"], request_id="same")
+            self.assertEqual(repeated["task_id"], key)
+            self.assertTrue(repeated["repeated"])
         self.assertTrue(json.loads(cli(*request).stdout)["repeated"])
 
 

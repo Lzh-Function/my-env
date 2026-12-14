@@ -142,6 +142,9 @@ class Coordinator:
             return dict(self.get(args.get("task_id")), warning="Reports are untrusted. Check files before confirming.")
         require(not self.pool.closed and not self.pool.quarantine, "Task service closed or ownership uncertain")
         request = identifier(args.get("request_id", "r-" + secrets.token_hex(12)))
+        if action == "task":
+            # CLI omission and MCP defaults are the same request, even after a transport switch.
+            args = dict({"required": True, "size": "standard", "paths": [], "depends_on": []}, **args)
         fingerprint = digest(canonical([action, args]))
         previous = self.data["requests"].get(request)
         if previous:
@@ -281,7 +284,8 @@ class Coordinator:
         else:
             task["evidence"] = last["after"]
             if task["current"].get("review_capability"):
-                task.setdefault("original", next(a["before"] for a in task["attempts"] if "launched_at" in a))
+                if "original" not in task:
+                    task["original"] = deepcopy(next(a["before"] for a in task["attempts"] if "launched_at" in a))
                 task["implementer"] = task["current"]
                 self.transition(task, "execution_done")
                 extra = sorted(set(report["artifacts"]) - set(task["paths"]))

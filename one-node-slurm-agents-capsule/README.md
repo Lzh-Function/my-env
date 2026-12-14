@@ -114,6 +114,7 @@ bash runtime/agentrun/setup-nvim.sh
 | 伝言 | 動いているセッションに外から一言伝える | [伝言を送る](docs/manual/overseer.md#messages) |
 | グループチャット | あなたと 3 つのモデルで話し合い、代表が結論を返す（拡張 agent-groupchat） | [グループチャット](docs/manual/overseer.md#group-chat) |
 | 相互監査 | 作業中のエージェントの成果を、別のエージェントに監査させる | [エージェント同士で監査する](docs/manual/cross-review.md) |
+| 複数 CLI への自動振り分け（試験機能） | 対話の親、担当モデル、独立監査を選ぶ | [起動と設定](docs/manual/orchestration.md) |
 | 作業の委任 | 作業の一部を別のエージェントに任せ、その変更を確かめてから取り込む（`agent-delegate`）。変えてよい範囲の指定、パッチの自動の相互監査、セッションを再開したあとの続きの依頼、ホストからの確認と中止（`agentrun delegations`）もできる | [作業を別のエージェントに任せる](docs/manual/delegation.md) |
 | 会話履歴 | 会話を自動で保存し、一覧・検索・Obsidian への書き出しができる | [会話履歴を残す・探す](docs/manual/history.md) |
 | 拡張 | agentrun の外のツール（procwatch など）を、セッションやコマンドに足す | [スキル・拡張・道具を足す](docs/manual/extending.md) |
