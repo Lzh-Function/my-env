@@ -987,6 +987,7 @@ template_state_args() {
     local bind repo
     repo="$(cd "$REPO" && pwd)" || return $?
     TEMPLATE_STATE=(--repo "$repo")
+    if [ "${PARENT_ROLE:-worker}" = orchestrator ]; then TEMPLATE_STATE+=(--role orchestrator); fi
     [ -z "$MEM" ] || TEMPLATE_STATE+=(--mem "$MEM")
     [ -z "$CPUS" ] || TEMPLATE_STATE+=(--cpus "$CPUS")
     [ -z "$TIME_LIMIT" ] || TEMPLATE_STATE+=(--time "$TIME_LIMIT")
@@ -2600,6 +2601,7 @@ command_dry_run() {
     id="$(run_id "$mode" "$AGENT")"
     run_dir="$PWD/.agent-runs/$id"
     printf 'run_id: %s\nselected_profile: %s\nselected_agent: %s\nrepo: %s\nhost_run_directory: %s\n' "$id" "$mode" "$AGENT" "$REPO" "$run_dir"
+    if [ "$PARENT_ROLE" = orchestrator ]; then printf 'role: orchestrator\n'; fi
     if [ -n "$HOLD_JOB" ]; then
         printf 'launch_method: hold job %s (queued; the hold job starts it as a step with srun --overlap)\n' "$HOLD_JOB"
         printf 'hold_job: %s\n' "$OVERLAP_SUMMARY"

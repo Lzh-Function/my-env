@@ -7,7 +7,7 @@ from pathlib import Path
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
-LIMITS = {"max_active_tasks": (3, 1, 16), "max_review_rounds": (2, 1, 5),
+LIMITS = {"max_active_tasks": (3, 1, 16), "max_review_rounds": (2, 1, 5), "max_replans": (3, 0, 8),
           "max_retries": (1, 0, 3), "timeout_seconds": (1800, 1, 86400)}
 HOST_FILE = Path(__file__).resolve().parents[2] / "common/skills/delegate/routing.json"
 
@@ -25,6 +25,17 @@ def unique(pairs):
     result = dict(pairs)
     require(len(result) == len(pairs), "Duplicate JSON key")
     return result
+
+
+def selection(profile, size, effort=None):
+    """Resolve a task-local selection without changing the parent or the stored profile."""
+    values = {k: v for k, v in profile.items() if k != "by_size"}
+    values.update(profile.get("by_size", {}).get(size, {}))
+    if effort is not None:
+        require(values["agent"] != "antigravity", "For agy select size or a profile with the desired model ID")
+        require(isinstance(effort, str) and re.fullmatch("[a-z]{1,16}", effort), "Invalid effort")
+        values["effort"] = effort
+    return values
 
 
 class Policy:
@@ -54,21 +65,31 @@ class Policy:
             require(NAME.fullmatch(name) and isinstance(description, str) and description.strip(),
                     "Invalid classification: " + name)
         for name, profile in self.profiles.items():
-            keys(profile, "agent model effort", name)
+            keys(profile, "agent model effort by_size", name)
             require(NAME.fullmatch(name) and profile.get("agent") in ("codex", "claude", "antigravity"),
                     "Invalid profile or agent: " + name)
-            model, effort = profile.get("model"), profile.get("effort")
-            require((not self.enabled and model is None) or isinstance(model, str) and MODEL.fullmatch(model),
-                    "Set profiles." + name + ".model from the CLI catalog")
-            require(effort is None or (isinstance(effort, str) and re.fullmatch("[a-z]{1,16}", effort)
-                                        and profile["agent"] != "antigravity"), "Invalid effort: " + name)
+            variants = profile.get("by_size", {})
+            require(isinstance(variants, dict), "Invalid by_size: " + name)
+            for size, variant in variants.items():
+                require(NAME.fullmatch(size), "Invalid size: " + size)
+                keys(variant, "model" if profile["agent"] == "antigravity" else "effort", name)
+            for size in (None, *variants):
+                chosen = selection(profile, size)
+                model, effort = chosen.get("model"), chosen.get("effort")
+                require((not self.enabled and model is None) or isinstance(model, str) and MODEL.fullmatch(model),
+                        "Set profiles." + name + ".model from the CLI catalog")
+                require(effort is None or (isinstance(effort, str) and re.fullmatch("[a-z]{1,16}", effort)
+                                            and profile["agent"] != "antigravity"), "Invalid effort: " + name)
         defaults = data.get("defaults", {})
         keys(defaults, "unmatched on_rate_limit", "defaults")
         require(defaults.get("unmatched", "report_to_parent") == "report_to_parent", "Invalid unmatched action")
         self.fallback = defaults.get("on_rate_limit", "report_to_parent")
         names, patterns = set(), []
         for rule in self.rules:
-            keys(rule, "id enabled when executor profile access review_capability on_rate_limit", "rule")
+            keys(rule, "id enabled when executor profile access review_capability on_rate_limit default_size", "rule")
+            if "default_size" in rule:
+                require(isinstance(rule["default_size"], str) and NAME.fullmatch(rule["default_size"]),
+                        "Invalid default_size")
             name = rule.get("id")
             require(isinstance(name, str) and NAME.fullmatch(name) and name not in names, "Invalid or duplicate rule id")
             names.add(name)
@@ -100,7 +121,7 @@ class Policy:
                 audit = self.resolve(rule["review_capability"])
                 require(audit.get("access") == "read", "Review must route to an independent reader")
 
-    def resolve(self, capability, size=None, language=None, override=None, reason=None):
+    def resolve(self, capability, size=None, language=None, override=None, reason=None, effort=None):
         attrs = dict(capability=capability, size=size, language=language)
         require(all(v is None or isinstance(v, str) and NAME.fullmatch(v) for v in attrs.values()),
                 "Invalid classification attributes")
@@ -112,16 +133,18 @@ class Policy:
             require(not missing, "Supply " + ", ".join(missing) + " to evaluate " + rule["id"])
             result = dict(rule=rule["id"], policy_digest=self.digest, capability=capability)
             if "executor" in rule:
-                require(override is None, "Parent-only rule")
+                require(override is None and effort is None, "Parent-only rule")
                 return dict(result, executor="parent")
             profile = rule["profile"]
             if override is not None:
                 require(isinstance(override, str) and override in self.profiles and isinstance(reason, str)
                         and reason.strip(), "An explicit override needs a known profile and reason")
                 profile = override
-            return dict(result, executor="delegate", profile=profile, **self.profiles[profile],
+            chosen_size = size or rule.get("default_size", "standard")
+            return dict(result, executor="delegate", profile=profile, size=chosen_size,
+                        **selection(self.profiles[profile], chosen_size, effort),
                         access=rule.get("access", "write"), review_capability=rule.get("review_capability"),
-                        on_rate_limit="report_to_parent" if override else rule.get("on_rate_limit", self.fallback))
+                        on_rate_limit="report_to_parent" if override or effort else rule.get("on_rate_limit", self.fallback))
         raise ValueError("No enabled rule matches this capability and attributes")
 
 
@@ -129,7 +152,7 @@ def main():
     parser = argparse.ArgumentParser(prog="agentrun routing")
     parser.add_argument("command", choices=("check", "explain"))
     parser.add_argument("--file", type=Path, default=HOST_FILE)
-    for key in ("capability", "size", "language"):
+    for key in ("capability", "size", "language", "effort"):
         parser.add_argument("--" + key)
     args = parser.parse_args()
     try:
@@ -137,7 +160,7 @@ def main():
         result = {"enabled": policy.enabled, "policy_digest": policy.digest, "models": "unverified"}
         if args.command == "explain":
             require(args.capability, "Supply --capability")
-            result.update(policy.resolve(args.capability, args.size, args.language))
+            result.update(policy.resolve(args.capability, args.size, args.language, effort=args.effort))
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (ValueError, OSError) as error:
         parser.error(str(error))

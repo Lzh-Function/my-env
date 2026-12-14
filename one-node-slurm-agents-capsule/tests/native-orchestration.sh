@@ -2,9 +2,9 @@
 # Opt-in Linux smoke. Only the temporary home, workspace and run storage are writable.
 set -euo pipefail
 provider='^(codex|claude|antigravity)$'
-if [[ ${1:-} != --live ]] || ! [[ ($# == 2 && $2 =~ ^(matrix|compare)$) ||
+if [[ ${1:-} != --live ]] || ! [[ ($# == 2 && $2 =~ ^(matrix|compare|parallel)$) ||
         ($# == 4 && $2 == matrix && $3 =~ $provider && $4 =~ $provider) ]]; then
-    echo "Usage: $0 --live matrix [PARENT CHILD] | --live compare (uses logins and real model quota)" >&2
+    echo "Usage: $0 --live matrix [PARENT CHILD] | --live compare | --live parallel (uses logins and real model quota)" >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."
@@ -79,6 +79,8 @@ elif [[ $2 == matrix ]]; then
     for parent in codex claude antigravity; do
         run_case orchestrator "$parent" matrix
     done
+elif [[ $2 == parallel ]]; then
+    run_case orchestrator codex parallel
 else
     run_case worker codex compare
     run_case orchestrator codex compare

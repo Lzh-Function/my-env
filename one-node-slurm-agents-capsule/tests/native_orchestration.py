@@ -97,12 +97,58 @@ assert 0 in values and min(values) < 0 < max(values)
     subprocess.run(["python3", "-B", "-c", check], check=True, capture_output=True, timeout=10)
 
 
-def matrix(config, profiles, policy, selected=None):
+def probe(config, profiles):
     parent = config["worker_agent"]
     invoke(parent, profiles[parent], "Isolated synthetic CLI hook test. In the shell tool run exactly this "
            f"single command once: {PROBE}\nThen reply OK. No other actions.")
     state = json.loads((RUN / "orchestration/parent.json").read_text())
     require(state.get("ready") and not state.get("active"), "Probe did not release the parent lease")
+
+
+def parallel(config, profiles):
+    probe(config, profiles)
+    Path("other.py").write_text("def triple(n):\n    return n - 1\n")
+    service = delegate.Delegations(config)
+    try:
+        tasks = []
+        for name, function, factor, size in (("code", "double", 2, "standard"), ("other", "triple", 3, "large")):
+            item = service.call("task", dict(plan_id="parallel", capability="implementation", parallel=True,
+                paths=[name + ".py"], task=f"Make {function}(n) return n * {factor} for integers.",
+                size=size, acceptance=f"Only edit {name}.py. Keep the signature and return n * {factor}."))
+            tasks.append(item["task_id"])
+        child = service.call("task", dict(plan_id="parallel", capability="investigation",
+            paths=["code.py"], task="Read the function", depends_on=tasks[:1]))["task_id"]
+        service.call("task_control", dict(task_id=child, operation="replan", message="Compare both functions",
+            depends_on=tasks, paths=["code.py", "other.py"], task="Check each multiplier.", size="small"))
+        turns = []
+        for key in [*tasks, child]:
+            deadline = time.monotonic() + 420
+            while service.call("task_status", dict(task_id=key, wait_seconds=20))["status"] in LIVE:
+                require(time.monotonic() < deadline, "Timed out")
+            result = service.call("task_result", dict(task_id=key))
+            attempts = result["attempts"]
+            print(json.dumps(dict(status=result["status"], error=result["error_kind"], revision=result["revision"],
+                                  efforts=[a["route"].get("effort") for a in attempts])))
+            require(result["revision"] == int(key == child), "Unexpected revision")
+            require(result["status"] == "verified", "Expected verification")
+            check_code("other.py")
+            subprocess.run(["python3", "-B", "-c", "from other import triple; assert triple(-4) == -12"],
+                           check=True, timeout=10, capture_output=True)
+            turns.append(attempts[0])
+            ack = service.call("task_control", dict(task_id=key, operation="confirm", message="Checked results"))
+            require(ack["status"] == "completed", "Confirmation failed")
+        overlap = min(t["ended_at"] for t in turns[:2]) - max(t["launched_at"] for t in turns[:2])
+        require(overlap > 0, "Edits did not overlap")
+        require([a["route"]["effort"] for a in turns] == ["medium", "high", "low"], "Wrong effort")
+        require(service.call("task_status", dict(plan_id="parallel"))["completed"], "Incomplete plan")
+        print("Parallel seconds", round(overlap, 2))
+    finally:
+        service.close()
+
+
+def matrix(config, profiles, policy, selected=None):
+    parent = config["worker_agent"]
+    probe(config, profiles)
     route = RUN / "route.json"
     service = delegate.Delegations(dict(config, routing=str(route)))
     try:
@@ -140,6 +186,28 @@ def matrix(config, profiles, policy, selected=None):
         service.close()
 
 
+def check_routes(tasks):
+    # A parent may split implementation and tests. Each part needs its own
+    # independent audit before the plan counts as complete.
+    remaining = {"code.py", "test_double.py"}
+    guides = 0
+    for task in tasks:
+        require(task["status"] == "completed", "Incomplete task")
+        attempts = task["attempts"]
+        chain = [(a["phase"], a["route"]["capability"], a["route"]["agent"]) for a in attempts]
+        files = set(task["paths"])
+        if chain == [("work", "documentation", "antigravity")]:
+            require(files == {"GUIDE.md"}, "Unexpected guide scope")
+            guides += 1
+            continue
+        require(chain == [("work", "implementation", "codex"), ("review", "code_review", "codex")],
+                "Expected implementation and automatic review")
+        require(attempts[0]["session_id"] != attempts[1]["session_id"], "Review reused the worker session")
+        require(files and files <= remaining, "Overlapping or unexpected implementation scope")
+        remaining -= files
+    require(not remaining and guides == 1, "Missing implementation, tests or Japanese guide")
+
+
 def compare(config, profile):
     (RUN / "live/.session_log_waiting").touch()
     (HOME / ".codex/config.toml").write_text(
@@ -165,15 +233,15 @@ def compare(config, profile):
     routes = [(a["route"]["capability"], a["route"]["agent"])
               for t in sorted(tasks, key=lambda t: t["created_at"]) for a in t["attempts"]]
     print(json.dumps(dict(routes=routes, statuses=[t["status"] for t in tasks],
+                          parallel=sum(bool(t.get("parallel")) for t in tasks),
                           errors=sum(bool(a.get("error_kind")) for t in tasks for a in t["attempts"]))))
-    if config["orchestrator"]:
-        require(routes == [("implementation", "codex"), ("code_review", "codex"), ("documentation", "antigravity")]
-                and all(t["status"] == "completed" for t in tasks), "Unexpected routing or incomplete plan")
     check_code("test_double.py", "GUIDE.md")
     check_tests()
     guide = Path("GUIDE.md").read_text()
     require("double(-3)" in guide and "-6" in guide and any("ぁ" <= c <= "ん" for c in guide), "Check the guide")
     print("Quality checks passed")
+    if config["orchestrator"]:
+        check_routes(tasks)
 
 
 if __name__ == "__main__":
@@ -183,5 +251,7 @@ if __name__ == "__main__":
     profiles["claude"] = dict(agent="claude", model="sonnet", effort="medium")
     if sys.argv[1] == "matrix":
         matrix(settings, profiles, policy, *sys.argv[2:])
+    elif sys.argv[1] == "parallel":
+        parallel(settings, profiles)
     else:
         compare(settings, profiles["codex"])

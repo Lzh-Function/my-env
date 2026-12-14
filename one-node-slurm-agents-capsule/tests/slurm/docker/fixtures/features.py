@@ -53,6 +53,34 @@ def check_orchestrator(agent, hooks):
         assert item["attempts"][0]["report"]["summary"] == peer + " read code.py"
         call("task-control", key, "confirm", "--message", "Checked code.py")
     assert call("task-status", "--plan-id", "matrix")["completed"]
+    if agent == "codex":
+        keys = []
+        for name in ("one.txt", "two.txt"):
+            Path("/workspace", name).write_text("draft\n")
+            item = call("task", "--capability", "documentation", "--language", "ja", "--task", "Finish draft",
+                        "--path", name, "--parallel", "--plan-id", "edits")
+            keys.append(item["task_id"])
+        follow = call("task", "--capability", "investigation", "--task", "Read code.py", "--path", "code.py",
+                      "--plan-id", "edits", "--depends-on", keys[0])
+        changed = call("task-control", follow["task_id"], "replan", "--message", "Wait for both files", "--size", "small",
+                       "--depends-on", keys[0], "--depends-on", keys[1])
+        assert changed["revision"] == 1 and changed["resolved_profile"]["effort"] == "low"
+
+        def verify(key):
+            for _ in range(3):
+                result = call("task-status", key, "--wait-seconds", "20")
+                if result["status"] == "verified":
+                    return
+            raise AssertionError(result)
+
+        for key in keys:
+            verify(key)
+        assert all(Path("/workspace", name).read_text() == "完成\n" for name in ("one.txt", "two.txt"))
+        for key in keys:
+            call("task-control", key, "confirm", "--message", "Checked")
+        verify(follow["task_id"])
+        call("task-control", follow["task_id"], "confirm", "--message", "Checked")
+        assert call("task-status", "--plan-id", "edits")["completed"]
 
 
 def check_features(agent, options):

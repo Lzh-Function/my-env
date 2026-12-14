@@ -1,22 +1,30 @@
 {
   "version": 1,
-  "enabled": false,
+  "enabled": true,
   "classification": {
-    "implementation": "コードやテストの追加・修正。表記のみの局所修正は small、挙動が変わるものや複数ファイルに及ぶ変更は standard とする。",
+    "implementation": "表記のみの局所修正は small、通常の実装は standard、設計変更・並行処理・データ移行・再発不具合など難しい作業は large。独立したテキスト修正は対象を分けて parallel=true でまとめて依頼する。",
     "code_review": "実装とは別の会話で行う独立したコード監査。",
-    "documentation": "説明書や手順書の作成・更新。language は成果物の言語。日本語は ja。",
+    "documentation": "日本語は language=ja。用語修正は small、通常の説明書は standard、複数仕様の整合が必要な手順書は large。",
     "conversation": "相談、要件の確認、方針の決定。",
-    "investigation": "コードを変更せず根拠を調べる。異なる観点は別タスクにする。"
+    "investigation": "コードを変更せず根拠を調べる。単純な確認は small、通常の調査は standard、複雑な原因分析や矛盾の解消は large。"
   },
   "profiles": {
     "primary": {
       "agent": "codex",
       "model": "gpt-6.3-astra",
-      "effort": "medium"
+      "effort": "medium",
+      "by_size": {
+        "small": {"effort": "low"},
+        "large": {"effort": "high"}
+      }
     },
     "writer": {
       "agent": "antigravity",
-      "model": "gemini-4-neon-medium"
+      "model": "gemini-4-neon-medium",
+      "by_size": {
+        "small": {"model": "gemini-4-neon-low"},
+        "large": {"model": "gemini-4-neon-high"}
+      }
     }
   },
   "rules": [
@@ -48,6 +56,7 @@
     },
     {
       "id": "review",
+      "default_size": "large",
       "enabled": true,
       "when": {
         "capability": "code_review"
@@ -80,6 +89,7 @@
   },
   "execution": {
     "max_active_tasks": 3,
+    "max_replans": 3,
     "max_review_rounds": 2,
     "max_retries": 1,
     "timeout_seconds": 1800

@@ -255,6 +255,15 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
     raw = sys.stdin.read()
     if AGENT == "agy":  # one stream-json user event carries the prompt
         raw = json.loads(raw.splitlines()[0])["message"]["content"]
+    if raw.startswith("Propose scoped text edits."):
+        files = json.loads(Path("manifest.json").read_text())["hashes"]
+        name, = files
+        assert name in ("one.txt", "two.txt")
+        assert Path("source", name).read_text() == "draft\n"
+        assert not Path("source/code.py").exists()
+        emit_result(str(uuid.uuid4()), dict(status="done", summary="updated", questions=[],
+                                           edits=[dict(path=name, old="draft", new="完成")]))
+        raise SystemExit(0)
     if raw.startswith("Read-only investigation."):
         assert Path("source/code.py").read_text() == "value = 1\n"
         assert not Path("source/workspace-write.txt").exists()

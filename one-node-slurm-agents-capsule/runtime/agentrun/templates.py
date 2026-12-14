@@ -22,7 +22,7 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MODES = ("assist", "experiment", "campaign")
 # テンプレートに入れてよい起動オプション。値を取るものと取らないもの。
 VALUE_OPTIONS = {"--repo", "--goal", "--gpus", "--mem", "--cpus", "--time", "--partition", "--bind",
-                 "--secrets-file"}
+                 "--secrets-file", "--role"}
 # Options of the removed review modes; templates saved before keep them but they are dropped on load.
 REMOVED_OPTIONS = {"--reviewers", "--target-diff", "--target-report", "--agents"}
 FLAG_OPTIONS = {"--allow-fuse", "--no-allow-fuse", "--no-secrets", "--gh-broker", "--no-gh-broker"}
@@ -43,6 +43,8 @@ def check_args(args):
     while index < len(args):
         option = args[index]
         if option in VALUE_OPTIONS and index + 1 < len(args):
+            if option == "--role" and args[index + 1] not in ("worker", "orchestrator"):
+                raise ValueError("起動時の role が不正です")
             index += 2
         elif option in FLAG_OPTIONS:
             index += 1
@@ -122,6 +124,8 @@ def summary(name, data):
     args = data["args"]
     binds = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--bind"]
     parts = [name, data["mode"], data["agent"], "repo=" + (option(args, "--repo") or "-")]
+    if option(args, "--role") == "orchestrator":
+        parts.append("Orchestrator")
     parts.append(f"bind={len(binds)}件")
     return "  ".join(sessions.safe_text(part) for part in parts)
 

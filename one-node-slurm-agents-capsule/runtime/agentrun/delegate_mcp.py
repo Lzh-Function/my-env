@@ -30,10 +30,12 @@ def delegate_policy() -> dict:
 @mcp.tool()
 def delegate_task(task: str, capability: str, paths: list[str] | None = None, acceptance: str | None = None,
                   plan_id: str | None = None, depends_on: list[str] | None = None, required: bool = True,
-                  size: str = "standard", language: str | None = None, request_id: str | None = None,
-                  override: str | None = None, reason: str | None = None, policy_digest: str | None = None) -> dict:
-    """Orchestrator only. Queue live work or bounded reading of exact relative files. Reuse a stable request_id
-    for retransmission. Dependencies must be confirmed tasks in this plan before work can start."""
+                  size: str | None = None, language: str | None = None, request_id: str | None = None,
+                  override: str | None = None, reason: str | None = None, policy_digest: str | None = None,
+                  parallel: bool = False, effort: str | None = None) -> dict:
+    """Queue a task. Classify size as small, standard or large to select effort automatically.
+    Use parallel=True for independent bounded text edits on exact paths, without shell access.
+    Reuse request_id on retransmission. Dependencies need parent confirmation."""
     return client.call("task", present({}, **locals()))
 
 
@@ -51,8 +53,12 @@ def delegate_task_result(task_id: str) -> dict:
 
 @mcp.tool()
 def delegate_task_control(task_id: str, operation: str, message: str | None = None, request_id: str | None = None,
-                          paths: list[str] | None = None) -> dict:
-    """Cancel, reply, retry, scope (exact paths), repair, recheck or confirm. Supply acceptance evidence as message when confirming."""
+                          paths: list[str] | None = None, task: str | None = None, depends_on: list[str] | None = None,
+                          override: str | None = None, size: str | None = None, effort: str | None = None,
+                          parallel: bool | None = None, policy_digest: str | None = None) -> dict:
+    """Cancel, reply, retry, scope, repair, recheck, replan or confirm. Confirm with evidence.
+    Replan pending work or reviewed findings with a reason in message, optional profile override,
+    size and complete replacement dependencies. Keep the scope and assignment after review."""
     return client.call("task_control", present({}, **locals()))
 
 

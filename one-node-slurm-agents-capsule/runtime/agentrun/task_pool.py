@@ -2,6 +2,20 @@
 from collections import deque
 import threading
 import time
+import unicodedata
+
+
+def overlaps(first, second):
+    """Treat aliases on case-insensitive filesystems and file/directory prefixes as conflicts."""
+    def keys(paths):
+        return [unicodedata.normalize("NFC", p.casefold()) + "/" for p in paths]
+    a, b = keys(first), keys(second)
+    return any(x.startswith(y) or y.startswith(x) for x in a for y in b)
+
+
+def conflicts(a, b):
+    # Editors may consume the same prerequisite, but cannot change each other's inputs.
+    return (overlaps(a["scope"], b["scope"] + b["inputs"]) or overlaps(b["scope"], a["inputs"]))
 
 
 class TaskPool:
@@ -16,25 +30,38 @@ class TaskPool:
         self.closed = False
         self.quarantine = False
 
-    def submit(self, key, route, limit, run, finish):
+    def submit(self, key, route, limit, run, finish, *, scope=(), inputs=()):
         with self.lock:
             if self.closed or key in self.active or any(item[0] == key for item in self.pending):
                 raise ValueError("Pool closed or task already scheduled")
-            self.pending.append((key, route, limit, run, finish))
+            self.pending.append((key, dict(route, scope=tuple(scope), inputs=tuple(inputs)), limit, run, finish))
             self.pump()
 
     def pump(self):
         if self.closed or self.quarantine:
             return
+        waiting_scopes = []
         for item in list(self.pending):
             key, route, limit, run, finish = item
             current = [entry[0] for entry in self.active.values()]
-            if len(current) >= limit or any(r["access"] == "write" for r in current):
+            if len(current) >= limit:
                 break
-            if route["access"] == "write" and current:
-                break
-            if any(r["agent"] == route["agent"] for r in current):
-                continue
+            scope = route["scope"]
+            if scope:
+                # Only the restricted text editors can share a writer lease. An
+                # earlier queued editor still reserves its place on those paths.
+                if any(not r["scope"] for r in current):
+                    break
+                if any(conflicts(route, other) for other in waiting_scopes + current):
+                    waiting_scopes.append(route)
+                    continue
+            else:
+                if waiting_scopes or any(r["access"] == "write" for r in current):
+                    break
+                if route["access"] == "write" and current:
+                    break
+                if any(r["agent"] == route["agent"] for r in current):
+                    continue
             stop = threading.Event()
             job = threading.Thread(target=self._work, args=(key, run, finish, stop), daemon=True, name=key)
             self.pending.remove(item)

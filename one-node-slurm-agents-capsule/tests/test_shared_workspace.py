@@ -35,6 +35,40 @@ class Evidence(unittest.TestCase):
             with self.subTest(paths=paths), self.assertRaises(ValueError):
                 evidence(self.repo, paths)
 
+    def test_scoped_publication_preserves_permissions_and_rejects_stale_or_ambiguous_edits(self):
+        import threading
+        import scoped_edits
+        from agent_cli import ProviderError
+        target = self.repo / "target"
+        target.chmod(0o751)
+        paths = ["target", "next"]
+        before, files = evidence(self.repo, paths)
+        modes = scoped_edits.file_modes(self.repo, paths)
+        for old in ("missing", "", "i"):
+            with self.assertRaises(ValueError):
+                scoped_edits.prepare(paths, files, [dict(path="target", old=old, new="after")])
+        changes = scoped_edits.prepare(paths, files, [dict(path="target", old="original", new="after"),
+                                                      dict(path="next", old="", new="another")])
+        stop = threading.Event()
+        args = (self.repo, before, modes, changes, stop, lambda **kw: None)
+        target.write_text("external")
+        with self.assertRaises(ProviderError):
+            scoped_edits.publish(*args)
+        self.assertFalse((self.repo / "next").exists())
+        self.assertEqual(target.read_text(), "external")
+        target.write_text("original")
+        stop.set()
+        with self.assertRaises(InterruptedError):
+            scoped_edits.publish(*args)
+        stop.clear()
+        scoped_edits.publish(*args)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(target.read_text(), "after")
+        self.assertEqual((self.repo / "next").read_text(), "another")
+        (self.repo / "link").hardlink_to(target)
+        with self.assertRaises(ValueError):
+            scoped_edits.file_modes(self.repo, ["link"])
+
 
 class Lease(unittest.TestCase):
     def test_hooks_exclude_children_and_keep_control_available(self):

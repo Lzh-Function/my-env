@@ -350,10 +350,12 @@ class WizardToolTests(unittest.TestCase):
     def test_dry_run_previews_without_creating_a_run(self):
         # tools → dry-run → assist / claude / interactive → where: a job of its own → repo and resources
         # as is → no binds, no FUSE, no goal → no template → run the dry-run → stop.
-        answers = ["2", "6", "1", "1", "1", "", "", "", "", "", "", "", "n", "n", "n", "", "", "y", "", "3"]
+        answers = ["2", "6", "1", "1", "1", "y", "", "", "", "", "", "", "", "n", "n", "n", "", "", "y", "", "3"]
         output = self.wizard(answers)
         self.assertIn("実行モードを選んでください（dry-run：起動せずに確認します）", output)
         self.assertNotIn("resume（保存した会話を再開する）", output)
+        self.assertIn("Orchestrator モードを使いますか？", output)
+        self.assertIn("role: orchestrator", output)
         self.assertIn("host_run_directory:", output)
         self.assertIn("dry-run だけで終了しました。起動はしていません。", output)
         runs = self.root / ".agent-runs"

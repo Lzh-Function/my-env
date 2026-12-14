@@ -26,6 +26,21 @@ class Routing(unittest.TestCase):
         self.path.write_text(json.dumps(self.data))
         return Policy(self.path)
 
+    def test_shipped_policy_tunes_effort_without_changing_the_parent(self):
+        policy = Policy(HOST_FILE)
+        self.assertTrue(policy.enabled)
+        for size, effort in (("small", "low"), ("standard", "medium"), ("large", "high")):
+            self.assertEqual(policy.resolve("investigation", size)["effort"], effort)
+            doc = policy.resolve("documentation", size, "ja")
+            self.assertEqual(doc["model"], "gemini-4-neon-" + effort)
+            self.assertNotIn("effort", doc)
+        self.assertEqual(policy.resolve("implementation", "small")["executor"], "parent")
+        self.assertEqual(policy.resolve("implementation", "large")["effort"], "high")
+        self.assertEqual(policy.resolve("implementation", "large", effort="low")["effort"], "low")
+        self.assertEqual(policy.resolve("code_review")["effort"], "high")
+        with self.assertRaises(ValueError):
+            policy.resolve("documentation", "large", "ja", effort="low")
+
     def test_hot_reload(self):
         p = self.read()
         self.assertEqual(p.resolve("implementation", "small")["executor"], "parent")

@@ -41,38 +41,9 @@ agentrun assist --agent antigravity --role orchestrator
 
 The role is per run and persisted for resume. A normal worker remains the default unless the user opts in. Changing parent means launching a new parent session; provider-native conversation IDs are not transferable. A later handoff can transfer a compact user-approved summary and task records; never start two coordinators for one task graph. Reviewer/delegate/overseer/group-chat roles cannot recursively orchestrate.
 
-Use one structured policy (proposed common/skills/delegate/routing.json, JSON to avoid a new dependency on the Python runtime). A root-level editor entry can link to it. The existing DELEGATION.md remains legacy until explicit migration; no two simultaneously active authorities. A generated Markdown view may be provided, but cannot be independently editable. No hard-coded model names in the execution code. The configuration is validated and resolved at dispatch; the exact revision and effective profile are recorded. Running tasks do not change models upon edits. Invalid/unreadable policy disables automatic dispatch and reports an actionable reason, not a silent substitution.
+The shipped [policy](../common/skills/delegate/routing.json) is live in orchestrator sessions. Selecting the role on the CLI or in the wizard opts in. The top-level `enabled` switch lets the operator suspend dispatch. Worker sessions keep their existing `DELEGATION.md` policy. The [operator guide](manual/orchestration.md) describes the current defaults.
 
-Example (illustrative, not valid until the actual CLI model IDs are filled in and enabled):
-
-```json
-{
-  "version": 1,
-  "enabled": false,
-  "profiles": {
-    "engineer": {"agent": "codex", "model": "<Astra CLI ID>"},
-    "reviewer": {"agent": "codex", "model": "<Astra CLI ID>"},
-    "japanese_writer": {"agent": "antigravity", "model": "<Neon CLI ID>"}
-  },
-  "routes": {
-    "implementation": {"profile": "engineer", "review": "reviewer"},
-    "debugging": {"profile": "engineer"},
-    "code_review": {"profile": "reviewer"},
-    "japanese_documentation": {"profile": "japanese_writer"},
-    "conversation": {"executor": "parent"},
-    "trivial": {"executor": "parent"}
-  },
-  "execution": {
-    "workspace": "shared",
-    "max_active_tasks": 3,
-    "max_writers": 1,
-    "max_review_rounds": 2
-  },
-  "fallback": {"unavailable": "report_to_parent"}
-}
-```
-
-The names above describe current user preference, not benchmark claims. Validate exact IDs and supported effort against agent-delegate agents --refresh and agent-review models. No default to an unverified model. An explicit user instruction wins over routing within the project's access and safety boundaries. Profile selection must work even when the parent and delegate have the same provider. Externally hosted model access requires the project owner's authorization; allow disabling delegation or restricting providers per project. Use existing supported authentication interfaces and respect provider terms.
+The parent classifies each task by size. The runtime resolves a profile and its optional `by_size` entry at admission. A rule can supply a default size, including large for an automatic review. Codex and Claude use a reasoning effort and agy uses an effort-specific model ID. A queued job keeps its selection until explicitly replanned. The CLI catalog is checked before launch.
 
 The parent classifies the work semantically, splits mixed requests, and chooses a capability. The resolver maps capability to a provider/model; it does not classify natural-language requests using brittle keywords. A cheap read-only explanation, trivial edit, or decision requiring the user's intent can stay with the parent. Substantial implementation, debugging, review, and document production follow policy without another confirmation solely to delegate. A direct-execution override requires an explicit reason in the task record. Use the same orchestrate skill on all three providers.
 
@@ -85,14 +56,14 @@ The parent classifies the work semantically, splits mixed requests, and chooses 
 | Whole-tree fingerprint | yes | yes | no |
 | Periodic full patch generation | existing | existing | no |
 | Apply patch | yes | no | no |
-| Concurrent writers | separate copies | existing single writer refusal | cooperative single writer, queued |
+| Concurrent writers | separate copies | existing single writer refusal | disjoint scoped editors or one exclusive writer |
 | Automatic rollback | not guaranteed | not guaranteed | not supported |
 
 Shared work directly edits /workspace. It uses the existing .venv, datasets and build artifacts without copying them or assuming they are disposable. No git add/commit/reset/rebase/clean performed by the delegate. Preserve user modifications and ignored files. Project rules are loaded directly from safe, bounded instruction paths, not by taking a tree snapshot. No replacement of the legacy in_place semantics.
 
 ### 4.1 Scheduler and lease
 
-Start with one writer across the workspace, including the parent. Do not build path-disjoint parallel writes until measurements justify it: separate files may share imports, generated files, caches, build systems, tests and lockfiles. A writer owns its lease for the actual active task turn, including its subprocesses, not for its entire conversation. Read-only review needs a stable workspace and obtains a read lease that excludes writers. Independent read-only work can overlap when it has no mutating side effects; commands that create cache/build files are writers or use dedicated scratch.
+A direct writer, including a parent shell command, holds the workspace exclusively. Independent text editors run in fresh read-only provider sessions on declared inputs. The pool reserves disjoint paths, including prerequisite paths, until cleanup. A queued overlapping edit keeps its place. Reviews, direct writers and parent commands cannot join an editing batch. Separate task homes and synchronized credential refresh allow multiple scoped edits on the same provider. The runtime validates exact replacements, checks file evidence again and publishes only to the reserved paths. No shell, generated files or project-wide build can run through that edit interface. The parent runs integration tests after the batch.
 
 Keep lease acquisition in the service, not in natural-language instructions. Queue requests that conflict, with bounded fairness; do not hold global service lock across provider calls or a long wait. Acquire all required resources in a fixed order (workspace, provider capacity, review capacity) or reserve atomically; release on completion/cancel and verified process exit. Parent tool hooks must coordinate writes and shell commands; treat opaque commands conservatively and release on post-tool/verified end. Do not block the parent from ordinary conversation or reading status. Avoid holding a parent lease while waiting for a delegated task. Protect against queued task starvation and self-deadlock.
 
@@ -106,22 +77,21 @@ An external mutation, failed guard, interrupted write, or ambiguous evidence tra
 
 ## 5. Agent-facing façade
 
-Proposed MCP/CLI contract (names illustrative):
+Primary MCP calls
 
 ```text
-delegate_task(task, capability, paths?, depends_on?, acceptance?, request_id?)
+delegate_task(task, capability, paths?, depends_on?, acceptance?, request_id?, size?, parallel?, effort?)
   -> {task_id, status, resolved_profile, next_action}
-delegate_status(task_id?)
-delegate_result(task_id)
-delegate_reply(task_id, message, request_id?)
-delegate_cancel(task_id)
+delegate_task_status(task_id?, plan_id?, wait_seconds?)
+delegate_task_result(task_id)
+delegate_task_control(task_id, operation, message?, request_id?, ...)
 ```
 
 The default invocation is task + capability. The runtime resolves route, mode, provider, model, effort, reviewer and defaults, creates stable IDs, and records the policy revision. Reuse existing request_id machinery; if the client omits an id, create one server-side and return it. Do not promise deduplication across lost responses without a stable client request key; include one for retryable transport calls. A repeated request key with a different payload is rejected. Maintain legacy delegate_start and CLI flags; do not break existing callers.
 
 Small structured results include a status, error kind when appropriate, next_action, and a concise report path. Do not feed full logs into the parent context by default. No repetitive polling: interactive completion/needs_input/failure notifications via inbox; batch uses bounded wait. Rate limits may be deferred according to retry_after and a configured retry budget; auth failures need user action; invalid input should state the field and allowed values; normal busy is queued. Never silently change providers, disable guard, or degrade mandatory review. Do not return successful completion merely because a child CLI exited zero.
 
-The façade may initially translate a small task graph into existing delegate calls. Avoid a new generic workflow engine until the basic shared execution is proven.
+The parent can revise a waiting task with `task_control replan` before releasing the last prerequisite. A revision retains the task ID, dependents, required status and acceptance criteria. Cycles and cross-plan edges are refused. For reviewed findings the parent can assign a different implementer or add evidence-gathering steps while preserving the original files, baseline and audit budget. Each revision is recorded, and the plan can be inspected through the same CLI and MCP transports.
 
 ## 6. Review and integration
 
@@ -161,6 +131,6 @@ Integrate with #2 (observation/dashboard) by emitting events; use #3 (Harness La
 
 ## 10. Non-goals and rollout
 
-No distributed multi-host scheduler, arbitrary generated workflow code, hostile-code isolation, guaranteed exact attribution of every write, or automatic rollback in the initial scope. Shared is opt-in at the orchestrator-role level; no changes to current user settings on merge of this RFC. Keep legacy modes usable. First implementation should be small, testable and incremental. The design chooses a single cooperative writer and structured JSON as defaults for simplicity, not because the user explicitly required either. Revisit after benchmark evidence.
+Distributed scheduling, arbitrary generated workflow code, hostile-code isolation, guaranteed attribution of every write and automatic rollback remain outside this scope. Direct edits remain exclusive. Scoped parallel edits use structured proposals on bounded file inputs.
 
-This RFC records the design goals and acceptance criteria. See the [orchestration manual](manual/orchestration.md) for the current CLI, configuration and limits. Automatic delegation is disabled by default in [ROUTING.json](../../ROUTING.json). Live provider behavior and cross-run locking on the target cluster still need validation.
+See the [orchestration manual](manual/orchestration.md) for the current CLI, configuration and limits. Worker is the default role. Opting into the orchestrator role enables automatic dispatch with the shipped [ROUTING.json](../../ROUTING.json). Live provider behavior and cross-run locking on the target cluster still need validation.

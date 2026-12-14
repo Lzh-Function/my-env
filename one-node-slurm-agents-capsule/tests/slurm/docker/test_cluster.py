@@ -606,14 +606,16 @@ class ClusterTests(unittest.TestCase):
                 self.ended(resumed)
 
     def test_orchestrator_matrix(self):
-        # Only the isolated Compose volume receives a live policy. No real CLI or account.
+        # Use the shipped opt-in policy with offline fixture catalogs. No real CLI or account.
         path = CAPSULE / "common/skills/delegate/routing.json"
         original = path.read_bytes()
         self.addCleanup(path.write_bytes, original)
         policy = json.loads(original)
-        policy["enabled"] = True
+        self.assertTrue(policy["enabled"])
         for agent in AGENTS:
             policy["profiles"][agent] = dict(agent=agent, model="fixture-review-model")
+        for profile in ("primary", "writer"):
+            policy["profiles"][profile]["model"] = "fixture-review-model"
         path.write_text(json.dumps(policy))
         for agent in AGENTS:
             with self.subTest(agent=agent):
@@ -625,7 +627,8 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(session.finish(), 0, session.output)
                 self.ended(session)
                 events = (run / "orchestration/events.jsonl").read_text().splitlines()
-                self.assertEqual(sum(json.loads(line)["status"] == "completed" for line in events), 3)
+                self.assertEqual(sum(json.loads(line)["status"] == "completed" for line in events),
+                                 6 if agent == "codex" else 3)
                 self.assertFalse(list(run.glob("delegations/*/work")))
 
     def test_cancel_live_job_and_reject_concurrent_run(self):
@@ -1088,7 +1091,7 @@ class ClusterTests(unittest.TestCase):
         )
         # mode 4 = resume, run 1, preview, where = a job of its own (Enter), mem, cpus, time, no binds,
         # name (as it is), launch
-        replies = ["4", "1", "y", "", "", "", "", "n", "", "y"]
+        replies = ["4", "1", "y", "n", "", "", "", "", "n", "", "y"]
         prompts = re.compile(
             "番号を入力 \\(Enter=1, :back=戻る, :cancel=キャンセル\\) |(?:\x1b\\[\\?2004h)?> |\\(:back=戻る, :cancel=キャンセル\\): ".encode()
         )

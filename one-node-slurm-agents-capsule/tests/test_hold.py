@@ -453,7 +453,7 @@ class HoldWizardTests(HoldBase):
     def test_a_hold_job_is_the_default_place(self):
         self.hold_job()
         # mode, agent, interactive, where=Enter (the hold job), repo, binds, fuse, secrets, goal, save, name, launch
-        rc, output = self.wizard(["1", "1", "1", "", str(self.second), "n", "n", "n", "", "", "", "y"])
+        rc, output = self.wizard(["1", "1", "1", "n", "", str(self.second), "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn(f"確保ジョブに載せる: job {HOLD}", output)
         line = next(l for l in output.replace("\r", "").splitlines() if l.startswith("PREPARE_ARGS="))
@@ -463,7 +463,7 @@ class HoldWizardTests(HoldBase):
     def test_a_new_hold_job_is_made_at_launch(self):
         # mode, agent, interactive, where=new hold job, partition (default), time (partition limit),
         # repo, binds, fuse, secrets, goal, save, name, launch
-        rc, output = self.wizard(["1", "1", "1", "2", "", "", str(self.second), "n", "n", "n", "", "", "", "y"])
+        rc, output = self.wizard(["1", "1", "1", "n", "2", "", "", str(self.second), "n", "n", "n", "", "", "", "y"])
         self.assertEqual(rc, 0, output)
         self.assertIn("partition gpu のノード node01 を確保します: CPU 64 / メモリ 512000MB（全部）/ GPU 4", output)
         self.assertIn("agentrun hold start --partition gpu", output)

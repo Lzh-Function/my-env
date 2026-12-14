@@ -5,12 +5,13 @@
 ## 有効化と設定変更
 
 1. 作業内容やファイルを各プロバイダに送ってよいプロジェクトで、利用枠と認証を確認します。通常の対話セッション内の `agent-delegate agents --refresh` で利用可能なモデルと effort を確認できます。
-2. リポジトリ直下の [ROUTING.json](../../../ROUTING.json) を編集します。リンク先は [common/skills/delegate/routing.json](../../common/skills/delegate/routing.json) です。ファイルを置き換えるエディタではリンク先を開いてください。初期値は実装・監査が `gpt-6.3-astra` の `medium`、日本語文書が `gemini-4-neon-medium` です。利用できる ID を確認して最上位の `enabled` を `true` にします。Antigravity は effort を含むモデル ID を選びます。鍵は書き込まないでください。
-3. ホストで設定を確認し、目的のプロジェクトで起動します。親の指定は `claude`、`codex`、`antigravity` から選べます。
+2. [wizard](wizard.md) の対話 assist で「Orchestrator モードを使いますか？」に「はい」と答えるか、起動時に `--role orchestrator` を付けます。初期設定ではこれだけで有効です。親は `claude`、`codex`、`antigravity` から選べます。
+3. 必要に応じてホストで [ROUTING.json](../../../ROUTING.json) を編集します。ファイルを置き換えるエディタでは[リンク先](../../common/skills/delegate/routing.json)を開いてください。認証情報は書き込まないでください。以下は設定の確認と起動の例です。
 
 ```sh
 agentrun routing check
 agentrun routing explain --capability implementation --size standard
+agentrun routing explain --capability implementation --size large
 agentrun routing explain --capability code_review
 agentrun routing explain --capability documentation --language ja
 agentrun assist --agent claude --role orchestrator
@@ -18,7 +19,19 @@ agentrun assist --agent claude --role orchestrator
 
 `check` と `explain` はモデルを呼びません。実際の提供状況は子の起動時に確認します。既定の設定では実装と監査は `primary`、日本語文書は `writer`、相談や軽微な修正は親です。判断基準は `classification`、担当は `profiles`、適用順は `rules` を編集します。上から最初に全条件が一致した行を採用します。監査だけ変更するときは新しい profile を作り、`review` 行だけ書き換えます。
 
-変更は新しい受付から反映されます。待機中の仕事は受付時のモデルを維持し、起動時に設定の有効性とルール・profile の存在を再確認します。監査は実装が終わった時点の設定で別の会話を開始します。利用制限時の代替は `on_rate_limit` に明示した profile だけです。書き込みを開始した可能性のある処理は自動でやり直しません。
+### effort の自動選択
+
+親が依頼の難しさと影響範囲を見て `size` を決め、ランタイムが profile の `by_size` を使って子の設定を選びます。親自身の effort は変わりません。毎回の指定は不要です。
+
+| 仕事 | small | standard | large |
+|---|---|---|---|
+| 実装 | 親が処理 | Codex Astra medium | Codex Astra high |
+| 調査 | Codex Astra low | Codex Astra medium | Codex Astra high |
+| 日本語文書 | Gemini Neon low | Gemini Neon medium | Gemini Neon high |
+
+実装の独立レビューは `review` ルールの `default_size` が large なので high です。通常の実装で size を省くと standard です。Codex と Claude は個別の `effort`（CLI では `--effort`）が優先されます。agy では effort を含むモデル ID を `by_size` または個別の profile で指定します。利用できない設定なら起動前にエラーを返します。
+
+変更は新しい受付と再計画から反映されます。待機中の仕事は受付時のモデルを維持し、起動時に設定の有効性とルール・profile の存在を再確認します。監査は実装が終わった時点の設定で別の会話を開始します。利用制限時の代替は `on_rate_limit` に明示した profile だけです。書き込みを開始した可能性のある処理は自動でやり直しません。
 
 無効化は `enabled` を `false` にします。実行中の作業は親に停止を依頼してください。再開時は役割を引き継ぎます。通常の委任や隔離コピーを使う場合は `agentrun resume RUN_ID --role worker` などで worker に戻します。worker のルールは従来の `DELEGATION.md` です。
 
@@ -34,14 +47,30 @@ agentrun assist --agent claude --role orchestrator
 | `delegate_task_status` | `agent-delegate task-status ID --wait-seconds 20` | 結果や質問が届くまで最長20秒待機 |
 | `delegate_task_result` | `agent-delegate task-result ID` | 報告、質問、監査、試行履歴 |
 | `delegate_task_control` | `agent-delegate task-control ID cancel` | 個別停止、回答、差し戻し、確認 |
+| `delegate_task_control` | `agent-delegate task-control ID replan --depends-on ID2 --size large --message '調査結果を受けて前提を追加'` | 作業計画を更新 |
 
 同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。再送には同じ `request_id` を使います。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。
 
 実装ルールに `review_capability` があるときは監査が自動で始まります。レビュアーは対象のコードとテスト内容を読み、親がテストを実行して結果を確認します。実行結果の確認だけを求められた場合は、親がコマンドと結果を確認し、機密情報を除いた要約を添えて `recheck` を使えます。
 
+## 並列実装と再計画
+
+独立したテキスト修正を親が複数のタスクに分け、`parallel=true`（CLI は `--parallel`）と対象パスを指定して、結果を待つ前にまとめて投入します。同一モデルでも別々の会話で処理し、同時実行は既定で最大3件です。例えば次の2件は、それぞれのファイルだけで修正できるときに並行して進められます。
+
+```sh
+agent-delegate task --plan-id units --capability implementation --parallel --path src/length.py --task '長さの換算式を修正'
+agent-delegate task --plan-id units --capability implementation --parallel --path src/time.py --task '時間の換算式を修正'
+```
+
+各担当には対象ファイルと必要な指示だけを渡し、シェルを使わずに置換案を返してもらいます。回答は全体で64 KiBまで、置換は128件までです。ランタイムは置換箇所が一意で、元のファイルに変更がないことを確認して反映します。新規ファイルも作れます。重なる対象や依存元のパスは順番待ちになります。ビルドや広い範囲の編集には通常の排他タスクを使います。親が統合後のテストを実行します。
+
+調査結果で前提が変わったときは、親が後続作業の開始前に新しいタスクを追加し、`replan` で依存関係・担当 profile（`override`）・作業内容・対象・難易度を更新します。`depends_on` には更新後の依存先をすべて指定します。省略すると従来の指定を維持し、空リスト（CLI は `--clear-dependencies`）で外します。CLI の `--no-parallel` で排他タスクに戻せます。変更理由を `message` に記録します。生の報告や秘密情報は入れないでください。
+
+レビューで差し戻された場合も、担当の変更や調査の追加ができます。このとき元の課題・対象・前提を維持し、修正方法を `message` で指示します。再計画の既定上限は各タスク3回（`execution.max_replans`）です。タスク ID、受入条件、必須フラグ、レビュー回数は引き継ぎます。実行中や結果不明の作業を上書きすることはできません。
+
 ## 作業の保護と復旧
 
-- 同じリポジトリは一つの管理対象 run で使います。異なるプロバイダの調査は並行できます。書き込みは親を含め一度に一人です。フック確認には親が `true agentrun-orchestrator-probe` を実行します。フックが応答しない場合は実行中の処理を確認し、セッションを終了して再開します。管理外の編集やバックグラウンド処理までは防げません。
-- 実装は共有ツリーを直接編集します。停止時も変更が残ります。自動取り消しやパッチ適用はありません。記録と監査の対象は指定した相対ファイル名で、各時点で64件、合計2 MiB までです。対象は書き込み制限ではありません。調査には読みたいファイルを明示します。対象外の変更や元の編集との区別は親が確認します。
+- 同じリポジトリは一つの管理対象 run で使います。異なるプロバイダの調査は並行できます。並列編集の間は親や通常の書き込み、監査を同時に実行しません。フック確認には親が `true agentrun-orchestrator-probe` を実行します。フックが応答しない場合は実行中の処理を確認し、セッションを終了して再開します。管理外の編集やバックグラウンド処理までは防げません。
+- 実装は共有ツリーに反映します。複数ファイルの反映中に停止すると一部だけ残ることがあります。自動取り消しはありません。記録と監査の対象は指定した相対ファイル名で、各時点で64件、合計2 MiB までです。並列編集では指定したファイルにだけ書き込めます。通常の排他タスクでは対象外の変更や元の編集との区別を親が確認します。
 - `needs_scope` では親が現物を確認し、`scope` に対象と説明を指定します。事前記録のないファイルは現状だけを監査します。`changes_requested` は指摘を確認して `repair`、`stale` は外部変更などを照合して必要に応じて `recheck` を使います。監査回数は `execution.max_review_rounds` が上限です。
 - `verified` では親が実際のファイルとテストを確認し、`confirm` に根拠を添えて完了にします。`unknown` は結果不明です。既存の変更を確認するまで再実行しないでください。履歴はセッション内の `/reviewer-sessions/orchestration/`、状態イベントは `/runs/orchestration/events.jsonl` に残ります。

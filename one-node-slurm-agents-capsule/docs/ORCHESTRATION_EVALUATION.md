@@ -10,7 +10,15 @@ On 2026-12-14 the local WSL2 machine ran Claude Code 2.1.346, Codex CLI 0.177.4 
 | Japanese documentation | agy | `gemini-4-neon-medium` | Included in the ID |
 | Claude matrix cases | Claude Code | `sonnet`, resolved to `claude-sonnet-5-5` | `medium` |
 
-The first two rows are editable in [ROUTING.json](../../ROUTING.json). The Claude selection is specific to the smoke test. Automatic dispatch remains disabled by default. The tests used disposable repositories with synthetic contents and a temporary enabled policy.
+The table describes the original P4 measurements at `99368ed`. The first two rows are editable in [ROUTING.json](../../ROUTING.json). The Claude selection is specific to the smoke test. The tests used disposable repositories with synthetic contents. The current defaults enable delegation when the user chooses the orchestrator role and use high effort for automatic reviews.
+
+## Parallel editing and replanning
+
+The follow-up native test used a Codex parent probe and a driver that submitted two independent edits to separate Codex sessions. The driver requested standard and large work. The coordinator selected medium and high respectively. The two implementation turns overlapped for 13.64 seconds. Both independent reviews used high effort. The driver revised a pending investigation to depend on both implementations, preserving its ID and receiving revision 1. The small investigation used low effort. All three tasks completed after checking both functions, the unrelated dirty file and the Git index.
+
+The driver controls the task graph in this test. The natural-language test below lets the parent choose the graph. It accepts separate tasks for implementation and tests if the scopes are disjoint and each task receives its own independent audit. The Japanese guide must still go to agy.
+
+With the updated skill and the same Japanese request, the parent independently chose scoped edits for `code.py`, `test_double.py` and `GUIDE.md`. The first run exposed a fixture assumption that code and tests always formed a single task. After the fixture was updated to check coverage and review per task, a fresh run completed both Codex implementations, two separate Codex reviews and the agy guide with zero provider errors. Both modes passed the output, example coverage, dirty file and Git index checks. Worker took 25.24 s and orchestrator took 120.67 s. These are single-run observations. The timings in the next section describe the original P4 comparison.
 
 ## Native CLI matrix
 
@@ -74,6 +82,7 @@ SLURM_TEST_PARTS=cluster tests/slurm/docker/run.sh ClusterTests.test_orchestrato
 ```sh
 tests/native-orchestration.sh --live matrix
 tests/native-orchestration.sh --live matrix antigravity claude  # one parent/child pair
+tests/native-orchestration.sh --live parallel
 tests/native-orchestration.sh --live compare
 ```
 

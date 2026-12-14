@@ -579,6 +579,7 @@ wizard_step() {
             fi
             if [ "$mode" != "$choice" ]; then
                 MEM="$cli_mem"; CPUS="$cli_cpus"; TIME_LIMIT="$cli_time"; loaded_source=''
+                PARENT_ROLE="$cli_role"
                 [ "$choice" = "${TEMPLATE_MODE:-}" ] || TEMPLATE_NAME=''
                 WIZARD_TEMPLATE_KEEP=0
             fi
@@ -640,6 +641,15 @@ wizard_step() {
                 if wizard_confirm '今すぐ sbatch で投入しますか？（いいえ：起動に必要なファイルを準備するだけ）' "$SUBMIT"; then SUBMIT=1
                 else rc=$?; [ "$rc" -eq 1 ] || return "$rc"; SUBMIT=0; fi
             fi ;;
+        role)
+            default=0
+            [ "$PARENT_ROLE" != orchestrator ] || default=1
+            if wizard_confirm 'Orchestrator モードを使いますか？（他の CLI に作業内容やファイルを送り、各社の利用枠を消費します）' "$default"; then
+                PARENT_ROLE=orchestrator
+            else
+                rc=$?; [ "$rc" -eq 1 ] || return "$rc"
+                PARENT_ROLE=worker
+            fi ;;
         repo) wizard_ask REPO '作業リポジトリのパス（コンテナの /workspace になります）' "$REPO" wizard_valid_repo ;;
         mem) wizard_ask MEM 'メモリ（例: 16000M、64G）' "$(wizard_resource_default mem "$profile" "$MEM")" wizard_valid_mem ;;
         cpus) wizard_ask CPUS 'CPU コア数' "$(wizard_resource_default cpus "$profile" "$CPUS")" wizard_valid_cpus ;;
@@ -685,6 +695,9 @@ wizard_finish() {
     fi
     if [ "$mode" = resume ]; then args=("$source" --no-binds)
     else args=(--agent "$AGENT" --repo "$REPO"); fi
+    if [ "$PARENT_ROLE" = orchestrator ] || { [ "$mode" = resume ] && [ "$profile" = assist ]; }; then
+        args+=(--role "$PARENT_ROLE")
+    fi
     # A session in a hold job or another running job uses that job's resources.
     if [ -n "$OVERLAP_JOB" ]; then args+=(--overlap "$OVERLAP_JOB")
     elif [ "$WIZARD_PLACE" = new ]; then :  # the hold job made at launch is chosen by itself
@@ -727,6 +740,9 @@ wizard_finish() {
     fi
     summary="モード: $mode / エージェント: $AGENT / プロファイル: $profile"$'\n'"作業リポジトリ: $REPO"$'\n'"$session_name_line"
     [ -z "$TEMPLATE_NAME" ] || [ "$mode" = resume ] || summary+="テンプレート: $TEMPLATE_NAME$([ "$WIZARD_TEMPLATE_KEEP" -eq 1 ] && printf '（変更なし）' || printf '（変更あり）')"$'\n'
+    if [ "$PARENT_ROLE" = orchestrator ]; then
+        summary+="Orchestrator モードで起動します（他の CLI への自動委任あり）"$'\n'
+    fi
     case "$WIZARD_PLACE" in
         hold:*)
             summary+="実行先: ${WIZARD_OVERLAP_INFO}"$'\n'
@@ -782,6 +798,7 @@ wizard_launch() {
     ensure_default_secrets_file
     ensure_default_gh_env_file
     parse_run_args "$@"
+    local cli_role="$PARENT_ROLE"
     local -A RESUME_ENV_INPUT=()
     remember_review_environment
     local DEFAULT_GH_ENV_FILE="$DEFAULT_GH_ENV_FILE"
@@ -792,7 +809,7 @@ wizard_launch() {
     for ((option_index=0; option_index<${#wizard_original_args[@]}; option_index++)); do
         option="${wizard_original_args[option_index]}"
         case "$option" in
-            --mem|--cpus|--time|--partition|--gpus|--repo|--goal|--secrets-file|--bind)
+            --role|--mem|--cpus|--time|--partition|--gpus|--repo|--goal|--secrets-file|--bind)
                 wizard_resume_overrides+=("$option" "${wizard_original_args[option_index+1]}"); option_index=$((option_index+1)) ;;
             --no-binds|--allow-fuse|--no-allow-fuse|--no-secrets|--no-gh-broker|--gh-broker)
                 wizard_resume_overrides+=("$option") ;;
@@ -839,6 +856,13 @@ wizard_launch() {
             else WIZARD_TEMPLATE_KEEP=0; fi
             # An unchanged template skips straight to the overlap choice and confirmation.
             [ "$WIZARD_TEMPLATE_KEEP" -eq 1 ] || steps+=(agent launch)
+        fi
+        if [ "$profile" = assist ] && [ "$(wizard_place_kind)" = interactive ] &&
+                { [ "$mode" != resume ] || [ ! -f "$source/overseer.json" ]; }; then
+            [ "$WIZARD_TEMPLATE_KEEP" -eq 1 ] || steps+=(role)
+        elif [ -n "$mode" ]; then
+            # Going back and selecting batch or an overseer cannot carry interactive consent.
+            PARENT_ROLE=worker
         fi
         # Where to run: a hold job, a new hold job, a job of its own or another running job.
         if wizard_overlap_available; then steps+=(overlap)

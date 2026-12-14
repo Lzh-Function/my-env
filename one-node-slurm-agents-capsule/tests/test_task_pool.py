@@ -53,3 +53,45 @@ class ParallelPlan(unittest.TestCase):
         self.assertTrue(self.pool.cancel("a"))
         self.assertTrue(end.wait(2))
         self.assertFalse(release.is_set())
+
+    def test_scoped_writers_respect_overlaps_and_a_waiting_exclusive_writer(self):
+        route = dict(agent="codex", access="write")
+        release, entered, done = (threading.Event() for _ in range(3))
+        starts = []
+
+        def start(key, paths):
+            def turn(stop):
+                starts.append(key)
+                if key == "a":
+                    entered.set()
+                    release.wait(5)
+                if key == "last":
+                    done.set()
+            self.pool.submit(key, route, 3, turn, lambda *args: None, scope=paths,
+                             inputs=["shared.md"] if paths else [])
+
+        start("a", ["pkg/a"])
+        self.assertTrue(entered.wait(2))
+        start("b", ["pkg/A", "pkg/b"])
+        start("c", ["pkg/b/child"])
+        start("direct", [])
+        start("last", ["other"])
+        self.assertEqual(starts, ["a"])
+        release.set()
+        self.assertTrue(done.wait(3))
+        self.assertEqual(starts, ["a", "b", "c", "direct", "last"])
+
+    def test_shared_input_is_readable_by_both_editors_but_reserved_against_writes(self):
+        route = dict(agent="codex", access="write")
+        release, entered, changed = (threading.Event() for _ in range(3))
+        self.addCleanup(release.set)
+        for name in ("left", "right"):
+            self.pool.submit(name, route, 3, lambda stop: release.wait(4), lambda *args: None,
+                             scope=[name], inputs=["shared"])
+        self.assertEqual(set(self.pool.active), {"left", "right"})
+        self.pool.submit("change", route, 3, lambda stop: entered.set(), lambda *args: changed.set(),
+                         scope=["shared"])
+        self.assertNotIn("change", self.pool.active)
+        release.set()
+        self.assertTrue(changed.wait(3))
+        self.assertTrue(entered.is_set())
