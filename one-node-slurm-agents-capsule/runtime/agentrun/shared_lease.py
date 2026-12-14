@@ -68,6 +68,28 @@ def parent_hook(payload, before, run=None):
         else:
             return
         safe_files.write(run / "orchestration/parent.json", json.dumps(state), run)
+    if probe and not before:
+        return context(run, force=True)
+
+
+def context(run, force=False):
+    """A short reminder on the probe, or when agy's next model call sees a changed policy."""
+    import delegate_config
+    from routing import Policy
+
+    try:
+        policy = Policy(delegate_config.skills_dir() / "delegate/routing.json")
+        if not force:
+            marker = run / "orchestration/context"
+            if marker.is_file() and safe_files.read(marker, run, 64) == policy.digest.encode():
+                return None
+            safe_files.write(marker, policy.digest, run)
+        if not policy.enabled:
+            return "Orchestrator disabled in ROUTING.json. Do not delegate."
+        return ("Orchestrator. Read delegate_policy before dispatch. Use only approved routes. "
+                "Policy " + policy.digest + ". " + json.dumps(policy.classification, ensure_ascii=False)[:1500])
+    except (ValueError, OSError):
+        return "Cannot read ROUTING.json. Stop automatic delegation and check delegate_policy."
 
 
 @contextlib.contextmanager

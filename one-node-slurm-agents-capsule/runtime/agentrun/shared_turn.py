@@ -19,6 +19,8 @@ from shared_workspace import evidence, project_instructions
 def supply(directory, manifest, sections):
     directory.mkdir(mode=0o700)
     safe_files.write(directory / "manifest.json", canonical(manifest), directory)
+    # The existing read-only MCP transport probes this file. No tree diff is produced.
+    safe_files.write(directory / "diff.patch", b"", directory)
     for label, files in sections.items():
         for name, data in files.items():
             safe_files.write(directory / label / name, data, directory)
