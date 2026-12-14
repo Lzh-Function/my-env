@@ -13,7 +13,6 @@ class TaskPool:
         self.lock = threading.RLock()
         self.pending = deque()
         self.active = {}
-        self.parent = None
         self.closed = False
         self.quarantine = False
 
@@ -25,7 +24,7 @@ class TaskPool:
             self.pump()
 
     def pump(self):
-        if self.closed or self.parent or self.quarantine:
+        if self.closed or self.quarantine:
             return
         for item in list(self.pending):
             key, route, limit, run, finish = item
@@ -70,6 +69,7 @@ class TaskPool:
             for item in self.pending:
                 if key == item[0]:
                     self.pending.remove(item)
+                    self.pump()
                     break
             return False
 

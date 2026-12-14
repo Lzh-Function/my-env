@@ -89,6 +89,9 @@ def run_turn(service, route, spec, stop, record):
         try:
             safe_files.write(marker, ident, service.runs)
             check_model_selection(provider, route, peer.list_models(stop))
+            for paths, expected in spec.get("prerequisites", ()):
+                if evidence(service.workspace, paths)[0] != expected:
+                    raise ProviderError("stale", "Accepted prerequisite changed. Reconcile before resubmitting.")
             before, files = evidence(service.workspace, spec["paths"])
             record(before=before)
             schema = delegate.REPORT_SCHEMA
@@ -131,7 +134,10 @@ def run_turn(service, route, spec, stop, record):
                 require(report["target_id"] == manifest["target_id"], "Wrong review target")
                 require(session and session not in spec["previous_sessions"], "Reused provider conversation")
             require(len(canonical(report)) <= 65536, "Report exceeds 64 KiB")
-            record(session_id=session, elapsed=elapsed, reported_model=peer.last_metadata.get("model"))
+            usage = peer.last_metadata.get("usage") or {}
+            record(session_id=session, elapsed=elapsed, reported_model=peer.last_metadata.get("model"),
+                   usage={k: usage[k] for k in ("input_tokens", "output_tokens", "tokens")
+                          if isinstance(usage, dict) and type(usage.get(k)) is int})
         finally:
             try:
                 peer.close()

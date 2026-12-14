@@ -21,7 +21,7 @@ from task_pool import TaskPool
 ACTIONS = {"policy", "task", "task_status", "task_result", "task_control"}
 LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
-NEXT = {"needs_input": "reply", "verified": "confirm", "changes_requested": "repair",
+NEXT = {"needs_scope": "scope", "needs_input": "reply", "verified": "confirm", "changes_requested": "repair",
         "unknown": "inspect live changes", "stale": "inspect changed inputs", "failed": "inspect error"}
 MAX_STATE = 32 * 1024 * 1024
 
@@ -102,7 +102,9 @@ class Coordinator:
         fields = ("task_id", "plan_id", "request_id", "status", "depends_on", "required", "error_kind",
                   "notice_failed", "run_id", "updated_at")
         result = {key: task[key] for key in fields if key in task}
-        return dict(result, resolved_profile=task["current"], attempt=len(task["attempts"]),
+        status = task["status"]
+        details = {"queued": "resources", "review_queued": "review resources", "waiting": "dependencies"}
+        return dict(result, waiting_for=details.get(status), resolved_profile=task["current"], attempt=len(task["attempts"]),
                     next_action=NEXT.get(task["status"]), quarantined=self.pool.quarantine)
 
     def get(self, key):
@@ -150,7 +152,7 @@ class Coordinator:
             if "task_id" not in task:
                 return task
         else:
-            keys(args, "task_id operation message request_id", "control")
+            keys(args, "task_id operation message request_id paths", "control")
             task = self.get(args.get("task_id"))
         self.data["requests"][request] = dict(task_id=task["task_id"], digest=fingerprint)
         try:
@@ -231,6 +233,9 @@ class Coordinator:
                         previous_sessions=[a.get("session_id") for a in task["attempts"]])
         if task["depends_on"]:
             # Only parent-accepted conclusions can cross provider boundaries.
+            if task["phase"] == "work" and not task["messages"]:
+                spec["prerequisites"] = [
+                    (self.tasks[key]["paths"], self.tasks[key]["evidence"]) for key in task["depends_on"]]
             spec["task"] += "\nAccepted prerequisites:\n" + "\n".join(
                 self.tasks[key]["acceptance_evidence"] for key in task["depends_on"])
         if task["messages"]:
@@ -239,6 +244,8 @@ class Coordinator:
 
     def finish(self, task, report, error, cancelled):
         last = task["attempts"][-1] if task["attempts"] else {}
+        if "ended_at" in last:
+            last = {}  # cancelled before this attempt started
         last.update(ended_at=time.time(), report=report)
         writer = task["current"]["access"] == "write"
         kind = getattr(error, "kind", "execution_error")
@@ -248,7 +255,7 @@ class Coordinator:
             self.pool.quarantine = True
             self.transition(task, "unknown", kind, str(error))
         elif cancelled:
-            self.transition(task, "cancelled")
+            self.transition(task, "cancelled", "inspect_live_changes" if writer and "launched_at" in last else None)
         elif error:
             uncertain = writer and "launched_at" in last
             if kind == "rate_limit" and not uncertain and not self.pool.closed:
@@ -277,15 +284,18 @@ class Coordinator:
                 task.setdefault("original", next(a["before"] for a in task["attempts"] if "launched_at" in a))
                 task["implementer"] = task["current"]
                 self.transition(task, "execution_done")
-                self.review(task)
+                extra = sorted(set(report["artifacts"]) - set(task["paths"]))
+                if not task["paths"] or extra:
+                    task["unverified_artifacts"] = extra[:64]
+                    self.transition(task, "needs_scope", "missing_scope",
+                                    "Check the live workspace and explicitly supply all paths for review")
+                else:
+                    self.review(task)
             else:
                 self.transition(task, "verified")
         self.advance()
 
     def review(self, task):
-        if not task["paths"]:
-            self.transition(task, "blocked", "missing_scope", "Submit an explicit review scope")
-            return
         if self.pool.closed:
             self.transition(task, "unknown", "service_interrupted")
             return
@@ -300,12 +310,33 @@ class Coordinator:
                     round=task["round"] + 1)
         self.schedule(task)
 
+    def check_approved(self, current):
+        # Integrating another deliverable can invalidate an earlier approved implementation.
+        for task in self.tasks.values():
+            if (task["plan_id"] == current["plan_id"] and task["status"] == "completed"
+                    and task["route"].get("review_capability")):
+                actual, _ = evidence(self.service.workspace, task["paths"])
+                if actual != task["evidence"]:
+                    self.transition(task, "stale", "inputs_changed")
+
     def control(self, task, args):
         op, status = args.get("operation"), task["status"]
         if op == "cancel":
             require(status not in FAILED | {"completed"}, "Task already ended")
             running = self.pool.cancel(task["task_id"])
             self.transition(task, "cancelling" if running else "cancelled")
+        elif op == "scope":
+            require(status == "needs_scope", "No scope requested")
+            paths = validate_paths(args.get("paths"))
+            require(paths and set(task["paths"]).issubset(paths), "Keep all original paths in the review")
+            note = message(args.get("message"))
+            with gate(self.service.runs, False) as parent:
+                require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
+                current, _ = evidence(self.service.workspace, paths)
+            task["original"]["uncaptured"] = sorted(set(paths) - set(task["original"]["hashes"]))
+            task["messages"].append(note)
+            task.update(paths=paths, evidence=current)
+            self.review(task)
         elif op == "confirm":
             require(status == "verified", "Task has not passed verification")
             note = message(args.get("message"))
@@ -315,6 +346,7 @@ class Coordinator:
                 if current != task["evidence"]:
                     self.transition(task, "stale", "inputs_changed")
                 else:
+                    self.check_approved(task)
                     task["acceptance_evidence"] = note
                     self.transition(task, "completed")
         elif op in ("repair", "recheck"):

@@ -33,7 +33,8 @@ manifest=json.loads(Path('manifest.json').read_text())
 result=dict(status='done',summary=provider+' observed '+Path('source/README.md').read_text(),
             questions=[],commands_run=[],artifacts=[],notes='')
 if 'target_id' in manifest:
-    assert Path('before/README.md').read_text() == 'hello\n'
+    if 'README.md' not in manifest['before'].get('uncaptured', []):
+        assert Path('before/README.md').read_text() == 'hello\n'
     problem = 'mode=write finding' in prompt and 'fixed' not in prompt
     result=dict(status='done', summary='review', target_id=manifest['target_id'],questions=[],
                 verdict='request_changes' if problem else 'approve',
@@ -348,3 +349,27 @@ class Evaluation(Configured):
         self.s = self.service(orchestrator=True, routing=str(self.path))
         self.assertEqual(self.submit("inspect")["status"], "unknown")
         self.assertEqual(len(self.wait(key)["attempts"]), 1)
+
+    def test_scope_requires_explicit_confirmation_and_changed_dependency_blocks(self):
+        key = self.submit("edit", task="mode=write", capability="implementation", paths=[])["task_id"]
+        self.assertEqual(self.wait(key)["status"], "needs_scope")
+        with self.assertRaises(ValueError):
+            self.control(key, "confirm")
+        self.s.call("task_control", dict(operation="scope", task_id=key, paths=["README.md"],
+                                         message="Reviewed scope for a current version audit"))
+        self.assertEqual(self.wait(key)["status"], "verified")
+        self.control(key, "confirm")
+        (self.workspace / "README.md").write_text("new version")
+        doc = self.submit("new", depends_on=[key])["task_id"]
+        self.assertEqual(self.wait(doc)["status"], "stale")
+
+    def test_disk_full_and_review_budget(self):
+        with patch.object(self.s, "disk_low", return_value="disk low"):
+            key = self.submit("space")["task_id"]
+            self.assertEqual(self.wait(key)["error_kind"], "disk_low")
+        self.policy["execution"]["max_review_rounds"] = 1
+        self.update()
+        key = self.submit("limited", task="mode=write finding", capability="implementation")["task_id"]
+        self.assertEqual(self.wait(key)["error_kind"], "review_limit")
+        with self.assertRaises(ValueError):
+            self.control(key, "repair")

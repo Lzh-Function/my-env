@@ -50,8 +50,9 @@ def delegate_task_result(task_id: str) -> dict:
 
 
 @mcp.tool()
-def delegate_task_control(task_id: str, operation: str, message: str | None = None, request_id: str | None = None) -> dict:
-    """Cancel, reply, retry, repair, recheck or confirm. Supply acceptance evidence as message when confirming."""
+def delegate_task_control(task_id: str, operation: str, message: str | None = None, request_id: str | None = None,
+                          paths: list[str] | None = None) -> dict:
+    """Cancel, reply, retry, scope (exact paths), repair, recheck or confirm. Supply acceptance evidence as message when confirming."""
     return client.call("task_control", present({}, **locals()))
 
 
