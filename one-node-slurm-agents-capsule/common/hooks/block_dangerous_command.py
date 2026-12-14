@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import posixpath
 import re
 import sys
@@ -196,6 +197,13 @@ def main() -> int:
     for path in paths:
         if SECRET_PATH_RE.search(path):
             return block("Reading or writing secret files is forbidden.")
+    if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        try:
+            sys.path.insert(0, "/opt/agentrun")
+            from shared_lease import parent_hook
+            parent_hook(payload, True)
+        except Exception as error:
+            return block("Shared workspace unavailable: " + str(error))
     return 0
 
 

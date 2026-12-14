@@ -34,3 +34,33 @@ class Evidence(unittest.TestCase):
                       ["ignored"], ["target", "big"], [".git"], ["."], ["target", "target"]]:
             with self.subTest(paths=paths), self.assertRaises(ValueError):
                 evidence(self.repo, paths)
+
+
+class Lease(unittest.TestCase):
+    def test_hooks_exclude_children_and_keep_control_available(self):
+        import threading
+        from shared_lease import PROBE, child_lease, parent_hook
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        run = Path(folder.name)
+        probe = dict(tool_name="Bash", tool_input={"command": PROBE})
+        edit = dict(tool_name="Edit", tool_input={"file_path": "a"})
+        stop = threading.Event()
+        with self.assertRaises(ValueError), child_lease(run, True, stop):
+            self.fail()
+        parent_hook(probe, True, run)
+        parent_hook(probe, False, run)
+        with child_lease(run, False, stop), child_lease(run, False, stop):
+            with self.assertRaises(ValueError):
+                parent_hook(edit, True, run)
+            parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate task-status"}), True, run)
+            with self.assertRaises(ValueError):
+                parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate policy; touch a"}), True, run)
+        parent_hook(edit, True, run)
+        parent_hook(probe, False, run)
+        with self.assertRaises(ValueError):
+            parent_hook(probe, True, run)
+        parent_hook(edit, False, run)
+        with child_lease(run, True, stop):
+            with self.assertRaises(ValueError), child_lease(run, False, stop):
+                self.fail()
