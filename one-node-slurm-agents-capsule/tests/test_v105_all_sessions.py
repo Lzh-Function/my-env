@@ -479,6 +479,23 @@ class ResumeAllTests(AllSessionsBase):
         return self.order.read_text().splitlines()
 
     @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_only_the_ordinary_assist_windows_receive_the_role_override(self):
+        runs = self.everything()
+        self.env["TEST_SCANCEL_ENDS"] = "1"
+        self.tool("stop", "--yes", "--wait", "30")
+        self.set_jobs({"8100": {"name": "train"}})
+        fake = self.fake_root()
+        rc, text = self.resume(self.tmux_env(), fake, role="orchestrator", switches={runs["held"].name: "claude"})
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(text.count("[role: orchestrator]"), 3)
+        self.assertCountEqual(self.logged(5), [
+            f"lifecycle resume --overlap 7777 {runs['group']['id']}",
+            f"{self.root}|resume {runs['held'].name} --overlap 7777 --agent claude --role orchestrator|1|1",
+            f"{self.root}|resume {runs['own']} --no-hold --role orchestrator|1|1",
+            f"{self.root}|resume {runs['boss']} --no-hold|1|1",
+            f"{self.root}|resume {runs['lap']} --no-hold --role orchestrator|1|1"])
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
     def test_after_stop_all_everything_comes_back_in_one_hold_job_and_tmux_windows(self):
         runs = self.everything()
         # The group chat's other member: no extension item covers it, so it is only listed.
@@ -591,6 +608,22 @@ class ResumeAllTests(AllSessionsBase):
             self.assertNotIn(runs[name].name, output)
         self.assertEqual(self.records(), [])
         self.assertEqual([call["argv"] for call in self.lifecycle_calls()], [["lifecycle", "stranded"]])
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_scan_can_turn_off_orchestration_for_a_mix_of_saved_roles(self):
+        runs = self.outage()
+        (runs["cut"] / "launch.json").write_text(json.dumps({"role": "orchestrator"}))
+        preview = self.tool("resume", "--scan", "--dry-run").stdout
+        self.assertEqual(preview.count("[role: orchestrator]"), 1)
+        self.assertEqual(preview.count("[role: worker]"), 1)
+        fake = self.fake_root()
+        rc, text = self.resume(self.tmux_env(), fake, scan=True, role="worker")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(text.count("[role: worker]"), 2)
+        self.assertCountEqual(self.logged(3), [
+            f"lifecycle resume --overlap 7777 {runs['group']['id']}",
+            f"{self.root}|resume {runs['cut'].name} --overlap 7777 --role worker|1|1",
+            f"{self.root}|resume {runs['crashed']} --no-hold --role worker|1|1"])
 
     @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
     def test_after_an_outage_the_cut_sessions_resume_once(self):

@@ -44,7 +44,8 @@ Usage:
   agentrun stop-all [--yes] [--dry-run] [--wait SECONDS]
                                                   # record every running session and hold job,
                                                   # then stop them (batch runs are not stopped, but those in a hold job end with it)
-  agentrun resume-all [--yes] [--no-attach] [--dry-run] [--from RECORD] [--scan] [--agent RUN=AGENT]...
+  agentrun resume-all [--yes] [--no-attach] [--dry-run] [--from RECORD | --scan]
+                      [--role orchestrator|worker] [--agent RUN=AGENT]...
                                                   # after it: resume what stop-all recorded (without a record, what an
                                                   # outage cut off), one tmux window each; --agent starts that session
                                                   # (run ID or session name) anew with AGENT, as resume --agent does

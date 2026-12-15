@@ -35,6 +35,8 @@ agentrun assist --agent claude --role orchestrator
 
 無効化は `enabled` を `false` にします。実行中の作業は親に停止を依頼してください。再開時は役割を引き継ぎます。通常の委任や隔離コピーを使う場合は `agentrun resume RUN_ID --role worker` などで worker に戻します。worker のルールは従来の `DELEGATION.md` です。
 
+[一括再開](sessions.md#stop-all) で通常の対話をまとめて Orchestrator に切り替えるには、`agentrun resume-all --role orchestrator` を使います。前回が worker でも会話を引き継ぎます。監督セッションやグループチャットは従来どおり再開します。
+
 ## 親に頼む例
 
 終了後は [Orchestrator の履歴](history.md#orchestrator-の履歴) から、親の会話と委任先の報告・レビューをまとめて確認できます。進行中の会話も `agentrun history export-md DIR --live` で書き出せます。

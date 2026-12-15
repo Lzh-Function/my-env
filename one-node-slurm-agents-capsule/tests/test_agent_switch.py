@@ -223,6 +223,8 @@ class ResumeAllSwitchTests(v105.AllSessionsBase):
             self.assertIn(words, str(caught.exception))
         result = self.tool("resume", "--agent", "x=gpt", "--dry-run", expected=2)
         self.assertIn("resume-all: 知らないエージェントです: gpt", result.stderr)
+        result = self.tool("resume", "--role", "unknown", "--yes", expected=2)
+        self.assertIn("--role", result.stderr)
 
     def plan(self):
         own = self.session("20261201_090200_assist_codex_own", "8001")
@@ -304,6 +306,19 @@ class ResumeAllSwitchTests(v105.AllSessionsBase):
                                                       [str(runs["boss"]), "claude"]])
         self.assertTrue(all(len(row) == 3 for row in rows))
 
+    def test_saved_roles_are_only_listed_for_ordinary_assist_sessions(self):
+        plan, runs = self.plan()
+        (runs["own"] / "launch.json").write_text(json.dumps({"role": "orchestrator"}))
+        # A hold job's sessions do not have an overseer flag in the plan.
+        plan.hold.append(dict(plan.hold[0], run=runs["boss"]))
+        del plan.own[1]
+        self.set_jobs({})
+        with mock.patch.dict(os.environ, self.env):
+            all_sessions.narrow(plan)
+        roles = {item["run"]: item.get("saved_role") for item in plan.hold + plan.own}
+        self.assertEqual(roles, {runs["held"]: "worker", runs["own"]: "orchestrator",
+                                 runs["boss"]: None, runs["batch"]: None})
+
     def test_the_plan_shows_the_switch_and_the_windows_pass_it_on(self):
         plan, runs = self.plan()
         plan.own = plan.own[:2]
@@ -353,7 +368,17 @@ class ResumeAllSwitchTests(v105.AllSessionsBase):
         self.assertIn("専用のジョブで動いていた対話セッション 1 件", output)
         self.assertIn("エージェントを切り替えるもの 1 件", output)
         self.assertIn(f"{own.name}: codex → claude", output)
+        self.assertIn("[role: worker]", output)
         self.assertIn(f"{own}\tcodex\t", self.tool("switchable").stdout)
+        (own / "launch.json").write_text(json.dumps({"role": "orchestrator"}))
+        self.assertIn(f"{own}\tcodex\torchestrator\t", self.tool("switchable", "--with-role").stdout)
+        output = self.tool("resume", "--dry-run").stdout
+        self.assertIn("[role: orchestrator]", output)
+        self.assertIn("各社の利用枠", output)
+        output = self.tool("resume", "--dry-run", "--from", record, "--role", "worker").stdout
+        self.assertIn("[role: worker]", output)
+        self.assertNotIn("各社の利用枠", output)
+        self.assertEqual(json.loads((own / "launch.json").read_text())["role"], "orchestrator")
         result = self.tool("resume", "--yes", "--agent", "typo=claude", expected=2)
         self.assertIn("resume-all: --agent の typo は、再開する対話セッションの一覧にありません", result.stderr)
         self.assertIn("--agent を付けずに agentrun resume-all --dry-run で一覧を見て", result.stderr)
@@ -371,7 +396,8 @@ class WizardSwitchTests(unittest.TestCase):
         self.env = dict(os.environ, WIZARD_UI="plain", TERM="dumb", INPUTRC="/dev/null")
 
     def ask(self, answers, listing=True):
-        rows = "printf '%s\\t%s\\t%s\\n' /r/one codex 'one  codex  [再開可能]' /r/two claude 'two  claude'" if listing else ":"
+        rows = ("printf '%s\\t%s\\t%s\\t%s\\n' /r/one codex worker 'one  codex  [再開可能]' "
+                "/r/two claude orchestrator 'two  claude'") if listing else ":"
         script = ('source "$1"; wizard_python() { ' + rows + '; }; '
                   'wizard_cli() { printf "CLI %s\\n" "$*"; }; rc=0; wizard_resume_all_switches || rc=$?; '
                   'printf "RC=%s SWITCHES=%s\\n" "$rc" "${WIZARD_SWITCHES[*]}"')
@@ -379,16 +405,32 @@ class WizardSwitchTests(unittest.TestCase):
                             command=["bash", "-c", script, "bash", str(CORE / "agentrun")])
 
     def test_the_default_is_no_switch(self):
-        rc, output = self.ask([""])
+        rc, output = self.ask(["", ""])
         self.assertEqual(rc, 0, output)
         self.assertIn("CLI resume-all --dry-run", output)
         self.assertIn("エージェントを切り替えて始め直すセッションはありますか？", output)
         self.assertIn("[y/N]", output)
         self.assertIn("RC=0 SWITCHES=\r\n", output)
 
+    def test_the_role_can_change_with_or_without_an_agent_switch(self):
+        rc, output = self.ask(["2", "n"])
+        self.assertEqual(rc, 0, output)
+        self.assertIn("各セッションの前回の設定を引き継ぐ", output)
+        self.assertIn("RC=0 SWITCHES=--role orchestrator\r\n", output)
+        rc, output = self.ask(["3", "y", "1", "1", "3"])
+        self.assertEqual(rc, 0, output)
+        self.assertIn("RC=0 SWITCHES=--role worker --agent /r/one=claude\r\n", output)
+
+    def test_leaving_the_role_question_stops_before_selecting_agents(self):
+        for answer, code in ((":back", 10), (":cancel", 130)):
+            rc, output = self.ask([answer])
+            self.assertEqual(rc, 0, output)
+            self.assertNotIn("エージェントを切り替えて", output)
+            self.assertIn(f"RC={code} SWITCHES=\r\n", output)
+
     def test_sessions_and_agents_are_picked(self):
-        # Yes → the first session → its first other agent (claude) → the second → "keep" → done.
-        rc, output = self.ask(["y", "1", "1", "2", "3", "3"])
+        # Keep roles → Yes → the first session → its first other agent (claude) → the second → "keep" → done.
+        rc, output = self.ask(["", "y", "1", "1", "2", "3", "3"])
         self.assertEqual(rc, 0, output)
         self.assertIn("1. one  codex  [再開可能] → claude", output)
         self.assertIn("切り替えない（claude のまま再開する）", output)
@@ -397,7 +439,7 @@ class WizardSwitchTests(unittest.TestCase):
     def test_a_dialog_ui_waits_before_covering_the_plan(self):
         # The dialog stub notes where it was drawn and answers "いいえ" on the descriptor the wizard reads.
         self.env.update(WIZARD_UI="whiptail", DIALOG_BIN="fake_dialog")
-        rows = "printf '%s\\t%s\\t%s\\n' /r/one codex 'one  codex'"
+        rows = "printf '%s\\t%s\\t%s\\t%s\\n' /r/one codex overseer 'one  codex'"
         script = ('source "$1"; WIZARD_UI=whiptail DIALOG_BIN=fake_dialog; wizard_python() { ' + rows + '; }; '
                   'fake_dialog() { printf "DIALOG\\n" >/dev/tty; printf "いいえ" >&2; }; '
                   'wizard_cli() { printf "CLI %s\\n" "$*"; }; rc=0; wizard_resume_all_switches || rc=$?; '
@@ -406,6 +448,7 @@ class WizardSwitchTests(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertLess(output.index("CLI resume-all --dry-run"), output.index("上の一覧を確かめてから進んでください"))
         self.assertLess(output.index("上の一覧を確かめてから進んでください"), output.index("DIALOG"))
+        self.assertEqual(output.count("DIALOG"), 1)  # only an overseer, no role question
         self.assertIn("RC=0 SWITCHES=\r\n", output)
 
     def test_nothing_to_switch_asks_nothing(self):

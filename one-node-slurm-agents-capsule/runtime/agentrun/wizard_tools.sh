@@ -216,17 +216,17 @@ wizard_all_sessions() {
     done
 }
 
-# Before resume-all: show what it resumes, then ask (default No) whether some sessions start anew with
-# another agent. Fills WIZARD_SWITCHES with resume-all's --agent RUN=AGENT options. Group chat members
-# are not offered (all_sessions.py switchable leaves them out).
+# Before resume-all: show the plan, then ask about --role and --agent RUN=AGENT.
+# Group chat members are not offered. Overseers may switch agents but keep their role.
 wizard_resume_all_switches() {
     WIZARD_SWITCHES=()
-    local run agent label rc=0 choice index
+    local run agent role label rc=0 choice index eligible=0
     local -a runs=() agents=() labels=()
-    while IFS=$'\t' read -r run agent label; do
+    while IFS=$'\t' read -r run agent role label; do
         [ -n "$run" ] || continue
+        case "$role" in worker|orchestrator) eligible=1 ;; esac
         runs+=("$run") agents+=("$agent") labels+=("$label")
-    done < <(wizard_python all_sessions.py switchable 2>/dev/null)
+    done < <(wizard_python all_sessions.py switchable --with-role 2>/dev/null)
     # Nothing to switch: resume-all shows its plan and asks by itself.
     [ "${#runs[@]}" -gt 0 ] || return 0
     printf '\n\033[1;35m== 再開するもの ==\033[0m\n'
@@ -240,7 +240,17 @@ wizard_resume_all_switches() {
             read -e -r -p 'Enter で進む (:back=戻る, :cancel=キャンセル): ' answer || return 130
             wizard_navigation "$answer" || return $? ;;
     esac
-    wizard_confirm 'エージェントを切り替えて始め直すセッションはありますか？（会話は引き継がず、ほかの設定はそのままで新しい会話を始めます。グループチャットのメンバーは選べません）' 0 || {
+    if [ "$eligible" -eq 1 ]; then
+        choice="$(wizard_select '通常の対話セッションをどのモードで再開しますか？' \
+            '各セッションの前回の設定を引き継ぐ' \
+            'Orchestrator（他の CLI に作業内容やファイルを送り、各社の利用枠を消費します）' \
+            'worker（自動委任なし）')" || return $?
+        case "$choice" in
+            Orchestrator*) WIZARD_SWITCHES+=(--role orchestrator) ;;
+            worker*) WIZARD_SWITCHES+=(--role worker) ;;
+        esac
+    fi
+    wizard_confirm 'エージェントを切り替えて始め直すセッションはありますか？（切り替えた場合は新しい会話を始めます。グループチャットのメンバーは選べません）' 0 || {
         rc=$?; [ "$rc" -eq 1 ] && return 0; return "$rc"; }
     local finished='選び終わった（再開に進む）'
     local -A picked=()

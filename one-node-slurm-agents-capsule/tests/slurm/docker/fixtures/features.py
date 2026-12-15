@@ -156,7 +156,7 @@ def check_features(agent, options):
         assert os.environ["AGENTRUN_ROLE"] == "orchestrator"
         check_orchestrator(agent, hooks)
     else:
-        assert os.environ["AGENTRUN_ROLE"] == "worker"
+        assert os.environ["AGENTRUN_ROLE"] == options.get("expected_role", "worker")
     if options.get("hooks"):
         for script, command in (
             ("check_pip_forbidden.py", "pip install x"),

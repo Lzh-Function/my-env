@@ -34,8 +34,9 @@ agentrun hold resume [--from JOBID|DIR] [--yes] [--no-attach]
 agentrun quick-start [--partition P] [--time T] [--overseer AGENT|--no-overseer] [--group|--no-group] [--new|--continue] [--save] [--save-only] [--yes] [--no-attach]
                                      # 確保ジョブ・tmux・監督セッション・グループチャットをまとめて用意する
 agentrun stop-all [--dry-run] [--yes] [--wait SECONDS]            # 動いているセッションを記録して、全部止める
-agentrun resume-all [--dry-run] [--yes] [--no-attach] [--from RECORD] [--scan] [--agent RUN=AGENT]...
-                                     # stop-all で止めたものを、全部再開する（--agent で、そのセッションだけエージェントを切り替える）
+agentrun resume-all [--dry-run] [--yes] [--no-attach] [--from RECORD | --scan]
+                    [--role orchestrator|worker] [--agent RUN=AGENT]...
+                                     # 全部再開する。--role は通常の対話全体に、--agent は指定したセッションに適用
 agentrun attach [RUN_ID|RUN_DIR]     # agentrun の tmux に入る（RUN を付けると、そのセッションの窓へ）
 agentrun tmux [on|off|status]        # 対話セッションを tmux の窓で起動するか（既定は on）
 agentrun shared [set DIR | unset | scan | add FOLDER]

@@ -14,7 +14,8 @@ Batch runs (--submit) are listed and never stopped (a hold job takes the ones in
 everything back: the extensions' items first, inside a hold job like the one they had, then one window per session in
 agentrun's tmux session, as `agentrun hold resume` does (a session of a hold job in a new hold
 job, the others in a job of their own with --no-hold; `--agent RUN=AGENT` starts that session anew with
-another agent, as `agentrun resume RUN --agent AGENT` does). Without a record (an unplanned outage, or
+another agent, as `agentrun resume RUN --agent AGENT` does). --role overrides the saved role of
+ordinary interactive assist sessions only. Without a record (an unplanned outage, or
 --scan) it looks for what was cut off: the sessions of ended hold jobs (hold.stranded), the
 registered sessions whose launcher died before it finished (home still there, no exit code, the
 job gone from Slurm) and the extensions' `stranded` items.
@@ -920,7 +921,8 @@ def narrow(plan):
             if resolved(run) in owned or resolved(run) in seen:
                 continue
             seen.add(resolved(run))
-            if overseer_of(run)[1]:
+            overseer, group = overseer_of(run)
+            if group:
                 plan.group.append(run)
                 continue
             data = manifest(run)
@@ -930,6 +932,10 @@ def narrow(plan):
             if hold.resumed_since(run):
                 plan.skipped.append((run.name, "あとの run で再開されています"))
                 continue
+            if data["mode"] == "assist" and not overseer:
+                # Preview only. The launcher reads and verifies saved settings itself.
+                launch = sessions.read_json(run / "launch.json")
+                item["saved_role"] = "orchestrator" if isinstance(launch, dict) and launch.get("role") == "orchestrator" else "worker"
         except Exception as error:  # noqa: BLE001 - one run must not stop the others
             plan.skipped.append((run.name, unreadable(error)))
             continue
@@ -1022,23 +1028,26 @@ def switches_for(plan, wanted):
     return switches
 
 
-def switchable():
+def switchable(with_role=False):
     """For the wizard: the sessions a plain resume-all would resume now that may start anew with another
-    agent (not group chat members, which narrow leaves out), as "RUN FOLDER\tAGENT\tLISTING" lines."""
+    agent (not group chat members, which narrow leaves out). Optionally include the role before the listing."""
     with contextlib.redirect_stdout(sys.stderr):  # stdout holds the rows only (the wizard reads each line)
         chosen = open_records()
         plan = narrow(planned(merge(chosen) if len(chosen) > 1 else chosen[0][1]) if chosen else scanned())
     for item in plan.hold + plan.own:
         data = manifest(item["run"])
         if data is not None and data["mode"] == "assist":
-            print("\t".join((str(item["run"]), data["agent"], label(describe(item["run"])))))
+            fields = [str(item["run"]), data["agent"]]
+            if with_role:
+                fields.append(item.get("saved_role", "overseer"))
+            print("\t".join([*fields, label(describe(item["run"]))]))
     return 0
 
 
 def show_switches(plan, switches, names):
     if not switches:
         return
-    print(f"エージェントを切り替えるもの {len(switches)} 件（会話は引き継がず、ほかの設定はそのままで新しい会話を始めます）:")
+    print(f"エージェントを切り替えるもの {len(switches)} 件（会話は引き継がず、上の設定で新しい会話を始めます）:")
     for item in plan.hold + plan.own:
         run = item["run"]
         if str(run) in switches:
@@ -1047,6 +1056,10 @@ def show_switches(plan, switches, names):
 
 
 def show_resume_plan(plan, names):
+    def description(item):
+        role = item.get("role_override", item.get("saved_role"))
+        return describe(item["run"]) + (f"  [role: {role}]" if role else "")
+
     if plan.extensions:
         print(f"拡張が再開するもの {len(plan.extensions)} 件（拡張に再開してもらいます）:")
         ext_lines(plan.extensions)
@@ -1054,7 +1067,7 @@ def show_resume_plan(plan, names):
         print(f"確保ジョブで動いていた対話セッション {len(plan.hold)} 件（同じパーティションの確保ジョブで再開します）:")
         for item in plan.hold:
             ended = f"（最終更新 {last_seen(item['run'])}）"
-            print(text(f"  - [{names[str(item['run'])]}] {describe(item['run'])}  partition={item['partition'] or '既定'}"
+            print(text(f"  - [{names[str(item['run'])]}] {description(item)}  partition={item['partition'] or '既定'}"
                        f"{ended}"))
     own = [item for item in plan.own if item["kind"] == "own"]
     overlap = [item for item in plan.own if item["kind"] == "overlap"]
@@ -1062,13 +1075,15 @@ def show_resume_plan(plan, names):
         print(f"専用のジョブで動いていた対話セッション {len(own)} 件（保存した設定で、専用のジョブで再開します）:")
         for item in own:
             kind = "監督セッション  " if item["overseer"] else ""
-            print(text(f"  - [{names[str(item['run'])]}] {kind}{describe(item['run'])}（最終更新 {last_seen(item['run'])}）"))
+            print(text(f"  - [{names[str(item['run'])]}] {kind}{description(item)}（最終更新 {last_seen(item['run'])}）"))
     if overlap:
         print(f"ほかのジョブに overlap していた対話セッション {len(overlap)} 件（重ねた先のジョブは記録していないので、元のジョブがまだ動いていても専用のジョブで再開します。"
               "CPU・GPU・パーティションは保存されていないので、既定の値になります）:")
         for item in overlap:
             kind = "監督セッション  " if item["overseer"] else ""
-            print(text(f"  - [{names[str(item['run'])]}] {kind}{describe(item['run'])}（最終更新 {last_seen(item['run'])}）"))
+            print(text(f"  - [{names[str(item['run'])]}] {kind}{description(item)}（最終更新 {last_seen(item['run'])}）"))
+    if any(item.get("role_override", item.get("saved_role")) == "orchestrator" for item in plan.hold + plan.own):
+        print("Orchestrator モードでは、他の CLI に作業内容やファイルを送り、各社の利用枠を消費します。")
     if plan.group:
         print("グループチャットのセッション（agentrun group resume で再開します）:")
         for run in plan.group:
@@ -1130,18 +1145,18 @@ def resume_lock():
         yield
 
 
-def resume_all(choice="", scan=False, yes=False, attach=True, dry_run=False, switches=None):
+def resume_all(choice="", scan=False, yes=False, attach=True, dry_run=False, switches=None, role=None):
     """SWITCHES: {RUN: AGENT} of resume-all's --agent options (parse_switches)."""
     if not shutil.which("tmux"):
         raise ValueError("tmux が見つかりません。ログインノードに tmux が必要です")
     running_jobs()  # Slurm must answer: what is cut off is judged from it
     if dry_run:
-        rc, first = resume_from(choice, scan, yes, dry_run, switches or {})
+        rc, first = resume_from(choice, scan, yes, dry_run, switches or {}, role)
     else:
         # Held from before the record is chosen until it says what was resumed: a second resume-all
         # (the wizard, another terminal) waiting at its prompt can never resume the same things again.
         with resume_lock():
-            rc, first = resume_from(choice, scan, yes, dry_run, switches or {})
+            rc, first = resume_from(choice, scan, yes, dry_run, switches or {}, role)
     if first is None:
         return rc
     if not attach or not sys.stdin.isatty():
@@ -1151,7 +1166,7 @@ def resume_all(choice="", scan=False, yes=False, attach=True, dry_run=False, swi
     return rc or entered
 
 
-def resume_from(choice, scan, yes, dry_run, wanted):
+def resume_from(choice, scan, yes, dry_run, wanted, role=None):
     """Choose, show, confirm and resume; returns (exit code, first new window or None). WANTED: {RUN: AGENT}."""
     chosen = []
     if choice:
@@ -1175,6 +1190,12 @@ def resume_from(choice, scan, yes, dry_run, wanted):
     plan = narrow(plan)
     switches = switches_for(plan, wanted)
     windows = plan.hold + plan.own
+    if role:
+        eligible = [item for item in windows if "saved_role" in item]
+        for item in eligible:
+            item["role_override"] = role
+        if not eligible:
+            print("--role の対象になる通常の対話セッションはありません。")
     names = dict(zip((str(item["run"]) for item in windows),
                      hold.window_names([item["run"] for item in windows], switches)))
     show_resume_plan(plan, names)
@@ -1244,6 +1265,16 @@ def open_all(plan, names, switches=None):
     window or None, results): 2 when no hold job could be had (nothing was opened). SWITCHES: {str(run):
     agent} of the sessions that start anew with another agent (switches_for)."""
     switches = switches or {}
+
+    def window_options(item):
+        options = []
+        agent = switches.get(str(item["run"]))
+        if agent:
+            options += ["--agent", agent]
+        if "role_override" in item:
+            options += ["--role", item["role_override"]]
+        return options
+
     results, failed = {}, False
     jobs = {}
     if plan.hold or plan.extensions:
@@ -1295,12 +1326,10 @@ def open_all(plan, names, switches=None):
                                 print(text(f"{run.name} は再開しませんでした: {reason}"))
                                 results[str(run)] = "already resumed"
                                 continue
-                            words = None
-                            if str(run) in switches:
-                                words = lambda _run, job=job, agent=switches[str(run)]: [
-                                    "resume", _run.name, "--overlap", job, "--agent", agent]
+                            words = ["resume", run.name, "--overlap", job, *window_options(item)]
                             created = hold.open_resume_windows([run], job, folder=folder, start=index,
-                                                               names=[names[str(run)]], taken=taken, words=words)
+                                                               names=[names[str(run)]], taken=taken,
+                                                               words=lambda _run, words=words: words)
                             first = first or created[0]
                             index += 1
                             results[str(run)] = "resumed"
@@ -1318,9 +1347,7 @@ def open_all(plan, names, switches=None):
             run = item["run"]
             # A plain resume, as hold resume's windows: the launcher decides itself whether the run
             # resumes as an overseer, and asks first when it cannot trust what the run's folder says.
-            words = ["resume", str(run), "--no-hold"]
-            if str(run) in switches:
-                words += ["--agent", switches[str(run)]]
+            words = ["resume", str(run), "--no-hold", *window_options(item)]
             try:
                 reason = resumed_meanwhile(run)
                 if reason:
@@ -1374,10 +1401,12 @@ def main(argv=None):
     p.add_argument("--scan", action="store_true")
     p.add_argument("--agent", dest="switches", action="append", default=[], metavar="RUN=AGENT",
                    help="start that session anew with AGENT (run ID or session name; repeatable)")
-    sub.add_parser("switchable")
+    p.add_argument("--role", choices=("orchestrator", "worker"),
+                   help="override the saved role of all ordinary interactive assist sessions")
+    sub.add_parser("switchable").add_argument("--with-role", action="store_true")
     args = parser.parse_args(argv)
     if args.action == "switchable":
-        return switchable()
+        return switchable(args.with_role)
     if args.action == "stop":
         if args.wait < 0:
             raise ValueError("--wait には 0 以上の秒数を指定してください")
@@ -1385,7 +1414,7 @@ def main(argv=None):
     if args.choice and args.scan:
         raise ValueError("--from と --scan は一緒に指定できません")
     return resume_all(args.choice, args.scan, args.yes, attach=not args.no_attach, dry_run=args.dry_run,
-                      switches=parse_switches(args.switches))
+                      switches=parse_switches(args.switches), role=args.role)
 
 
 if __name__ == "__main__":
