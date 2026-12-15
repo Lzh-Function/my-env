@@ -154,7 +154,7 @@ def safe_file(path, roots):
     return path
 
 
-def read_file(path, roots, *, limit=None):
+def read_file(path, roots, *, limit=None, single_link=False):
     limit = MAX_FILE if limit is None else min(limit, MAX_FILE)
     path = safe_file(path, roots)
     root = next(r for r in roots if path.is_relative_to(r))
@@ -182,10 +182,14 @@ def read_file(path, roots, *, limit=None):
         raise NotRegularFile("Input is not a regular file: " + str(path))
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
+        if single_link and before.st_nlink != 1:
+            raise ValueError("Hard-linked inputs are not supported")
         if before.st_size > limit:
             raise InputTooLarge(path, before.st_size)
         content = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
+        if single_link and (after.st_nlink != 1 or before.st_ctime_ns != after.st_ctime_ns):
+            raise ValueError("Input changed while being read")
         if len(content) > limit:
             raise InputTooLarge(path, len(content))
         if (

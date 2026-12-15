@@ -95,6 +95,11 @@ class Team(Fixture):
 
 
 class SharedTurns(Team):
+    def test_artifact_reads_are_unavailable_to_worker_sessions(self):
+        (self.workspace / "train.log").write_text("elapsed=123")
+        with self.assertRaisesRegex(ValueError, "Unknown delegation action"):
+            self.service().call("read_artifact", {"path": "train.log"})
+
     def test_reader_and_writer(self):
         service = self.service()
         for role in ("read", "write"):
@@ -305,6 +310,64 @@ class Tasks(Configured):
         self.assertEqual(first["content"] + second["content"], "文" * 33000)
         self.assertFalse(self.s.coordinator.pool.quarantine)
 
+    def test_artifact_is_parent_only_and_never_becomes_evidence(self):
+        from review_snapshot import digest
+        from shared_workspace import evidence
+        name = "benchmark/results/t1-raw-20261210/logs/train.log"
+        log = self.workspace / name
+        log.parent.mkdir(parents=True)
+        (self.workspace / ".gitignore").write_text("benchmark/results/\n")
+        text = "測定🧪" * 19000 + "\nelapsed=123.456"
+        log.write_text(text)
+        with self.assertRaisesRegex(ValueError, "delegate_read_artifact"):
+            self.s.call("read", dict(path=name))
+        with self.assertRaises(ValueError):
+            self.s.call("read", dict(path=name, allow_ignored=True))
+        first = self.s.call("read_artifact", dict(path=name))
+        self.assertTrue(first["parent_only"])
+        self.assertEqual(first["sha256"], digest(text.encode()))
+        self.assertEqual(first["bytes"], len(text.encode()))
+        self.assertEqual(first["next_offset"], 32768)
+        cursor = dict(path=name, offset=first["next_offset"], sha256=first["sha256"])
+        second = self.s.call("read_artifact", cursor)
+        self.assertEqual(first["content"] + second["content"], text)
+        self.assertIsNone(second["next_offset"])
+        self.assertFalse(self.s.coordinator.path.exists())  # no task record for a parent read
+        log.write_text(text + "\nmore")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.s.call("read_artifact", cursor)
+        for bad in ({"offset": 2}, {"offset": -1}, {"tail": True}, {"offset": False},
+                    {"tail": 0}, {"tail": 32769}, {"tail": 1, "offset": 2}, {"paths": [name]}):
+            with self.subTest(args=bad), self.assertRaises(ValueError):
+                self.s.call("read_artifact", dict(path=name, **bad))
+        with self.assertRaisesRegex(ValueError, "Ignored files"):
+            evidence(self.workspace, [name])
+        job = self.submit("ignored", paths=[name])
+        failed = self.wait(job["task_id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertNotIn("launched_at", failed["attempts"][0])
+        self.assertNotIn("elapsed=123.456", json.dumps(failed))
+        self.assertNotIn("elapsed=123.456", self.s.coordinator.path.read_text())
+        log.write_text("x" * (3 * 1024 * 1024) + "測定終了")
+        last = self.s.call("read_artifact", dict(path=name, tail=4))
+        self.assertEqual(last["content"], "測定終了")
+        self.assertIsNone(last["next_offset"])
+
+    def test_artifact_read_refuses_writers_and_unsafe_state(self):
+        from shared_lease import child_lease
+        args = {"path": "train.log"}
+        (self.workspace / "train.log").write_text("elapsed=17")
+        with child_lease(self.runs, True, threading.Event()), self.assertRaisesRegex(ValueError, "busy"):
+            self.s.call("read_artifact", args)
+        marker = self.runs / "orchestration/owner-d-test"
+        marker.touch()
+        with self.assertRaisesRegex(ValueError, "busy"):
+            self.s.call("read_artifact", args)
+        marker.unlink()
+        self.s.coordinator.pool.quarantine = True
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            self.s.call("read_artifact", args)
+
     def codex_readers(self, marker):
         self.policy["profiles"]["primary"] = dict(agent="codex", model=MODELS["codex"], effort="high")
         self.update()
@@ -317,6 +380,8 @@ class Tasks(Configured):
         return patch.object(Reviewer, "prepare_input_transport", simulate)
 
     def test_three_codex_investigations_share_with_parent_without_nested_mounts(self):
+        (self.workspace / ".gitignore").write_text("*.log\n")
+        (self.workspace / "run.log").write_text("only parent sees this")
         arrived = threading.Barrier(4, timeout=25)
         release = threading.Event()
         turn = Reviewer.turn
@@ -333,6 +398,9 @@ class Tasks(Configured):
             try:
                 arrived.wait()
                 self.assertEqual(self.s.call("read", {"path": "README.md"})["content"], "hello\n")
+                result = self.s.call("read_artifact", {"path": "run.log"})
+                self.assertEqual(result["content"], "only parent sees this")
+                self.assertFalse(any(self.runs.glob("delegations/*/input/source/run.log")))
                 parent_hook(dict(tool_name="Read", tool_input={"file_path": "README.md"}), True, self.runs)
                 parent_hook(dict(tool_name="Read", tool_input={"file_path": "README.md"}), False, self.runs)
                 with self.assertRaisesRegex(ValueError, "busy"):
@@ -541,6 +609,8 @@ class Tasks(Configured):
         self.wait(hanging, "running")
         with self.assertRaisesRegex(ValueError, "busy"):
             self.s.call("read", {"path": "README.md"})
+        with self.assertRaisesRegex(ValueError, "busy"):
+            self.s.call("read_artifact", {"path": "run.log"})
         queued = self.submit("z")["task_id"]
         self.control(queued, "cancel")
         self.assertEqual(self.wait(queued)["attempts"], [])
@@ -827,6 +897,16 @@ class Matrix(Configured):
         key = json.loads(cli(*request).stdout)["task_id"]
         with patch.object(delegate_mcp.client, "RUNTIME", self.socket_dir):
             self.assertEqual(delegate_mcp.delegate_read("README.md"), json.loads(cli("read", "README.md").stdout))
+            (self.workspace / ".gitignore").write_text("*.log\n")
+            (self.workspace / "train.log").write_text("文" * 33000 + "time 1.4")
+            tail = json.loads(cli("read-artifact", "train.log", "--tail", "8").stdout)
+            self.assertEqual(tail["content"], "time 1.4")
+            self.assertEqual(delegate_mcp.delegate_read_artifact("train.log", tail=8), tail)
+            continued = cli("read-artifact", "train.log", "--offset", "32768", "--sha256", tail["sha256"])
+            self.assertEqual(delegate_mcp.delegate_read_artifact("train.log", offset=32768, sha256=tail["sha256"]),
+                             json.loads(continued.stdout))
+            for role in ("delegate", "reviewer"):
+                cli("read-artifact", "train.log", env={"AGENTRUN_ROLE": role}, expected=3)
             self.assertEqual(delegate_mcp.delegate_task_status(key, wait_seconds=20)["status"], "verified")
             self.assertEqual(delegate_mcp.delegate_task_wait([key]), json.loads(cli("task-wait", key).stdout))
             self.assertEqual(json.loads(cli("task-status", key, "--wait-seconds", "20").stdout)["status"], "verified")

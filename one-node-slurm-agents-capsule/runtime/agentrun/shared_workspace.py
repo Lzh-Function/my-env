@@ -43,7 +43,8 @@ def evidence(repo, paths):
             if exc.returncode != 1:
                 raise
         else:
-            require(not ignored, "Ignored files cannot be used as evidence")
+            require(not ignored, "Ignored files cannot be used as evidence. The parent can inspect "
+                    "an explicit experiment log privately with delegate_read_artifact.")
         status = git(repo, "--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v1",
                      "--no-renames", "-z", "--untracked-files=normal", "--", *paths, binary=True)
         status = status.decode("utf-8", "backslashreplace")

@@ -26,6 +26,52 @@ class Evidence(unittest.TestCase):
         self.assertNotEqual(before, evidence(self.repo, paths)[0])
         self.assertEqual(evidence(self.repo, [])[0]["hashes"], {})
 
+    def test_parent_logs_use_exact_regular_paths_and_never_alias_private_files(self):
+        import os
+        import parent_artifact
+        from review_snapshot import MAX_FILE
+        for name in ("train.log", "slurm-12.out", "job.err", "results/metrics.csv", "outputs/data.tsv",
+                     "logs/eval.jsonl"):
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"elapsed=12")
+            self.assertEqual(parent_artifact.read(self.repo, name), b"elapsed=12")
+        for name in ("../train.log", "/tmp/train.log", "logs//eval.jsonl", "logs/./eval.jsonl",
+                     "logs/../train.log", r"logs\train.log", ":/train.log"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parent_artifact.read(self.repo, name)
+        for name in (".env.log", ".ssh/key.log", "SECRETS/train.log", "logs/credentials.log", "id_rsa.log",
+                     "results/auth.json", "logs/API_KEY.log", "env.pem", "my.csv", "logs/notes.txt",
+                     "logs/*.log", "logs/name?.log", "logs/m[12].log", "logs/{a,b}.log"):
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("private")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parent_artifact.read(self.repo, name)
+        (self.repo / "link.log").symlink_to("train.log")
+        (self.repo / "linked").symlink_to("logs")
+        os.link(self.repo / "target", self.repo / "hard.log")
+        (self.repo / "directory.log").mkdir()
+        os.mkfifo(self.repo / "pipe.log")
+        with (self.repo / "large.log").open("wb") as f:
+            f.truncate(MAX_FILE + 1)
+        for name in ("link.log", "linked/eval.jsonl", "hard.log", "directory.log", "pipe.log", "large.log"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parent_artifact.read(self.repo, name)
+
+    def test_parent_log_checks_the_whole_file_even_on_tail_and_later_pages(self):
+        import parent_artifact
+        from review_snapshot import digest
+        for sample in (b"\xff", b"\0", b"PASSWORD = withheld", b'{"access_token": "withheld"}',
+                       b"Authorization: Bearer withheld", b"API_KEY=withheld", b"-----BEGIN PRIVATE KEY-----",
+                       b"AWS_SECRET_ACCESS_KEY=withheld", b"https://user:withheld@example.invalid/log"):
+            raw = b"x" * (parent_artifact.PAGE - 2) + b"\n" + sample + b"\nElapsed: 5s"
+            for args in (dict(), dict(tail=5), dict(offset=parent_artifact.PAGE, sha256=digest(raw))):
+                with self.subTest(sample=sample, args=args), self.assertRaises(ValueError) as error:
+                    parent_artifact.page(raw, "run.log", **args)
+                self.assertNotIn("withheld", str(error.exception))
+        self.assertEqual(parent_artifact.page(b"", "job.log", tail=10)["content"], "")
+
     def test_maximum_scope_audit_manifest_is_line_addressable(self):
         import json
         import task_review
@@ -189,6 +235,8 @@ class Lease(unittest.TestCase):
             parent_hook(read, True, run)
             parent_hook(read, False, run)
             parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate read a"}), True, run)
+            artifact = "agent-delegate read-artifact 'results/time 1.log' --tail 500"
+            parent_hook(dict(tool_name="Bash", tool_input={"command": artifact}), True, run)
             # A scoped writer shares locks with other scoped writers. It still excludes the parent.
             marker = run / "orchestration/owner-d-writer"
             marker.touch()
@@ -203,6 +251,8 @@ class Lease(unittest.TestCase):
             confirm = 'agent-delegate task-control t-1 confirm --message "テスト 3 件成功"'
             parent_hook(dict(tool_name="Bash", tool_input={"command": confirm}), True, run)
             for command in ("agent-delegate policy; touch a", "agent-delegate read a > b", "cat a",
+                            artifact + " > x", artifact + "; touch a", artifact + " | cat",
+                            "agent-delegate read-artifact $(touch a)", "agent-delegate read-artifact logs/*.log",
                             "agent-delegate session-log 'ok' >> a", "agent-delegate session-log \"$(touch a)\"",
                             "agent-delegate task-wait t-1; touch a", "echo ok >> /runs/live/session_log.md",
                             confirm + " > a", confirm + ' "$(touch a)"',

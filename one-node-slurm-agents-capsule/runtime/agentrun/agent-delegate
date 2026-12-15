@@ -302,6 +302,12 @@ def main():
     read = sub.add_parser("read", help="Read one relative UTF-8 workspace file while investigations run")
     read.add_argument("path")
     read.add_argument("--offset", type=int, default=0, help="Character offset from a previous next_offset")
+    artifact = sub.add_parser("read-artifact", help="Parent only. Read an exact experiment log, including ignored logs")
+    artifact.add_argument("path", help="One literal workspace-relative log path")
+    position = artifact.add_mutually_exclusive_group()
+    position.add_argument("--offset", type=int, help="Continue at next_offset with --sha256")
+    position.add_argument("--tail", type=int, metavar="CHARS", help="Read the last 1-32768 characters")
+    artifact.add_argument("--sha256", help="Require the same file contents as the previous page")
     task = sub.add_parser("task", help="Submit work to the interactive orchestrator")
     for field in ("task", "capability"):
         task.add_argument("--" + field, required=True)

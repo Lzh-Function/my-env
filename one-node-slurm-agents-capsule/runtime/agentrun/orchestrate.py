@@ -10,6 +10,7 @@ from pathlib import Path
 
 import delegate_config
 import inbox
+import parent_artifact
 import safe_files
 import scoped_edits
 import task_report
@@ -22,7 +23,8 @@ from shared_turn import run_turn, sweep
 from shared_workspace import evidence, validate_paths
 from task_pool import TaskPool
 
-ACTIONS = {"policy", "read", "session_log", "task", "task_status", "task_wait", "task_result", "task_control"}
+ACTIONS = {"policy", "read", "read_artifact", "session_log", "task", "task_status", "task_wait",
+           "task_result", "task_control"}
 LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
 NEXT = {"needs_scope": "scope", "needs_input": "reply", "verified": "confirm", "changes_requested": "repair",
@@ -237,6 +239,8 @@ class Coordinator:
         return self.tasks[key]
 
     def call(self, action, args):
+        if action in ("read", "read_artifact"):
+            return self.read(args, artifact=action == "read_artifact")
         if action == "session_log":
             # Run metadata only. A failed log write must not quarantine the workspace.
             keys(args, "summary progress", action)
@@ -265,11 +269,10 @@ class Coordinator:
                         quarantined=self.pool.quarantine,
                         hook_setup=None if ready else HOOK_SETUP,
                         investigation="Concurrent even on one provider. Captured files only, no commands. "
-                                      "Use delegate_read for parent reads while waiting.",
+                                      "Use delegate_read for parent reads while waiting. For an exact experiment "
+                                      "log, including Git-ignored logs, use delegate_read_artifact (parent only).",
                         classification=policy.classification, rules=policy.rules,
                         profiles=policy.profiles, limits=policy.limits)
-        if action == "read":
-            return self.read(args)
         if action == "task_wait":
             keys(args, "task_ids timeout", action)
             ids, timeout = args.get("task_ids"), args.get("timeout", 300)
@@ -359,20 +362,25 @@ class Coordinator:
             raise
         return self.summary(task)
 
-    def read(self, args):
-        """One deterministic parent read, held under the pool lock through the snapshot."""
-        keys(args, "path offset", "read")
+    def read(self, args, *, artifact=False):
+        """Keep writers out through the snapshot, then inspect the private bytes outside the pool lock."""
+        keys(args, "path offset tail sha256" if artifact else "path offset", "read")
         path, offset = args.get("path"), args.get("offset", 0)
-        paths = validate_paths([path])
         require(type(offset) is int and offset >= 0, "Expected a nonnegative character offset")
-        require(not self.pool.quarantine and not self.pool.closed, "Workspace ownership uncertain")
-        require(not any(route["access"] == "write" for route, _, _ in self.pool.active.values()),
-                "Workspace busy. Wait for the writer with delegate_task_status.")
-        try:
-            with parent_read(self.service.runs):
-                state, files = evidence(self.service.workspace, paths)
-        except OSError as error:
-            raise ValueError("Cannot read the requested workspace file") from error
+        with self.pool.lock:
+            require(not self.pool.quarantine and not self.pool.closed, "Workspace ownership uncertain")
+            require(not any(route["access"] == "write" for route, _, _ in self.pool.active.values()),
+                    "Workspace busy. Wait for the writer to finish.")
+            try:
+                with parent_read(self.service.runs):
+                    if artifact:
+                        raw = parent_artifact.read(self.service.workspace, path)
+                    else:
+                        state, files = evidence(self.service.workspace, [path])
+            except OSError as error:
+                raise ValueError("Cannot read the requested workspace file") from error
+        if artifact:
+            return parent_artifact.page(raw, **args)
         require(path in files, "File not found")
         text = files[path].decode("utf-8")
         require("\x00" not in text and offset <= len(text), "Expected UTF-8 text and an offset within the file")
