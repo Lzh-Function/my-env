@@ -22,6 +22,7 @@ sys.path.insert(0, str(LAUNCHER.parent))
 import extensions  # noqa: E402
 import hold  # noqa: E402
 import all_sessions  # noqa: E402
+import tmux_windows  # noqa: E402
 
 HELPER = LAUNCHER.with_name("all_sessions.py")
 
@@ -477,6 +478,72 @@ class ResumeAllTests(AllSessionsBase):
         while time.time() < deadline and len(self.order.read_text().splitlines() if self.order.exists() else []) < count:
             time.sleep(0.2)
         return self.order.read_text().splitlines()
+
+    def waiting_tab(self, run, name, kind="session"):
+        body = [f'tmux set-option -p -t "$TMUX_PANE" @agentrun_last_run {shlex.quote(str(run))}',
+                *tmux_windows.session_body(self.root, ["true"])]
+        script = tmux_windows.write_script(body, name="session")
+        window = tmux_windows.add_window(name, self.root, script, kind=kind, repo=self.second)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if tmux_windows.tmux("show-options", "-pqv", "-t", window, "@agentrun_finished").strip():
+                return window
+            time.sleep(.05)
+        self.fail("The previous tab never reached its Enter prompt")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_resume_all_replaces_only_matching_finished_tabs_without_name_suffixes(self):
+        runs = self.everything()
+        self.env["TEST_SCANCEL_ENDS"] = "1"
+        self.tool("stop", "--yes", "--wait", "30")
+        self.set_jobs({"8100": {"name": "train"}})
+        fake, env = self.fake_root(), self.tmux_env()
+        with mock.patch.dict(os.environ, env, clear=True):
+            tmux_windows.ensure_session(self.root)
+            old = [self.waiting_tab(runs["held"], "second repo·codex"),
+                   self.waiting_tab(runs["own"], "second repo·codex-2"),
+                   self.waiting_tab(runs["boss"], "監督·claude", "overseer")]
+            self.waiting_tab(runs["member"], "unrelated")
+            self.waiting_tab(runs["own"], "group", "group")
+            self.waiting_tab(runs["own"], "editor", "editor")
+            active = self.waiting_tab(runs["held"], "active")
+            tmux_windows.mark(active, runs["held"])
+            split = self.waiting_tab(runs["held"], "split")
+            tmux_windows.tmux("split-window", "-d", "-t", split, "sleep 60")
+            linked = self.waiting_tab(runs["own"], "linked")
+            tmux_windows.tmux("new-session", "-d", "-s", "other")
+            tmux_windows.tmux("link-window", "-s", linked, "-t", "=other:")
+            before = self.windows(env)
+            rc, text = self.resume(env, fake, dry_run=True)
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(self.windows(env), before)
+            with mock.patch.object(all_sessions, "confirm", return_value=False):
+                rc, text = self.resume(env, fake)
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(self.windows(env), before)
+            rc, text = self.resume(env, fake)
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(len(self.logged(5)), 5)
+            ids = tmux_windows.tmux("list-windows", "-t", "=agentrun", "-F", "#{window_id}").splitlines()
+            self.assertTrue(set(old).isdisjoint(ids), ids)
+            self.assertCountEqual(self.windows(env), before + ["second repo·codex-3"])
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_failed_reopen_preserves_old_tab_and_rechecks_pane_before_closing(self):
+        runs = self.outage()
+        fake, env = self.fake_root(), self.tmux_env()
+        with mock.patch.dict(os.environ, env, clear=True):
+            tmux_windows.ensure_session(self.root)
+            previous = self.waiting_tab(runs["crashed"], "existing")
+            with mock.patch.object(hold, "open_resume_windows", side_effect=RuntimeError("launch failed")):
+                rc, text = self.resume(env, fake, scan=True)
+            self.assertEqual(rc, 1, text)
+            self.assertIn("existing", self.windows(env))
+            panes = tmux_windows.finished_panes([runs["crashed"]])[str(runs["crashed"])]
+            tmux_windows.tmux("respawn-pane", "-k", "-t", previous, "sleep 60")
+            tmux_windows.close_finished(panes)
+            self.assertIn("existing", self.windows(env))
+            self.assertFalse(tmux_windows.finished_panes([runs["crashed"]]))
 
     @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
     def test_only_the_ordinary_assist_windows_receive_the_role_override(self):

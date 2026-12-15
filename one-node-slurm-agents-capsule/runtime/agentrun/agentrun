@@ -2754,6 +2754,11 @@ mark_tmux_window() {
     if [ -n "${1:-}" ]; then
         timeout 5s tmux set-option -w -t "$TMUX_PANE" @agentrun_run "$(readlink -f "$1")" >/dev/null 2>&1 200>&- || true
     else
+        # Keep the actual run (a resume allocated a new one) for the outer window
+        # script. It will mark its pane finished only after this launcher exits.
+        if [ "${IN_TMUX_WINDOW:-0}" = 1 ]; then
+            timeout 5s tmux set-option -pF -t "$TMUX_PANE" @agentrun_last_run '#{@agentrun_run}' >/dev/null 2>&1 200>&- || true
+        fi
         timeout 5s tmux set-option -wu -t "$TMUX_PANE" @agentrun_run >/dev/null 2>&1 200>&- || true
     fi
 }

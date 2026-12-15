@@ -1308,6 +1308,19 @@ def open_all(plan, names, switches=None):
     windows = plan.hold + plan.own
     if windows:
         taken = hold.tmux_names()
+        finished = tmux_windows.finished_panes(item["run"] for item in windows)
+
+        def reopen(run, job, words, **options):
+            nonlocal taken
+            previous = finished.get(os.path.realpath(run), [])
+            # Reuse the old label without accumulating -2, -3, ... on every resume.
+            reserved = taken - {name for _, _, name in previous}
+            [created] = hold.open_resume_windows([run], job, start=index, names=[names[str(run)]], taken=reserved,
+                                                words=lambda _: words, **options)
+            tmux_windows.close_finished(previous)
+            taken = reserved
+            return created
+
         print()
         by_folder = {}
         for item in plan.hold:
@@ -1327,10 +1340,8 @@ def open_all(plan, names, switches=None):
                                 results[str(run)] = "already resumed"
                                 continue
                             words = ["resume", run.name, "--overlap", job, *window_options(item)]
-                            created = hold.open_resume_windows([run], job, folder=folder, start=index,
-                                                               names=[names[str(run)]], taken=taken,
-                                                               words=lambda _run, words=words: words)
-                            first = first or created[0]
+                            created = reopen(run, job, words, folder=folder)
+                            first = first or created
                             index += 1
                             results[str(run)] = "resumed"
                         except Exception as error:  # noqa: BLE001 - the other windows still open
@@ -1354,9 +1365,8 @@ def open_all(plan, names, switches=None):
                     print(text(f"{run.name} は再開しませんでした: {reason}"))
                     results[str(run)] = "already resumed"
                     continue
-                created = hold.open_resume_windows([run], "", start=index, names=[names[str(run)]], taken=taken,
-                                                   scripts=scripts, words=lambda _run, words=words: words)
-                first = first or created[0]
+                created = reopen(run, "", words, scripts=scripts)
+                first = first or created
                 index += 1
                 results[str(run)] = "resumed"
             except Exception as error:  # noqa: BLE001 - the other windows still open

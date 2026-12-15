@@ -447,7 +447,7 @@ def enter(window=None):
         return 0
     rc = subprocess.run(["tmux", "attach-session", "-t", TARGET]).returncode
     if rc == 0:
-        print(f"tmux から抜けました。セッションは動いたままです（戻るには agentrun attach）。")
+        print("tmux から抜けました。セッションは動いたままです（戻るには agentrun attach）。")
     return rc
 
 
@@ -457,7 +457,7 @@ def switch(target):
     try:
         tmux("switch-client", "-t", target)
     except TmuxError:
-        print(f"この tmux の画面を切り替えられませんでした。agentrun attach で開けます。", file=sys.stderr)
+        print("この tmux の画面を切り替えられませんでした。agentrun attach で開けます。", file=sys.stderr)
     return 0
 
 
@@ -470,6 +470,10 @@ def session_body(cwd, argv, banner=""):
         lines.append(f"printf '%s\\n' {shlex.quote(banner)}")
     return lines + [f"_AGENTRUN_IN_WINDOW=1 {command}",
                     "_rc=$?",
+                    'if [ -n "${TMUX_PANE:-}" ]; then',
+                    '    tmux set-option -pF -t "$TMUX_PANE" @agentrun_finished '
+                    '"#{pane_pid}:#{@agentrun_last_run}" 2>/dev/null || true',
+                    'fi',
                     "printf '\\n\\033[1m%s（exit=%s）。Enter で窓を閉じます。\\033[0m' 'この窓のセッションは終わりました' \"$_rc\"",
                     "read -r _ || true"]
 
@@ -494,6 +498,78 @@ def open_session(run, cwd, name, argv, kind="session", repo=None, agent=""):
     except TmuxError as error:
         print(f"tmux の窓に移れませんでした（agentrun attach で開けます）: {error}", file=sys.stderr)
         return 0
+
+
+# ---------------------------------------------------------------------------
+# Retiring the previous run's Enter prompt (resume-all only)
+# ---------------------------------------------------------------------------
+
+def legacy_finished_run(pane, command):
+    """Older launchers cleared @agentrun_run. Require our private wrapper and
+    both final lines, including the full run path, for these panes."""
+    try:
+        words = shlex.split(command)
+        if len(words) == 1:  # tmux versions that quote the entire shell command
+            words = shlex.split(words[0])
+        if len(words) != 2 or words[0] != "bash":
+            return ""
+        script = Path(words[1]).relative_to(Path.home() / ".agentrun").as_posix()
+    except ValueError:
+        return ""
+    if not re.fullmatch(r"tmux-windows/(?:session|overseer)-[0-9a-f]{12}\.sh|"
+                        r"(?:hold-resume/[0-9a-f]{32}|stop-all/windows)/[^/]+-[0-9a-f]{8}\.sh", script):
+        return ""
+    tail = tmux("capture-pane", "-p", "-J", "-t", pane).rstrip()
+    match = re.search(r"(?:^|\n)agentrun: 後片付けが終わりました。対話セッション終了（exit=(\d+)）。実行記録: (/[^\n]+)"
+                      r"\n+この窓のセッションは終わりました（exit=\1）。Enter で窓を閉じます。$", tail)
+    return match[2] if match else ""
+
+
+# Only unlinked, single-pane windows of our own session. Never touch a shell,
+# the editor, a group window, or a pane still running a launch.
+IDLE_PANE = ("#{session_name}:#{window_panes}:#{window_linked}:#{pane_dead}:"
+             "#{@agentrun_shell}:#{@agentrun_active}:#{@agentrun_run}:#{@agentrun_kind}:#{pane_pid}")
+
+
+def finished_panes(runs):
+    """Snapshot *before* creating replacements so even an instant failure stays visible."""
+    wanted = {os.path.realpath(run) for run in runs}
+    found = {}
+    try:
+        rows = tmux("list-panes", "-s", "-t", TARGET, "-F",
+                    "#{pane_id}\t" + IDLE_PANE + "\t#{@agentrun_finished}\t#{window_name}\t#{pane_start_command}")
+    except (TmuxError, UnicodeError):
+        return found
+    for line in rows.splitlines():
+        parts = line.split("\t", 4)
+        if len(parts) != 5:
+            continue
+        pane, state, finished, name, command = parts
+        idle = re.fullmatch(SESSION + r":1:0:0::::(?:session|overseer):(\d+)", state)
+        if not idle or not re.fullmatch(r"%\d+", pane):
+            continue
+        if finished:
+            pid, _, run = finished.partition(":")
+            if pid != idle[1]:  # respawn-pane keeps the pane id and its options
+                continue
+        else:
+            try:
+                run = legacy_finished_run(pane, command)
+            except (TmuxError, UnicodeError):
+                continue
+        if run in wanted:
+            found.setdefault(run, []).append((pane, state, name))
+    return found
+
+
+def close_finished(panes):
+    for pane, state, _ in panes:
+        try:
+            # Check again in tmux, targeting the original pane id, never a name or index.
+            tmux("if-shell", "-F", "-t", pane, "#{==:" + IDLE_PANE + "," + state + "}",
+                 "kill-pane -t " + pane)
+        except TmuxError:
+            pass  # the old tab may already be gone, and the new one is up
 
 
 # ---------------------------------------------------------------------------

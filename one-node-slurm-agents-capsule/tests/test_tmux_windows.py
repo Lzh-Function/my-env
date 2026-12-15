@@ -306,6 +306,15 @@ class WindowTests(Base):
         [run] = self.runs()
         # The session ended: its window no longer counts as the run's.
         self.assertEqual(self.tmux("show-options", "-wqv", "-t", window, "@agentrun_run").strip(), "")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            finished = tmux_windows.finished_panes([run])
+            self.assertEqual(finished[str(run)][0][2], "my repo·codex")
+            # The pane remembers its completed run even after the live option is cleared.
+            self.assertTrue(self.tmux("show-options", "-pqv", "-t", window, "@agentrun_finished").strip()
+                            .endswith(":" + str(run)))
+            # An Enter prompt left by the previous version has no finished marker.
+            self.tmux("set-option", "-pu", "-t", window, "@agentrun_finished")
+            self.assertEqual(tmux_windows.finished_panes([run]), finished)
         attach = f"{shlex.quote(str(LAUNCHER))} attach {run.name}; echo ATTACHED=$?"
         self.tmux("send-keys", "-t", "=mine:0", attach, "Enter")
         self.wait(lambda: "ATTACHED=1" in self.pane("=mine:0"), "attach to refuse")
