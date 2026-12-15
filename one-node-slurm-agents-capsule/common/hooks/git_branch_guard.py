@@ -13,8 +13,7 @@ def block(reason: str) -> int:
     return 2
 
 
-def main() -> int:
-    raw = sys.stdin.read()
+def check(raw: str) -> int:
     try:
         payload = json.loads(raw)
         cmd = payload.get("tool_input", {}).get("command", "")
@@ -35,4 +34,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(check(sys.stdin.read()))

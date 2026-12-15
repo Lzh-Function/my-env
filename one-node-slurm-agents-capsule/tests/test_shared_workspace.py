@@ -26,6 +26,27 @@ class Evidence(unittest.TestCase):
         self.assertNotEqual(before, evidence(self.repo, paths)[0])
         self.assertEqual(evidence(self.repo, [])[0]["hashes"], {})
 
+    def test_maximum_scope_audit_manifest_is_line_addressable(self):
+        import json
+        import task_review
+        from review_snapshot import canonical
+        from shared_turn import supply
+        paths = [f"{'a'*245}/{'b'*245}/file-{n:02}.txt" for n in range(64)]
+        for name in paths:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        snapshot, files = evidence(self.repo, paths)
+        task_review.remember(self.repo, snapshot, files)
+        spec = dict(paths=paths, original=snapshot, expected=snapshot)
+        manifest, sections = task_review.inputs(self.repo, spec, snapshot, files)
+        self.assertGreater(len(canonical(manifest)), 128 * 1024)
+        supply(self.repo / "input", manifest, sections)
+        raw = (self.repo / "input/manifest.json").read_bytes()
+        self.assertEqual(json.loads(raw), manifest)
+        self.assertLess(max(map(len, raw.splitlines())), 128 * 1024)
+        self.assertTrue(any(line.strip().startswith(b'"target_id":') for line in raw.splitlines()))
+
     def test_refuse(self):
         (self.repo / "link").symlink_to(self.repo)
         (self.repo / ".gitignore").write_text("ignored\n")
@@ -71,6 +92,71 @@ class Evidence(unittest.TestCase):
 
 
 class Lease(unittest.TestCase):
+    def test_failure_releases_only_matching_call_and_does_not_prove_hooks(self):
+        from shared_lease import end_parent_turn, hooks_ready, parent_hook, parent_state
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            payload = dict(tool_name="Bash", tool_input={"command": "pwd"}, session_id="one", tool_use_id="a")
+            parent_hook(payload, True, run)
+            parent_hook(dict(payload, hook_event_name="PostToolUseFailure", tool_use_id="b"), False, run)
+            self.assertIn("active", parent_state(run))
+            parent_hook(dict(payload, hook_event_name="PostToolUseFailure"), False, run)
+            self.assertFalse(hooks_ready(run))
+            parent_hook(payload, True, run)
+            end_parent_turn(dict(session_id="other"), run)
+            self.assertIn("active", parent_state(run))
+            end_parent_turn(dict(session_id="one"), run)
+            self.assertNotIn("active", parent_state(run))
+            self.assertFalse(hooks_ready(run))
+
+    def test_short_contention_does_not_lose_post_or_fail_child(self):
+        import threading
+        from shared_lease import child_lease, gate, parent_hook, parent_state
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            payload = dict(tool_name="Bash", tool_input={"command": "pwd"})
+            parent_hook(payload, True, run)
+            for exclusive in (False, True):
+                ready = threading.Event()
+
+                def hold():
+                    with gate(run, exclusive):
+                        ready.set()
+                        threading.Event().wait(.15)
+
+                thread = threading.Thread(target=hold)
+                thread.start()
+                self.assertTrue(ready.wait(2))
+                if exclusive:
+                    with child_lease(run, False, threading.Event(), timeout=2):
+                        self.assertTrue(parent_state(run)["ready"])
+                else:
+                    parent_hook(payload, False, run)
+                    self.assertNotIn("active", parent_state(run))
+                thread.join(2)
+
+    def test_native_reads_survive_last_reader_and_exclude_all_writers(self):
+        import threading
+        from shared_lease import WorkspaceBusy, child_lease, end_parent_turn, parent_hook
+        with tempfile.TemporaryDirectory() as folder:
+            run, stop = Path(folder), threading.Event()
+            payload = dict(tool_name="Bash", tool_input={"command": "pwd"})
+            parent_hook(payload, True, run)
+            parent_hook(payload, False, run)
+            for name in ("Read", "Glob", "Grep", "read_file"):
+                read = dict(tool_name=name, session_id="one", tool_use_id="1", tool_input={"file_path": "a"})
+                with child_lease(run, False, stop):
+                    parent_hook(read, True, run)
+                    parent_hook(dict(read, tool_use_id="2"), True, run)
+                    parent_hook(read, False, run)
+                for scoped in (True, False):
+                    with self.assertRaises(WorkspaceBusy), child_lease(run, not scoped, stop, scoped=scoped, timeout=0):
+                        self.fail()
+                end_parent_turn(dict(session_id="one"), run)
+                with child_lease(run, False, stop, scoped=True):
+                    with self.assertRaises(WorkspaceBusy):
+                        parent_hook(read, True, run)
+
     def test_first_matching_foreground_shell_pair_arms_the_parent(self):
         from shared_lease import PROBE, hooks_ready, parent_hook
         for command in ("pwd", "agent-delegate policy", PROBE + "; agent-delegate policy", PROBE + " && pwd"):
@@ -101,6 +187,7 @@ class Lease(unittest.TestCase):
         with child_lease(run, False, stop), child_lease(run, False, stop):
             read = dict(tool_name="Read", tool_input={"file_path": "a"})
             parent_hook(read, True, run)
+            parent_hook(read, False, run)
             parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate read a"}), True, run)
             # A scoped writer shares locks with other scoped writers. It still excludes the parent.
             marker = run / "orchestration/owner-d-writer"
@@ -126,5 +213,5 @@ class Lease(unittest.TestCase):
         with child_lease(run, True, stop):
             with self.assertRaises(ValueError):
                 parent_hook(read, True, run)
-            with self.assertRaises(ValueError), child_lease(run, False, stop):
+            with self.assertRaises(ValueError), child_lease(run, False, stop, timeout=0):
                 self.fail()

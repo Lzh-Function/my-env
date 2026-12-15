@@ -54,7 +54,9 @@ agentrun assist --agent claude --role orchestrator
 | `delegate_task_control` | `agent-delegate task-control ID cancel` | 個別停止、回答、差し戻し、確認 |
 | `delegate_task_control` | `agent-delegate task-control ID replan --depends-on ID2 --size large --message '調査結果を受けて前提を追加'` | 作業計画を更新 |
 
-同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。再送には同じ `request_id` を使います。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。
+同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。起動前に失敗して再試行するときも、未使用の前提ファイルが変わっていれば `stale` で止まります。
+
+投入と操作にはそれぞれ別の `request_id`（CLI では `--request-id`）を付け、応答が届かず再送するときは同じ ID を使います。省略すると要求内容から自動生成します。同じセッションで同じ操作を再送した場合は、サービス再起動後も `repeated=true` と現在の状態を返します。意図的に同じ作業をもう一度行うときや、再監査後に同じ文面で確認するときは新しい ID を指定します。
 
 実装ルールに `review_capability` があるときは監査が自動で始まります。レビュアーは対象のコードとテスト内容を読み、親がテストを実行して結果を確認します。実行結果の確認だけを求められた場合は、親がコマンドと結果を確認し、機密情報を除いた要約を添えて `recheck` を使えます。
 
@@ -89,5 +91,8 @@ agent-delegate task --plan-id units --capability implementation --parallel --pat
 - 失敗時は `phase`、`error_kind`、`recovery`、`retryable_now` を確認します。自動監査（`phase=review`）で止まった場合も、実装はすでに反映されています。原因を解消したら、同じ ID に `agent-delegate task-control ID retry --message '監査環境を復旧'` を使うと監査だけを再試行します。
 - 同じリポジトリは一つの管理対象 run で使います。並列編集の間は親によるファイルの読み書き、通常の書き込み、監査を同時に実行しません。管理外の編集やバックグラウンド処理までは防げません。
 - 実装は共有ツリーに反映します。複数ファイルの反映中に停止すると一部だけ残ることがあります。自動取り消しはありません。記録と監査の対象は指定した相対ファイル名で、各時点で64件、合計2 MiB までです。並列編集では指定したファイルにだけ書き込めます。通常の排他タスクでは対象外の変更や元の編集との区別を親が確認します。
-- `needs_scope` では親が現物を確認し、`scope` に対象と説明を指定します。事前記録のないファイルは現状だけを監査します。`changes_requested` は指摘を確認して `repair`、`stale` は外部変更などを照合して必要に応じて `recheck` を使います。監査回数は `execution.max_review_rounds` が上限です。
+- `needs_scope` では親が現物を確認し、当初の対象と追加報告された全ファイルを `scope` に含めます。追加分を監査対象から外す場合は、ファイルごとに理由を指定します。CLI では `--exclude out/report.txt '生成ログを個別に確認済み'`、MCP では `exclusions` にパスと理由の対応を渡します。除外理由は `scope_exclusions` に残ります。事前記録のないファイルは現状だけを監査します。
+- `changes_requested` は指摘を確認して `repair`、`stale` は外部変更などを照合して必要に応じて `recheck` を使います。監査回数は `execution.max_review_rounds` が上限です。
+- 直接編集を開始した子が失敗を報告すると `unknown` になり、同じタスクの `retry` は拒否されます。親は現物と変更履歴を照合します。子の終了を確認できないときは `quarantined=true` となり、再起動時にも残ったプロセスの停止を確認するまで新しい委任を止めます。
+- 計画の `completed` は、必須タスクに加え、共有ファイルを変更した可能性のある任意タスクの確認も待ちます。対象は各タスクの `requires_acceptance` で確認できます。任意タスクを起動前に取り消した場合は必須タスクの完了を妨げません。
 - `verified` では親が実際のファイルとテストを確認し、`confirm` に根拠を添えて完了にします。`unknown` は結果不明です。既存の変更を確認するまで再実行しないでください。履歴はセッション内の `/reviewer-sessions/orchestration/`、状態イベントは `/runs/orchestration/events.jsonl` に残ります。

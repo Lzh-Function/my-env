@@ -181,7 +181,16 @@ def main() -> int:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                                       "additionalContext": context}}, ensure_ascii=False))
         return 0
-    sys.stdin.read()  # the tool payload is not needed
+    # Native reads and failure events are registered just to release the parent lease.
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        payload = {}
+    if isinstance(payload, dict) and (payload.get("hook_event_name") == "PostToolUseFailure"
+            or payload.get("tool_name") in ("Read", "Glob", "Grep", "read_file", "view_file", "view_file_outline",
+                                            "view_code_item", "view_content_chunk", "list_dir", "find_by_name",
+                                            "grep_search")):
+        return 0
     live = RUN / "live"
     live.mkdir(parents=True, exist_ok=True)
     index_path = STORE / "index.json"

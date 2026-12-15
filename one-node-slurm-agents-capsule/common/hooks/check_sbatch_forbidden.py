@@ -26,10 +26,10 @@ def _is_submit(command: str) -> bool:
     return refused(command, (SUBMIT_RE,), lambda argv: name(argv[0]) in SUBMIT, SUBMIT_TEXT_RE)
 
 
-def main() -> int:
+def check(raw: str) -> int:
     if not os.environ.get("SLURM_JOB_ID"):
         return 0
-    command = guard_command(sys.stdin.read())
+    command = guard_command(raw)
     if _is_submit(command):
         print(json.dumps({"decision": "block", "reason": "Cannot submit Slurm jobs from inside a Slurm allocation."}))
         return 2
@@ -37,4 +37,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(check(sys.stdin.read()))

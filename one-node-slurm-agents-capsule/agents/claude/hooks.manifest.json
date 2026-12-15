@@ -13,7 +13,7 @@
     },
     {
       "event": "PreToolUse",
-      "matcher": "Read",
+      "matcher": "Read|Grep|Glob",
       "entries": [
         {"script": "block_dangerous_command.py"}
       ]
@@ -36,7 +36,14 @@
     },
     {
       "event": "PostToolUse",
-      "matcher": "Edit|Write|NotebookEdit",
+      "matcher": "Edit|Write|NotebookEdit|Read|Grep|Glob",
+      "entries": [
+        {"script": "record_file_changes.py"}
+      ]
+    },
+    {
+      "event": "PostToolUseFailure",
+      "matcher": "Bash|Edit|Write|NotebookEdit|Read|Grep|Glob",
       "entries": [
         {"script": "record_file_changes.py"}
       ]

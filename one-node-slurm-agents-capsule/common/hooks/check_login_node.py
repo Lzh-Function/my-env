@@ -22,8 +22,7 @@ ENV_PREFIX_RE = re.compile(r"^([A-Z_][A-Z_0-9]*=[^\s]*\s+)+")
 VERSION_RE = re.compile(r"\s+(-V|--version|--help|-h)\s*$")
 
 
-def main() -> int:
-    raw = sys.stdin.read()
+def check(raw: str) -> int:
     try:
         payload = json.loads(raw)
         cmd = payload.get("tool_input", {}).get("command", "")
@@ -61,4 +60,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(check(sys.stdin.read()))

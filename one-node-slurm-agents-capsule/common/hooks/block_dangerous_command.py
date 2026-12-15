@@ -70,7 +70,7 @@ def _get_targets(payload: dict) -> tuple[str, list[str]]:
     if payload.get("tool_name") == "apply_patch" or command.lstrip().startswith("*** Begin Patch"):
         # The patch body is file content, not a command: only check the files it touches.
         return "", [m.strip() for m in PATCH_PATH_RE.findall(command)]
-    path = inp.get("file_path", "")
+    path = inp.get("file_path", "") or (inp.get("path", "") if payload.get("tool_name") in ("Grep", "Glob") else "")
     return command, [path] if path else []
 
 
@@ -199,6 +199,16 @@ def main() -> int:
             return block("Reading or writing secret files is forbidden.")
     if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
         try:
+            # A denied tool may never emit a Post event. Providers can run
+            # sibling guards in parallel, so check them here before reserving.
+            if payload.get("tool_name") == "Bash":
+                import check_login_node
+                import check_pip_forbidden
+                import check_sbatch_forbidden
+                import git_branch_guard
+                for guard in (check_login_node, check_pip_forbidden, check_sbatch_forbidden, git_branch_guard):
+                    if guard.check(raw):
+                        return 2
             sys.path.insert(0, "/opt/agentrun")
             from shared_lease import parent_hook
             parent_hook(payload, True)

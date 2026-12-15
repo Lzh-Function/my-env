@@ -43,7 +43,7 @@ CLAUDE_PLUGIN = "skills-plugin"
 CLAUDE_PLUGIN_NAME = "agentrun-skills"
 
 # Claude Code tool names (agents/claude/settings.json).
-CLAUDE_COMMAND, CLAUDE_READ, CLAUDE_WRITE = "Bash", "Read", "Edit|Write|NotebookEdit"
+CLAUDE_COMMAND, CLAUDE_READ, CLAUDE_WRITE = "Bash", "Read|Grep|Glob", "Edit|Write|NotebookEdit"
 # Claude Code tools that start a background process; delegate_guard refuses them.
 CLAUDE_BACKGROUND, BACKGROUND_GUARDS = "Monitor", ("delegate_guard",)
 # Antigravity tool names (agents/antigravity/hooks.json).

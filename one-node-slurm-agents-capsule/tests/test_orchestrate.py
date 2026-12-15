@@ -206,6 +206,7 @@ class Tasks(Configured):
                 arrived.wait()
                 self.assertEqual(self.s.call("read", {"path": "README.md"})["content"], "hello\n")
                 parent_hook(dict(tool_name="Read", tool_input={"file_path": "README.md"}), True, self.runs)
+                parent_hook(dict(tool_name="Read", tool_input={"file_path": "README.md"}), False, self.runs)
                 with self.assertRaisesRegex(ValueError, "busy"):
                     parent_hook(dict(tool_name="Bash", tool_input={"command": "touch x"}), True, self.runs)
             finally:
@@ -340,8 +341,9 @@ class Tasks(Configured):
         later = self.submit("later", depends_on=[gate])["task_id"]
         updated = dict(operation="replan", task_id=first, depends_on=[later], message="Need later evidence")
         self.s.call("task_control", updated)
+        self.assertTrue(self.s.call("task_control", updated)["repeated"])
         with self.assertRaisesRegex(ValueError, "limit"):
-            self.s.call("task_control", updated)
+            self.s.call("task_control", dict(updated, request_id="fresh"))
         self.control(gate, "cancel")
         self.assertEqual(self.wait(first)["status"], "dependency_failed")
         self.assertEqual(self.wait(later)["status"], "dependency_failed")
@@ -462,7 +464,158 @@ class Tasks(Configured):
         self.assertEqual(self.control(key, "confirm")["status"], "stale")
         self.control(key, "recheck", "Include the external change")
         self.assertEqual(self.wait(key)["status"], "verified")
-        self.assertEqual(self.control(key, "confirm")["status"], "completed")
+        self.assertEqual(self.control(key, "confirm", "Checked revised inputs")["status"], "completed")
+
+
+class Recovery(Configured):
+    def report_as(self, extra):
+        self.binary.write_text(SCRIPT.replace("if mode in ('bad-report',",
+                                              "if mode == 'write': " + extra + "\nif mode in ('bad-report',"))
+
+    def test_failed_direct_report_is_never_replayed_even_for_legacy_state(self):
+        self.report_as("result.update(status='failed')")
+        key = self.submit("write", capability="implementation", task="mode=write")["task_id"]
+        first = self.wait(key)
+        self.assertEqual((first["status"], first["error_kind"]), ("unknown", "inspect_live_changes"))
+        with self.assertRaises(ValueError):
+            self.control(key, "retry")
+        self.s.coordinator.tasks[key]["status"] = "failed"
+        with self.assertRaisesRegex(ValueError, "Cannot replay"):
+            self.control(key, "retry")
+        self.assertEqual((self.workspace / "README.md").read_text().count("changed by"), 1)
+
+    def test_question_after_edit_and_changed_reply_inputs_do_not_repeat(self):
+        self.report_as("result.update(status='needs_input', questions=['Which?'])")
+        key = self.submit("write", capability="implementation", task="mode=write")["task_id"]
+        self.assertEqual(self.wait(key)["status"], "unknown")
+        question = self.submit("ask", capability="implementation", task="mode=needs-input")["task_id"]
+        self.assertEqual(self.wait(question)["status"], "needs_input")
+        (self.workspace / "README.md").write_text("external")
+        self.control(question, "reply", "mode=write")
+        self.assertEqual(self.wait(question)["status"], "stale")
+        self.assertEqual((self.workspace / "README.md").read_text(), "external")
+
+    def test_retry_revalidates_approved_prerequisites(self):
+        dep = self.submit("dep")["task_id"]
+        self.wait(dep, "verified")
+        self.control(dep, "confirm")
+        with patch.object(self.s, "disk_low", return_value="low"):
+            key = self.submit("task", capability="implementation", task="mode=write", depends_on=[dep])["task_id"]
+            self.assertEqual(self.wait(key)["error_kind"], "disk_low")
+        (self.workspace / "README.md").write_text("changed")
+        self.control(key, "retry")
+        result = self.wait(key)
+        self.assertEqual(result["status"], "stale")
+        self.assertNotIn("launched_at", result["attempts"][-1])
+
+    def test_scope_requires_each_reported_artifact(self):
+        self.report_as("result.update(artifacts=['out/report.txt', 'made-by-claude.txt'])")
+        key = self.submit("edit", task="mode=write", capability="implementation")["task_id"]
+        self.assertEqual(self.wait(key)["status"], "needs_scope")
+        args = dict(task_id=key, operation="scope", paths=["README.md"], message="Check all files")
+        with self.assertRaisesRegex(ValueError, "reported artifacts"):
+            self.s.call("task_control", args)
+        args["paths"].append("out/report.txt")
+        with self.assertRaises(ValueError):
+            self.s.call("task_control", dict(args, exclusions={"made-by-claude.txt": ""}))
+        reason = {"made-by-claude.txt": "Generated scratch file inspected separately"}
+        self.s.call("task_control", dict(args, exclusions=reason))
+        audited = self.wait(key)
+        self.assertEqual(audited["status"], "verified")
+        self.assertEqual(audited["scope_exclusions"][0]["reasons"], reason)
+        self.assertIn("out/report.txt", audited["attempts"][-1]["report"]["checked_paths"])
+
+    def test_live_optional_edit_blocks_plan_until_review_and_confirmation(self):
+        dep = self.submit("required")["task_id"]
+        self.wait(dep, "verified")
+        self.control(dep, "confirm")
+        with patch.object(Reviewer, "turn", side_effect=TimeoutError()):
+            key = self.submit("edit", task="mode=write", capability="implementation", required=False)["task_id"]
+            failed = self.wait(key)
+            self.assertEqual((failed["status"], failed["phase"]), ("failed", "review"))
+            self.assertTrue(failed["requires_acceptance"])
+            self.assertFalse(self.s.call("task_status", {})["completed"])
+        self.control(key, "retry")
+        self.wait(key, "verified")
+        self.assertFalse(self.s.call("task_status", {})["completed"])
+        self.control(key, "confirm")
+        self.assertTrue(self.s.call("task_status", {})["completed"])
+        self.assertEqual((self.workspace / "README.md").read_text().count("changed by"), 1)
+
+    def test_lost_receipt_survives_restart_without_request_id(self):
+        args = dict(task="mode=write", capability="documentation", language="ja", paths=["README.md"])
+        first = self.s.call("task", args)
+        self.wait(first["task_id"], "verified")
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        for more in (dict(required=True, parallel=False, size="standard", depends_on=[]),
+                     dict(request_id=first["request_id"])):
+            again = self.s.call("task", args | more)
+            self.assertTrue(again["repeated"])
+            self.assertEqual(again["task_id"], first["task_id"])
+        self.assertEqual((self.workspace / "README.md").read_text().count("changed by"), 1)
+        new = self.s.call("task", dict(args, request_id="intentional"))
+        self.assertNotEqual(new["task_id"], first["task_id"])
+        self.wait(new["task_id"], "verified")
+
+    def test_uncertain_owner_survives_restart_until_cleanup_succeeds(self):
+        from agent_cli import ProviderError
+        with patch("shared_turn.sweep", side_effect=ProviderError("ownership_unknown", "uncertain")):
+            key = self.submit("owner")["task_id"]
+            task = self.wait(key)
+        self.assertTrue(task["quarantined"])
+        ident = task["attempts"][-1]["process_id"]
+        marker = self.runs / "orchestration" / ("owner-read-" + ident)
+        self.assertTrue(marker.exists())
+        self.s.close()
+        with patch("orchestrate.sweep", side_effect=ProviderError("ownership_unknown", "still active")):
+            self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.assertTrue(self.s.call("policy", {})["quarantined"])
+        with self.assertRaisesRegex(ValueError, "ownership uncertain"):
+            self.submit("blocked", capability="implementation")
+        self.s.close()
+        with patch("orchestrate.sweep") as sweep:
+            self.s = self.service(orchestrator=True, routing=str(self.path))
+            sweep.assert_called_once_with(ident)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.s.call("policy", {})["quarantined"])
+        self.assertEqual(self.wait(key)["status"], "unknown")
+
+    def test_retried_attempt_uses_its_own_run_for_recovery(self):
+        with patch.object(self.s, "disk_low", return_value="low"):
+            key = self.submit("task")["task_id"]
+            self.wait(key, "failed")
+        self.s.close()
+        (self.runs / "session.json").write_text(json.dumps(dict(agent="claude", run_id="r2")))
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.control(key, "retry")
+        task = self.wait(key, "verified")
+        self.assertEqual([a["run_id"] for a in task["attempts"]], ["r1", "r2"])
+        self.s.close()
+        path = self.root / "store/orchestration/tasks.json"
+        data = json.loads(path.read_text())
+        data["tasks"][key]["status"] = "running"
+        last = data["tasks"][key]["attempts"][-1]
+        last.pop("ended_at")
+        path.write_text(json.dumps(data))
+        with patch("orchestrate.sweep") as sweep:
+            self.s = self.service(orchestrator=True, routing=str(self.path))
+            sweep.assert_called_once_with(last["process_id"])
+        self.assertEqual(self.wait(key)["status"], "unknown")
+
+    def test_preflight_checks_all_guards_before_parent_lease(self):
+        from shared_lease import parent_state
+        hooks = ROOT / "common/hooks"
+        env = dict(os.environ, PYTHONPATH=str(RUNTIME), AGENTRUN_ROLE="orchestrator", AGENTRUN_DIR=str(self.runs),
+                   SLURM_JOB_ID="100")
+        for command in ("pip install demo", "sbatch job.sh", "git rebase main", "pwd"):
+            payload = dict(tool_name="Bash", tool_input={"command": command}, hook_event_name="PreToolUse")
+            result = subprocess.run([sys.executable, str(hooks / "block_dangerous_command.py")],
+                                    input=json.dumps(payload), env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0 if command == "pwd" else 2, result.stderr)
+            self.assertEqual("active" in parent_state(self.runs), command == "pwd")
+        parent_hook(payload, False, self.runs)
+        self.assertTrue(self.s.call("policy", {})["hooks_ready"])
 
 
 class Matrix(Configured):

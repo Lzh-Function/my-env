@@ -317,6 +317,8 @@ def main():
     control.add_argument("operation", choices=("cancel", "reply", "retry", "confirm", "repair", "recheck", "scope", "replan"))
     control.add_argument("--message")
     control.add_argument("--path", action="append", dest="paths")
+    control.add_argument("--exclude", nargs=2, action="append", dest="exclusions", metavar=("PATH", "REASON"),
+                         help="For scope only, record why a reported extra artifact is excluded")
     control.add_argument("--request-id")
     for field in ("task", "size", "effort", "override", "policy-digest"):
         control.add_argument("--" + field)
@@ -386,6 +388,8 @@ def main():
             command.add_argument("--wait-seconds", type=float, default=0, help="Wait up to this (max 20)")
     options = vars(parser.parse_args())
     action = options.pop("action").replace("-", "_")
+    if options.get("exclusions"):
+        options["exclusions"] = dict(options["exclusions"])
     if action == "mcp":
         os.environ.setdefault("UV_CACHE_DIR", "/cache/uv")
         os.environ[MCP_PARENT] = str(os.getppid())

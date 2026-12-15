@@ -2,6 +2,16 @@
   "agentrun": {
     "PostToolUse": [
       {
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|view_content_chunk|list_dir|find_by_name|grep_search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/sandbox/ai-agent-config/common/hooks/worker_hook.py --antigravity PostToolUse /home/sandbox/ai-agent-config/common/hooks/record_file_changes.py",
+            "timeout": 30
+          }
+        ]
+      },
+      {
         "matcher": "run_command",
         "hooks": [
           {

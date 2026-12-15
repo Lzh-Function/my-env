@@ -19,7 +19,10 @@ from shared_workspace import evidence, project_instructions
 
 def supply(directory, manifest, sections):
     directory.mkdir(mode=0o700)
-    safe_files.write(directory / "manifest.json", canonical(manifest), directory)
+    # Keep individual paths and the target ID addressable by the line-based MCP reader.
+    # The target digest still uses canonical JSON before transport formatting.
+    safe_files.write(directory / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False),
+                     directory)
     # The existing read-only MCP transport probes this file. No tree diff is produced.
     safe_files.write(directory / "diff.patch", b"", directory)
     for label, files in sections.items():
@@ -62,8 +65,12 @@ def writer_options(service, peer, folder, ident, stop):
 def sweep(ident):
     import delegate
 
-    if delegate.stop_delegation_processes({ident}) and delegate.stop_delegation_processes({ident}):
-        raise ProviderError("ownership_unknown", "Descendant termination not confirmed")
+    try:
+        if not delegate.stop_delegation_processes({ident}) or not delegate.stop_delegation_processes({ident}):
+            return
+    except OSError as error:
+        raise ProviderError("ownership_unknown", "Cannot verify descendant termination") from error
+    raise ProviderError("ownership_unknown", "Descendant termination not confirmed")
 
 
 def run_turn(service, route, spec, stop, record):
@@ -81,7 +88,7 @@ def run_turn(service, route, spec, stop, record):
     folder = base / "exchange"
     # Scoped editors share this lease with each other. TaskPool excludes readers,
     # unbounded writers and overlapping scopes for the entire turn.
-    with child_lease(service.runs, direct, stop), tempfile.TemporaryDirectory(
+    with child_lease(service.runs, direct, stop, scoped=scoped), tempfile.TemporaryDirectory(
             prefix=".team-", dir=service.worker_home) as temp:
         # Never reuse another turn's config, session, conversation, or auth files.
         private = Path(temp)

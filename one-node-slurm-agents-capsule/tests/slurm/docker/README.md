@@ -135,4 +135,4 @@ bash tests/slurm/native-codex-review-smoke.sh /path/to/codex-package \
   one-node-capsule-slurm-test:native-review
 ```
 
-この追加テストでは、一般ユーザーで起動した実際のApptainer内で、**実物Codex CLIと実際のMCPサーバー**を使い、Codexが `manifest.json` とソースをMCPで読めることを確認します。`bwrap` 自体も実物を使い、利用可否を結果に出力します。同じPythonプローブを非特権Docker内で直接実行すると、内側のnamespaceを作れない環境での読み取りも検証できます。モデルAPIはループバック上の固定応答サーバーへ向け、Dockerの外部ネットワークも無効にします。実モデル・実アカウントの認証を確認する試験ではありません。
+この追加テストでは、一般ユーザーで起動したApptainer内で、**実際のCodex CLIとMCPサーバー**を使います。1回目は通常のサンドボックス検査を行い、`manifest.json` とソースを読みます。2回目は検査時に `bwrap` のマウント失敗を模擬し、シェル実行ツールが無効な状態で自動監査の変更前後のファイルを取得します。従来の関数呼び出しとAstraのツール形式に対応しています。モデルAPIはループバック上の固定応答サーバーへ向け、Dockerの外部ネットワークも無効にします。実モデル・実アカウントの認証を確認する試験ではありません。

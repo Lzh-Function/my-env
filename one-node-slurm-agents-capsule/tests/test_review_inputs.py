@@ -63,6 +63,24 @@ class InputReaderTests(unittest.TestCase):
                     )
                     self.assertEqual(data["content"], "1: value = 1")
                     self.assertEqual(data["next_line"], 2)
+                    # Compact manifests from older runs can be a single very long line.
+                    long_line = "文" * 100000 + "target_id"
+                    (root / "long").write_text(long_line + "\nend")
+                    chunks, line, column = [], 1, 1
+                    while line == 1:
+                        result = await call("read_file", path="long", start_line=line, start_column=column, max_lines=1)
+                        self.assertFalse(result.isError, result.content)
+                        data = result.structuredContent or json.loads(result.content[0].text)
+                        self.assertLessEqual(len(data["content"].encode()), 128 * 1024)
+                        chunks.append(data["content"].split(": ", 1)[1])
+                        self.assertLess(len(chunks), 5)
+                        line, column = data["next_line"], data["next_column"]
+                    self.assertEqual((line, column), (2, 1))
+                    self.assertEqual("".join(chunks), long_line)
+                    result = await call("search_text", prefix="long", text="target_id")
+                    match = (result.structuredContent or json.loads(result.content[0].text))["matches"][0]
+                    self.assertEqual(match["column"], 100001)
+                    self.assertIn("target_id", match["text"])
                     result = await call("search_text", text="second")
                     data = result.structuredContent or json.loads(
                         result.content[0].text

@@ -97,6 +97,8 @@ def translate(payload):
         "transcript_path": payload.get("transcriptPath", ""),
         "agent": "antigravity",
     }
+    if call.get("id"):
+        translated["tool_use_id"] = call["id"]
     if payload.get("hookEventName") == "Stop":
         # Claude Code and Codex hand Stop hooks the reply; agy only says where its log is.
         translated["last_assistant_message"] = last_reply(payload.get("transcriptPath"))

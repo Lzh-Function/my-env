@@ -296,6 +296,10 @@ def main() -> int:
     if not isinstance(payload, dict):
         return 0
     event = payload.get("hook_event_name") or "Stop"
+    if event in ("Stop", "StopFailure") and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        sys.path.insert(0, "/opt/agentrun")
+        from shared_lease import end_parent_turn
+        end_parent_turn(payload, RUN)
     if event == "StopFailure":
         failed(payload)
         return 0  # its output is ignored, and the turn is over: nothing to ask for

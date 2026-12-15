@@ -919,7 +919,7 @@ class DelegateConfigTests(unittest.TestCase):
         wiring = self.worker_wiring(worker["hooks"]["PreToolUse"])
         groups = settings["hooks"]["PreToolUse"]
         self.assertEqual({g["matcher"]: self.names(h["command"] for h in g["hooks"]) for g in groups},
-                         dict(self.expected(wiring, "Bash", "Read", "Edit|Write|NotebookEdit"),
+                         dict(self.expected(wiring, "Bash", "Read|Grep|Glob", "Edit|Write|NotebookEdit"),
                               Monitor=["delegate_guard"]))
         hooks = [h for g in groups for h in g["hooks"]]
         self.assertTrue(all(h["command"].startswith(str(self.hooks) + "/") or

@@ -70,33 +70,40 @@ def server(directory):
         }
 
     @mcp.tool(annotations=READ_ONLY)
-    def read_file(path: str, start_line: int = 1, max_lines: int = 200) -> dict:
-        """Read UTF-8 evidence, manifest.json or diff.patch with line numbers; paginate large files."""
+    def read_file(path: str, start_line: int = 1, max_lines: int = 200, start_column: int = 1) -> dict:
+        """Read UTF-8 evidence. Continue at next_line and next_column (both one-based, in characters)."""
         relative(path)
-        if start_line < 1 or not 1 <= max_lines <= 2000:
+        if start_line < 1 or start_column < 1 or not 1 <= max_lines <= 2000:
             raise ValueError(
-                "start_line must be positive; max_lines must be between 1 and 2000"
+                "start_line and start_column must be positive; max_lines must be between 1 and 2000"
             )
         lines = read_snapshot_file(root / path, (root,)).decode("utf-8").splitlines()
+        if start_column > 1 and (start_line > len(lines) or start_column > len(lines[start_line - 1])):
+            raise ValueError("start_column outside line")
         selected, size = [], 0
         for number, line in enumerate(
             lines[start_line - 1 : start_line - 1 + max_lines], start_line
         ):
-            formatted = f"{number}: {line}"
-            if size + len(formatted.encode()) > MAX_OUTPUT:
+            if number == start_line:
+                line = line[start_column - 1:]
+            prefix = f"{number}: "
+            formatted = prefix + line
+            length = len(formatted.encode()) + bool(selected)
+            if size + length > MAX_OUTPUT:
                 if not selected:
-                    raise ValueError(
-                        "One line exceeds the output limit; provide a smaller text artifact"
-                    )
+                    chunk = line.encode()[:MAX_OUTPUT - len(prefix)].decode("utf-8", errors="ignore")
+                    return dict(path=path, content=prefix + chunk, total_lines=len(lines),
+                                next_line=number, next_column=start_column + len(chunk))
                 break
             selected.append(formatted)
-            size += len(formatted.encode())
+            size += length
         next_line = start_line + len(selected)
         return {
             "path": path,
             "content": "\n".join(selected),
             "total_lines": len(lines),
             "next_line": next_line if next_line <= len(lines) else None,
+            "next_column": 1 if next_line <= len(lines) else None,
         }
 
     @mcp.tool(annotations=READ_ONLY)
@@ -178,11 +185,14 @@ def server(directory):
             except UnicodeError:
                 continue
             for number, line in enumerate(content.splitlines(), 1):
-                if text in line:
+                pos = line.find(text)
+                if pos >= 0:
+                    start = max(0, min(pos - 200, len(line) - 2000))
                     match = {
                         "path": path.relative_to(root).as_posix(),
                         "line": number,
-                        "text": line[:2000],
+                        "text": line[start:start + 2000],
+                        "column": pos + 1,
                     }
                     size += len(json.dumps(match).encode())
                     if size > MAX_OUTPUT or len(matches) == max_matches:

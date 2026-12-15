@@ -104,8 +104,8 @@ def _is_forbidden(command: str) -> bool:
     return refused(command, (_DIRECT_PIP_RE, _UV_PIP_MUTATE_RE), forbidden, FALLBACK_RE)
 
 
-def main() -> int:
-    command = guard_command(sys.stdin.read())
+def check(raw: str) -> int:
+    command = guard_command(raw)
     if _is_forbidden(command):
         print(json.dumps({"decision": "block", "reason": "pip is forbidden. Use uv instead (uv add / uv sync / uv run). uv pip install is also forbidden."}))
         return 2
@@ -113,4 +113,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(check(sys.stdin.read()))

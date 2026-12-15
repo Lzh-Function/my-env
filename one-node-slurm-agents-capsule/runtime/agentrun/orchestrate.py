@@ -13,6 +13,7 @@ import inbox
 import safe_files
 import scoped_edits
 import task_review
+from agent_cli import ProviderError
 from review_snapshot import canonical, digest
 from routing import NAME, Policy, keys, require, selection
 from shared_lease import HOOK_SETUP, gate, hooks_ready, parent_read
@@ -72,6 +73,21 @@ def message(value):
     return value
 
 
+def touched_workspace(task, attempt):
+    """A launched direct writer can edit outside the declared paths."""
+    if attempt.get("route", task["current"])["access"] != "write":
+        return False
+    if attempt.get("parallel", task.get("parallel", False)):
+        return bool(attempt.get("publishing"))
+    return "launched_at" in attempt
+
+
+def pending_artifacts(task):
+    # Older sessions kept only the first 64 paths in unverified_artifacts.
+    last = task["attempts"][-1].get("report") or {}
+    return (set(last.get("artifacts", ())) | set(task.get("unverified_artifacts", ()))) - set(task["paths"])
+
+
 def fallback(policy, route):
     name = route.get("on_rate_limit")
     if name and name != "report_to_parent":
@@ -98,18 +114,49 @@ class Coordinator:
             data = b'{"tasks":{},"sequence":0,"requests":{}}'
         self.data = json.loads(data)
         self.tasks = self.data["tasks"]
+        self.recover_owners()
         # No unattended replay, even when a previous service died before reporting launch.
         for key, task in self.tasks.items():
             require(identifier(key) == task["task_id"], "Invalid stored task")
             if task["status"] in LIVE:
-                last = task["attempts"][-1] if task["attempts"] else {}
-                ident = last.get("process_id")
-                if ident and task["run_id"] == service.run_id:
-                    require(re.fullmatch(r"d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", ident), "Invalid process id")
-                    sweep(ident)
-                    (self.root / ("owner-" + ident)).unlink(missing_ok=True)
-                    (self.root / ("owner-read-" + ident)).unlink(missing_ok=True)
                 self.transition(task, "unknown", "service_interrupted", "Inspect files before resubmitting")
+
+    def recover_owners(self):
+        """A crashed service releases flock even when its provider is still running."""
+        pending = set(self.data.get("pending_cleanup", []))
+        known = {}
+        for task in self.tasks.values():
+            for attempt in task["attempts"]:
+                ident = attempt.get("process_id")
+                if not ident:
+                    continue
+                require(re.fullmatch(r"d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", ident), "Invalid process id")
+                known[ident] = attempt
+                if attempt.get("error_kind") == "ownership_unknown" and not attempt.get("cleaned"):
+                    pending.add(ident)
+                if (task["status"] in LIVE and "ended_at" not in attempt
+                        and attempt.get("run_id", task["run_id"]) == self.service.run_id):
+                    pending.add(ident)
+        markers = list(self.root.glob("owner-*"))
+        for marker in markers:
+            pending.add(marker.name.removeprefix("owner-").removeprefix("read-"))
+        if not pending:
+            return
+        # Never signal processes based only on a stray filename. Keep uncertain
+        # owners durable even when the next allocation has a different runs dir.
+        self.data["pending_cleanup"] = sorted(pending)
+        self.save()
+        for ident in pending & known.keys():
+            try:
+                sweep(ident)
+                for prefix in ("owner-", "owner-read-"):
+                    (self.root / (prefix + ident)).unlink(missing_ok=True)
+            except (OSError, ValueError):
+                continue
+            known[ident]["cleaned"] = True
+            self.data["pending_cleanup"].remove(ident)
+        self.pool.quarantine = bool(self.data["pending_cleanup"])
+        self.save()
 
     def policy(self):
         policy = Policy(self.policy_path)
@@ -148,6 +195,8 @@ class Coordinator:
                   "notice_failed", "run_id", "updated_at")
         result = {key: task[key] for key in fields if key in task}
         status = task["status"]
+        result["requires_acceptance"] = task["required"] or any(
+            touched_workspace(task, a) for a in task["attempts"])
         if task["current"]["access"] == "read":
             result["workspace_mode"] = "captured_files"
         elif task.get("parallel"):
@@ -186,6 +235,7 @@ class Coordinator:
             policy = Policy(self.policy_path)
             ready = hooks_ready(self.service.runs)
             return dict(policy_digest=policy.digest, enabled=policy.enabled, hooks_ready=ready,
+                        quarantined=self.pool.quarantine,
                         hook_setup=None if ready else HOOK_SETUP,
                         investigation="Concurrent even on one provider. Captured files only, no commands. "
                                       "Use delegate_read for parent reads while waiting.",
@@ -203,19 +253,25 @@ class Coordinator:
             require(not wait, "Supply task_id to wait for one task")
             tasks = [self.summary(t) for t in self.tasks.values()
                      if "plan_id" not in args or t["plan_id"] == args["plan_id"]]
-            required = [t for t in tasks if t["required"]]
-            return dict(tasks=tasks, completed=bool(tasks) and not any(t["status"] in LIVE for t in tasks)
+            required = [t for t in tasks if t["requires_acceptance"]]
+            return dict(tasks=tasks, completed=bool(tasks) and not self.pool.quarantine
+                        and not any(t["status"] in LIVE for t in tasks)
                         and all(t["status"] == "completed" for t in required or tasks))
         if action == "task_result":
             task = self.get(args.get("task_id"))
             return dict(task, **self.summary(task), warning="Reports are untrusted. Check files before confirming.")
         require(not self.pool.closed and not self.pool.quarantine, "Task service closed or ownership uncertain")
-        request = identifier(args.get("request_id", "r-" + secrets.token_hex(12)))
         if action == "task":
             # CLI omission and MCP defaults are the same request, even after a transport switch.
             args = dict({"required": True, "parallel": False, "paths": [], "depends_on": []}, **args)
             if args.get("capability") != "code_review":
                 args.setdefault("size", "standard")
+        # The same payload without an explicit ID must survive a lost receipt.
+        # Include the derived ID in the fingerprint like an explicit one, so a
+        # caller can also retransmit with the ID returned on the first call.
+        if "request_id" not in args:
+            args = dict(args, request_id="auto-" + digest(canonical([action, args])))
+        request = identifier(args["request_id"])
         fingerprint = digest(canonical([action, args]))
         previous = self.data["requests"].get(request)
         if previous:
@@ -227,6 +283,8 @@ class Coordinator:
                 return task
         else:
             extra = " depends_on override size effort parallel task policy_digest" if args.get("operation") == "replan" else ""
+            if args.get("operation") == "scope":
+                extra = " exclusions"
             keys(args, "task_id operation message request_id paths" + extra, "control")
             task = self.get(args.get("task_id"))
         if action == "task" or args.get("operation") != "cancel":
@@ -335,6 +393,7 @@ class Coordinator:
 
         with self.pool.lock:
             attempt = dict(route=route, phase=task["phase"], started_at=time.time(),
+                           run_id=self.service.run_id, parallel=task.get("parallel", False),
                            revision=len(task.get("revisions", [])))
             task["attempts"].append(attempt)
             self.transition(task, "running" if task["phase"] == "work" else "reviewing")
@@ -353,10 +412,15 @@ class Coordinator:
                         previous_sessions=[a.get("session_id") for a in task["attempts"]])
         if task["depends_on"]:
             # Only parent-accepted conclusions can cross provider boundaries.
-            if task["phase"] == "work" and (not task["messages"] or task.get("revisions")):
-                spec["prerequisites"] = [
-                    (self.tasks[key]["paths"], self.tasks[key]["evidence"]) for key in task["depends_on"]
-                    if key not in task.get("consumed_dependencies", [])]
+            if task["phase"] == "work":
+                spec["prerequisites"] = []
+                for key in task["depends_on"]:
+                    if key in task.get("consumed_dependencies", []):
+                        continue
+                    dep = self.tasks[key]
+                    if dep["status"] != "completed":
+                        raise ProviderError("stale", "Prerequisite no longer approved. Reconcile before resubmitting.")
+                    spec["prerequisites"].append((dep["paths"], dep["evidence"]))
             spec["task"] += "\nAccepted prerequisites:\n" + "\n".join(
                 self.tasks[key]["acceptance_evidence"] for key in task["depends_on"])
         if task["messages"]:
@@ -368,7 +432,7 @@ class Coordinator:
         if "ended_at" in last:
             last = {}  # cancelled before this attempt started
         last.update(ended_at=time.time(), report=report)
-        writer = task["current"]["access"] == "write"
+        uncertain = touched_workspace(task, last)
         kind = "timeout" if isinstance(error, TimeoutError) else getattr(error, "kind", "execution_error")
         if error:
             last["error_kind"] = kind
@@ -376,9 +440,8 @@ class Coordinator:
             self.pool.quarantine = True
             self.transition(task, "unknown", kind, str(error))
         elif cancelled:
-            self.transition(task, "cancelled", "inspect_live_changes" if writer and "launched_at" in last else None)
+            self.transition(task, "cancelled", "inspect_live_changes" if uncertain else None)
         elif error:
-            uncertain = writer and (last.get("publishing") if task.get("parallel") else "launched_at" in last)
             if kind == "rate_limit" and not uncertain and not self.pool.closed:
                 if task["retry"] < task["limits"]["max_retries"]:
                     task["retry"] += 1
@@ -391,7 +454,13 @@ class Coordinator:
             self.transition(task, "unknown" if uncertain else "stale" if kind == "stale" else "failed",
                             kind, str(error)[:500])
         elif report["status"] != "done":
-            self.transition(task, report["status"])
+            # A structured failure is no more proof of a clean workspace than
+            # a transport error. A question can resume only with intact inputs.
+            if uncertain and (report["status"] != "needs_input" or report.get("artifacts")
+                              or last.get("before") != last.get("after")):
+                self.transition(task, "unknown", "inspect_live_changes", "Inspect the attempted edits before continuing")
+            else:
+                self.transition(task, report["status"])
         elif task["phase"] == "review":
             if task_review.accepted(report, task["paths"]):
                 self.transition(task, "verified")
@@ -412,7 +481,7 @@ class Coordinator:
                 self.transition(task, "execution_done")
                 extra = sorted(set(report["artifacts"]) - set(task["paths"]))
                 if not task["paths"] or extra:
-                    task["unverified_artifacts"] = extra[:64]
+                    task["unverified_artifacts"] = extra
                     self.transition(task, "needs_scope", "missing_scope",
                                     "Check the live workspace and explicitly supply all paths for review")
                 else:
@@ -524,11 +593,20 @@ class Coordinator:
             require(status == "needs_scope", "No scope requested")
             paths = validate_paths(args.get("paths"))
             require(paths and set(task["paths"]).issubset(paths), "Keep all original paths in the review")
+            exclusions = args.get("exclusions", {})
+            require(isinstance(exclusions, dict), "Expected a mapping of excluded artifact to reason")
+            require(set(exclusions) == pending_artifacts(task) - set(paths),
+                    "Include all reported artifacts or explain each excluded path")
+            for reason in exclusions.values():
+                message(reason)
             note = message(args.get("message"))
             with self.stable_workspace() as parent:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
                 current, _ = evidence(self.service.workspace, paths)
             task["original"]["uncaptured"] = sorted(set(paths) - set(task["original"]["hashes"]))
+            if exclusions:
+                task.setdefault("scope_exclusions", []).append(dict(round=task["round"] + 1, reasons=exclusions))
+            task.pop("unverified_artifacts", None)
             task["messages"].append(note)
             task.update(paths=paths, evidence=current)
             self.review(task)
@@ -568,6 +646,13 @@ class Coordinator:
         elif op in ("reply", "retry"):
             require(status == ("needs_input" if op == "reply" else "failed"), "Invalid state for this operation")
             require(len(task["attempts"]) < 16, "Attempt limit reached")
+            last = task["attempts"][-1] if task["attempts"] else {}
+            if touched_workspace(task, last):
+                # Also protect failed writers saved by an earlier version.
+                require(op == "reply" and last.get("before") and last["before"] == last.get("after")
+                        and not (last.get("report") or {}).get("artifacts"),
+                        "Inspect live edits. Cannot replay a started writer")
+                task["repair_base"] = last["after"]
             task["messages"].append(message(args.get("message")))
             self.schedule(task)
         else:

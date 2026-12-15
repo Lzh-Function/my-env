@@ -42,7 +42,8 @@ def delegate_task(task: str, capability: str, paths: list[str] | None = None, ac
     """Queue a task. Classify size as small, standard or large to select effort automatically.
     Investigations automatically run concurrently on captured paths, without commands.
     Use parallel=True for independent bounded text edits on exact paths, without shell access.
-    Reuse request_id on retransmission. Dependencies need parent confirmation."""
+    Identical submissions reuse the receipt. Set a new request_id for intentional repeats.
+    Dependencies need parent confirmation."""
     return client.call("task", present({}, **locals()))
 
 
@@ -62,8 +63,11 @@ def delegate_task_result(task_id: str) -> dict:
 def delegate_task_control(task_id: str, operation: str, message: str | None = None, request_id: str | None = None,
                           paths: list[str] | None = None, task: str | None = None, depends_on: list[str] | None = None,
                           override: str | None = None, size: str | None = None, effort: str | None = None,
-                          parallel: bool | None = None, policy_digest: str | None = None) -> dict:
+                          parallel: bool | None = None, policy_digest: str | None = None,
+                          exclusions: dict[str, str] | None = None) -> dict:
     """Cancel, reply, retry, scope, repair, recheck, replan or confirm. Confirm with evidence.
+    Include all artifacts in scope or give exclusions mapping omitted extra paths to reasons.
+    Reuse the request_id for retransmission and use a fresh one for each new operation.
     Replan pending work or reviewed findings with a reason in message, optional profile override,
     size and complete replacement dependencies. Keep the scope and assignment after review."""
     return client.call("task_control", present({}, **locals()))

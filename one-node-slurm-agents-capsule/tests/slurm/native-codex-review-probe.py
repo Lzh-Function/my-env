@@ -16,7 +16,40 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+MODEL = "gpt-6.3-astra"
+SHELL_TOOLS = ["shell", "shell_command", "local_shell", "exec_command", "write_stdin"]
+
+
+def read_request(request, path, number, no_shell):
+    """Support function calls and the nested tools advertised to Astra."""
+    advertised = list(request.get("tools", []))
+    for extra in request["input"]:
+        if extra.get("type") == "additional_tools":
+            advertised.extend(extra["tools"])
+    tools = [(group.get("name") if group.get("type") == "namespace" else None, tool)
+             for group in advertised for tool in group.get("tools", [group])]
+    if no_shell:
+        assert not any(t.get("name", t.get("type")) in SHELL_TOOLS for _, t in tools)
+    item = dict(id=f"fc_{number}", status="completed", call_id=f"call_{number}")
+    if any(ns == "functions" and t.get("name") == "exec" and t.get("type") == "custom" for ns, t in tools):
+        check = (f"if (ALL_TOOLS.some(t => {json.dumps(SHELL_TOOLS)}.includes(t.name))) "
+                 "throw Error('Unexpected shell tool'); ") if no_shell else ""
+        call = "text(await tools.mcp__capsule_input__read_file(" + json.dumps({"path": path}) + "))"
+        return dict(item, type="custom_tool_call", namespace="functions", name="exec", input=check + call)
+    readers = [(ns, t["name"]) for ns, t in tools if "read_file" in t.get("name", "")]
+    assert len(readers) == 1, [t.get("name", t.get("type")) for _, t in tools]
+    namespace, name = readers[0]
+    if namespace:
+        item["namespace"] = namespace
+    return dict(item, type="function_call", name=name, arguments=json.dumps({"path": path}))
+
+
 def main():
+    for force_fallback in (False, True):
+        exercise(force_fallback)
+
+
+def exercise(force_fallback):
     binary, runtime = (Path(p).resolve() for p in sys.argv[1:])
     sys.path.insert(0, str(runtime))
     from agent_cli import Reviewer
@@ -45,7 +78,20 @@ def main():
         brief = run / "artifacts/brief.md"
         brief.write_text("Review the source using capsule-input MCP.\n")
         directory = run / "input"
-        manifest = capture(repo, run, directory, "HEAD", [], str(brief), {})
+        if force_fallback:
+            import task_review
+            from shared_turn import supply
+            from shared_workspace import evidence
+            paths = ["code.py"]
+            original, files = evidence(repo, paths)
+            task_review.remember(run, original, files)
+            (repo / "code.py").write_text(f"modified = '{nonce}'\n")
+            current, files = evidence(repo, paths)
+            manifest, sections = task_review.inputs(run, dict(original=original, expected=current, paths=paths),
+                                                     current, files)
+            supply(directory, manifest, sections)
+        else:
+            manifest = capture(repo, run, directory, "HEAD", [], str(brief), {})
         fake_bin = root / "bin"
         fake_bin.mkdir()
         requests, failures = [], []
@@ -63,6 +109,14 @@ def main():
             "prior_dispositions": [],
         }
 
+        reads = ["manifest.json", "source/code.py"]
+        schema = MESSAGE_SCHEMA
+        if force_fallback:
+            reads.insert(1, "before/code.py")
+            result = dict(status="done", summary="Review", target_id=manifest["target_id"], questions=[],
+                          verdict="approve", checked_paths=paths, findings=[])
+            schema = task_review.SCHEMA
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
@@ -75,42 +129,16 @@ def main():
                     number = len(requests)
                     if number > 4:
                         raise AssertionError("Unexpected extra model request")
-                    tools = []
-                    for tool in request["tools"]:
-                        for function in tool.get("tools", [tool]):
-                            if "read_file" in function.get("name", ""):
-                                tools.append(
-                                    (
-                                        tool.get("name")
-                                        if tool.get("type") == "namespace"
-                                        else None,
-                                        function["name"],
-                                    )
-                                )
-                    if number <= 2:
-                        assert len(tools) == 1, [
-                            t.get("name", t.get("type")) for t in request["tools"]
-                        ]
-                        if number == 2:
-                            assert manifest["target_id"] in json.dumps(request["input"])
-                        item = {
-                            "id": f"fc_{number}",
-                            "type": "function_call",
-                            "status": "completed",
-                            "call_id": f"call_{number}",
-                            "name": tools[0][1],
-                            "arguments": json.dumps(
-                                {
-                                    "path": "manifest.json"
-                                    if number == 1
-                                    else "source/code.py"
-                                }
-                            ),
-                        }
-                        if tools[0][0]:
-                            item["namespace"] = tools[0][0]
+                    if number == 2:
+                        assert manifest["target_id"] in json.dumps(request["input"])
+                    if number <= len(reads):
+                        item = read_request(request, reads[number - 1], number,
+                                            not peer.input_access["shell_sandbox_available"])
                     else:
-                        assert nonce in json.dumps(request["input"]), request["input"]
+                        contents = json.dumps(request["input"])
+                        assert nonce in contents
+                        if force_fallback:
+                            assert "modified =" in contents and "value =" in contents
                         item = {
                             "id": "msg_final",
                             "type": "message",
@@ -129,7 +157,7 @@ def main():
                         "object": "response",
                         "created_at": 1,
                         "status": "completed",
-                        "model": "gpt-5.4",
+                        "model": MODEL,
                         "output": [item],
                         "usage": {
                             "input_tokens": 1,
@@ -138,9 +166,11 @@ def main():
                         },
                     }
                     initial = {**item, "status": "in_progress"}
-                    initial[
-                        "arguments" if item["type"] == "function_call" else "content"
-                    ] = "" if item["type"] == "function_call" else []
+                    if item["type"] == "message":
+                        initial["content"] = []
+                    else:
+                        field = "arguments" if item["type"] == "function_call" else "input"
+                        initial[field] = ""
                     events = [
                         {
                             "type": "response.created",
@@ -156,20 +186,11 @@ def main():
                             "item": initial,
                         },
                     ]
-                    if item["type"] == "function_call":
+                    if item["type"] != "message":
+                        kind = f"response.{item['type']}_{field}"
                         events += [
-                            {
-                                "type": "response.function_call_arguments.delta",
-                                "item_id": item["id"],
-                                "output_index": 0,
-                                "delta": item["arguments"],
-                            },
-                            {
-                                "type": "response.function_call_arguments.done",
-                                "item_id": item["id"],
-                                "output_index": 0,
-                                "arguments": item["arguments"],
-                            },
+                            dict(type=kind + ".delta", item_id=item["id"], output_index=0, delta=item[field]),
+                            dict(type=kind + ".done", item_id=item["id"], output_index=0, **{field: item[field]}),
                         ]
                     else:
                         events += [
@@ -256,7 +277,11 @@ def main():
             + json.dumps(str(fake_bin) + ":/usr/local/bin:/usr/bin:/bin"),
         ]
         cli.write_text(
-            f"#!{sys.executable}\nimport os,sys\nargs=sys.argv[1:]\ncount=3 if args[:2]==['exec','resume'] else 1 if args and args[0] in ('exec','sandbox') else 0\nos.execv({str(binary)!r}, [{str(binary)!r}, *args[:count], *{overrides!r}, *args[count:]])\n"
+            f"#!{sys.executable}\nimport os,sys\nargs=sys.argv[1:]\n"
+            f"if {force_fallback} and args[:1]==['sandbox'] and '--help' not in args:\n"
+            "    sys.exit('bwrap: Cannot bind mount /oldroot/ on /newroot/: Invalid argument')\n"
+            "count=3 if args[:2]==['exec','resume'] else 1 if args and args[0] in ('exec','sandbox') else 0\n"
+            f"os.execv({str(binary)!r}, [{str(binary)!r}, *args[:count], *{overrides!r}, *args[count:]])\n"
         )
         cli.chmod(0o755)
         env = {
@@ -278,29 +303,33 @@ def main():
                     runtime / "install-agent.sh",
                     root / "cache",
                     binary=str(cli),
-                    model="gpt-5.4",
+                    model=MODEL,
                 )
                 cancelled = threading.Event()
                 peer.ensure(cancelled)
                 peer.prepare_input_transport(directory, cancelled)
+                if force_fallback:
+                    assert peer.input_access["shell_sandbox_available"] is False
                 prompt = "Read manifest.json and source/code.py with capsule-input MCP. Return only the supplied schema."
                 answer, session, _elapsed = peer.turn(
                     directory,
                     prompt,
-                    MESSAGE_SCHEMA,
+                    schema,
                     root / "turn",
                     None,
                     90,
                     cancelled,
+                    model=MODEL,
                 )
                 assert not failures, failures
                 assert answer == result, answer
-                assert len(requests) == 3, len(requests)
+                assert len(requests) == len(reads) + 1, len(requests)
                 assert session
-                assert (repo / "code.py").read_text() == f"value = '{nonce}'\n"
+                variable = "modified" if force_fallback else "value"
+                assert (repo / "code.py").read_text() == f"{variable} = '{nonce}'\n"
                 print(
                     "NATIVE_CODEX_MCP_REVIEW_OK: native CLI read manifest and evidence; "
-                    f"shell_sandbox_available={peer.input_access['shell_sandbox_available']}; "
+                    f"forced={force_fallback}; shell_sandbox_available={peer.input_access['shell_sandbox_available']}; "
                     "no external model/auth used"
                 )
         except Exception:
