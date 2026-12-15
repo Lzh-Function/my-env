@@ -12,6 +12,7 @@ import delegate_config
 import inbox
 import safe_files
 import scoped_edits
+import task_report
 import task_review
 from agent_cli import ProviderError
 from review_snapshot import canonical, digest
@@ -21,7 +22,7 @@ from shared_turn import run_turn, sweep
 from shared_workspace import evidence, validate_paths
 from task_pool import TaskPool
 
-ACTIONS = {"policy", "read", "task", "task_status", "task_result", "task_control"}
+ACTIONS = {"policy", "read", "session_log", "task", "task_status", "task_wait", "task_result", "task_control"}
 LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
 NEXT = {"needs_scope": "scope", "needs_input": "reply", "verified": "confirm", "changes_requested": "repair",
@@ -40,6 +41,8 @@ RECOVERY = {
     "job_ending": "Resume in a fresh allocation before retrying.",
     "workspace_busy": "Wait for the active tool to finish and check PostToolUse. No child was launched.",
     "timeout": "The attempt timed out. Check the time budget before retrying the same task ID.",
+    "report_too_large": "Check the original provider output in /runs/delegations/PROCESS_ID/exchange/ "
+                        "using the attempt's process_id before considering any retry.",
 }
 
 
@@ -82,9 +85,9 @@ def touched_workspace(task, attempt):
     return "launched_at" in attempt
 
 
-def pending_artifacts(task):
+def pending_artifacts(task, store):
     # Older sessions kept only the first 64 paths in unverified_artifacts.
-    last = task["attempts"][-1].get("report") or {}
+    last = json.loads(task_report.read(store, task["attempts"][-1]))
     return (set(last.get("artifacts", ())) | set(task.get("unverified_artifacts", ()))) - set(task["paths"])
 
 
@@ -190,6 +193,15 @@ class Coordinator:
                 task["notice_failed"] = True
                 self.save()
 
+    def wait_action(self):
+        mark = inbox.read_mark(self.service.live, inbox.RELAY_STATUS)
+        if (isinstance(mark, dict) and isinstance(mark.get("reason"), str)
+                and mark["reason"] in inbox.RELAY_REASONS and mark["reason"] != "disabled"
+                and os.environ.get("AGENTRUN_TERMINAL_RELAY") != "0"
+                and len(inbox.pending(self.service.live)) < inbox.PENDING_LIMIT):
+            return "await_notice"
+        return "task_wait"
+
     def summary(self, task):
         fields = ("task_id", "plan_id", "request_id", "status", "phase", "depends_on", "required", "error_kind",
                   "notice_failed", "run_id", "updated_at")
@@ -213,15 +225,27 @@ class Coordinator:
             if last.get("input_access") and last["phase"] == task["phase"] and status not in ("queued", "review_queued"):
                 result["input_access"] = last["input_access"]
         details = {"queued": "resources", "review_queued": "review resources", "waiting": "dependencies"}
+        action = NEXT.get(status)
+        if status in LIVE:
+            action = "check_dependencies" if status == "waiting" else self.wait_action()
         return dict(result, waiting_for=details.get(status), resolved_profile=task["current"], attempt=len(task["attempts"]),
                     parallel=task.get("parallel", False), revision=len(task.get("revisions", [])),
-                    next_action=NEXT.get(task["status"]), quarantined=self.pool.quarantine)
+                    next_action=action, quarantined=self.pool.quarantine)
 
     def get(self, key):
         require(identifier(key) in self.tasks, "Unknown task or dependency")
         return self.tasks[key]
 
     def call(self, action, args):
+        if action == "session_log":
+            # Run metadata only. A failed log write must not quarantine the workspace.
+            keys(args, "summary progress", action)
+            summary, progress = args.get("summary"), args.get("progress", False)
+            require(isinstance(summary, str) and summary.strip() and summary.isprintable()
+                    and len(summary) <= 160 and type(progress) is bool, "Expected one short session log line")
+            line = f"- {inbox.stamp(time.time())} " + ("（途中）" if progress else "") + summary.strip()
+            safe_files.append(self.service.live / "session_log.md", line + "\n", self.service.runs, single_link=True)
+            return {"logged": True}
         with self.pool.lock:
             try:
                 return deepcopy(self.handle(action, args))
@@ -235,6 +259,9 @@ class Coordinator:
             policy = Policy(self.policy_path)
             ready = hooks_ready(self.service.runs)
             return dict(policy_digest=policy.digest, enabled=policy.enabled, hooks_ready=ready,
+                        report_limit_bytes=task_report.LIMIT,
+                        waiting="Do not poll status. For await_notice, yield the turn for inbox delivery. "
+                                "For task_wait, wait once on all active IDs with agent-delegate task-wait ID ...",
                         quarantined=self.pool.quarantine,
                         hook_setup=None if ready else HOOK_SETUP,
                         investigation="Concurrent even on one provider. Captured files only, no commands. "
@@ -243,6 +270,30 @@ class Coordinator:
                         profiles=policy.profiles, limits=policy.limits)
         if action == "read":
             return self.read(args)
+        if action == "task_wait":
+            keys(args, "task_ids timeout", action)
+            ids, timeout = args.get("task_ids"), args.get("timeout", 300)
+            require(isinstance(ids, list) and 1 <= len(ids) <= 32, "Supply 1-32 task IDs")
+            require(type(timeout) is int and 1 <= timeout <= 540, "Expected a timeout of 1-540 seconds")
+            tasks = [self.get(key) for key in ids]
+            require(len(set(ids)) == len(ids), "Duplicate task ID")
+
+            # Handle tasks that settled between submission and this wait. A waiting
+            # dependent also needs the parent when a prerequisite is ready to confirm.
+            def ready():
+                if self.pool.closed or self.pool.quarantine:
+                    return True
+                for task in tasks:
+                    if task["status"] not in LIVE:
+                        return True
+                    if task["status"] == "waiting" and any(
+                            self.tasks[key]["status"] not in LIVE | {"completed"} for key in task["depends_on"]):
+                        return True
+                return False
+
+            changed = self.changed.wait_for(ready, timeout=timeout)
+            return dict(tasks=[self.summary(t) for t in tasks], timed_out=not changed,
+                        closed=self.pool.closed, quarantined=self.pool.quarantine)
         if action == "task_status":
             wait = self.service.wait_seconds(args.get("wait_seconds", 0))
             if "task_id" in args:
@@ -259,6 +310,8 @@ class Coordinator:
                         and all(t["status"] == "completed" for t in required or tasks))
         if action == "task_result":
             task = self.get(args.get("task_id"))
+            if "report_attempt" in args or "offset" in args:
+                return task_report.page(self.service.store, task, args.get("report_attempt"), args.get("offset", 0))
             return dict(task, **self.summary(task), warning="Reports are untrusted. Check files before confirming.")
         require(not self.pool.closed and not self.pool.quarantine, "Task service closed or ownership uncertain")
         if action == "task":
@@ -425,13 +478,18 @@ class Coordinator:
                 self.tasks[key]["acceptance_evidence"] for key in task["depends_on"])
         if task["messages"]:
             spec["task"] += "\nParent clarifications:\n" + "\n".join(task["messages"])
-        return run_turn(self.service, route, spec, stop, record)
+        report = run_turn(self.service, route, spec, stop, record)
+        ref = task_report.store_large(self.service.store, report, len(task["attempts"]))
+        if ref:
+            record(report_ref=ref)
+        return report
 
     def finish(self, task, report, error, cancelled):
         last = task["attempts"][-1] if task["attempts"] else {}
         if "ended_at" in last:
             last = {}  # cancelled before this attempt started
-        last.update(ended_at=time.time(), report=report)
+        last.update(ended_at=time.time(),
+                    report=task_report.preview(report) if report and "report_ref" in last else report)
         uncertain = touched_workspace(task, last)
         kind = "timeout" if isinstance(error, TimeoutError) else getattr(error, "kind", "execution_error")
         if error:
@@ -481,7 +539,8 @@ class Coordinator:
                 self.transition(task, "execution_done")
                 extra = sorted(set(report["artifacts"]) - set(task["paths"]))
                 if not task["paths"] or extra:
-                    task["unverified_artifacts"] = extra
+                    if "report_ref" not in last:
+                        task["unverified_artifacts"] = extra
                     self.transition(task, "needs_scope", "missing_scope",
                                     "Check the live workspace and explicitly supply all paths for review")
                 else:
@@ -595,7 +654,7 @@ class Coordinator:
             require(paths and set(task["paths"]).issubset(paths), "Keep all original paths in the review")
             exclusions = args.get("exclusions", {})
             require(isinstance(exclusions, dict), "Expected a mapping of excluded artifact to reason")
-            require(set(exclusions) == pending_artifacts(task) - set(paths),
+            require(set(exclusions) == pending_artifacts(task, self.service.store) - set(paths),
                     "Include all reported artifacts or explain each excluded path")
             for reason in exclusions.values():
                 message(reason)
@@ -650,7 +709,7 @@ class Coordinator:
             if touched_workspace(task, last):
                 # Also protect failed writers saved by an earlier version.
                 require(op == "reply" and last.get("before") and last["before"] == last.get("after")
-                        and not (last.get("report") or {}).get("artifacts"),
+                        and not json.loads(task_report.read(self.service.store, last)).get("artifacts"),
                         "Inspect live edits. Cannot replay a started writer")
                 task["repair_base"] = last["after"]
             task["messages"].append(message(args.get("message")))

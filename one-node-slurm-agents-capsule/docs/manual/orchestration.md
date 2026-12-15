@@ -49,8 +49,9 @@ agentrun assist --agent claude --role orchestrator
 | `delegate_read` | `agent-delegate read src/notify.py` | 調査中に親が作業先のテキストを読む |
 | `delegate_task` | `agent-delegate task --capability investigation --task '通知経路の調査' --path src/notify.py` | タスクの受付 |
 | `delegate_task_status` | `agent-delegate task-status --plan-id PLAN` | 進捗と待機理由 |
-| `delegate_task_status` | `agent-delegate task-status ID --wait-seconds 20` | 結果や質問が届くまで最長20秒待機 |
+| `delegate_task_wait` | `agent-delegate task-wait ID1 ID2 --timeout 300` | 端末通知が使えないとき、いずれかの結果や質問をまとめて待つ |
 | `delegate_task_result` | `agent-delegate task-result ID` | 報告、質問、監査、試行履歴 |
+| `delegate_task_result` | `agent-delegate task-result ID --report-attempt 1 --offset 0` | 1回目の報告の全文を先頭から分割取得 |
 | `delegate_task_control` | `agent-delegate task-control ID cancel` | 個別停止、回答、差し戻し、確認 |
 | `delegate_task_control` | `agent-delegate task-control ID replan --depends-on ID2 --size large --message '調査結果を受けて前提を追加'` | 作業計画を更新 |
 
@@ -59,6 +60,20 @@ agentrun assist --agent claude --role orchestrator
 投入と操作にはそれぞれ別の `request_id`（CLI では `--request-id`）を付け、応答が届かず再送するときは同じ ID を使います。省略すると要求内容から自動生成します。同じセッションで同じ操作を再送した場合は、サービス再起動後も `repeated=true` と現在の状態を返します。意図的に同じ作業をもう一度行うときや、再監査後に同じ文面で確認するときは新しい ID を指定します。
 
 実装ルールに `review_capability` があるときは監査が自動で始まります。レビュアーは対象のコードとテスト内容を読み、親がテストを実行して結果を確認します。実行結果の確認だけを求められた場合は、親がコマンドと結果を確認し、機密情報を除いた要約を添えて `recheck` を使えます。
+
+## 結果を待つ間の動作
+
+タスクの受付結果に待ち方が表示されます。`next_action=await_notice` なら、親は別の作業を進めるか、いったん返答を終えます。結果・質問・失敗の通知は受信箱に届き、作業中はフック、返答後は端末の中継が親に渡します。入力中の下書きがある間などは配達を保留します。
+
+端末の中継が無効な場合などは `next_action=task_wait` です。実行中の ID をまとめて渡すと、いずれかに対応が必要になった時点で返ります。待機は既定300秒、最長540秒です。親の作業先をロックしません。ツールの制限時間が短い場合は、シェルで上記の CLI を使い、コマンドの制限時間を待機時間より長くします。依存する作業がある `check_dependencies` では先に前提のタスクを確認します。従来の `task-status ID --wait-seconds 20` も使えますが、20秒ごとに確認を繰り返す必要はありません。
+
+フックが求めるセッションログは、親が `agent-delegate session-log '調査を2件依頼'` のように専用コマンドで記録します。途中経過には `--progress` が付きます。追記先は `/runs/live/session_log.md` に固定され、子が実行中でも記録できます。
+
+## 長い報告を読む
+
+Orchestrator の報告は1回につき UTF-8 の JSON で **8 MiB** までです。32 KiB を超えると全文をセッションに別ファイルで保存し、`task-result` の該当する試行には抜粋と `report_ref` が付きます。`report_attempt` は1から数え、最初の `offset` は0です。`content` に最大8,192文字ずつ返るので、`next_offset` が `null` になるまで連結すると元の報告を読めます。再開後も同じタスク ID と試行番号で取得できます。レビューの判定や対象ファイルの照合には全文を使います。
+
+旧版で `Report exceeds 64 KiB` が出た場合、元の run が残っていれば再投入の前に `task-result ID` の `attempts` から該当する `process_id` を確認します。元の run の `delegations/PROCESS_ID/exchange/` にある Codex の `answer.json`、Claude Code の `stdout.jsonl` の `structured_output`、agy の `stdout.jsonl` の `result` イベントに報告が残っていることがあります。旧版の失敗状態は自動で成功には変わりません。出力は未検証の資料として扱ってください。
 
 ## 調査を並行して進める
 
@@ -77,7 +92,7 @@ agent-delegate task --plan-id units --capability implementation --parallel --pat
 agent-delegate task --plan-id units --capability implementation --parallel --path src/time.py --task '時間の換算式を修正'
 ```
 
-各担当には対象ファイルと必要な指示だけを渡し、シェルを使わずに置換案を返してもらいます。回答は全体で64 KiBまで、置換は128件までです。ランタイムは置換箇所が一意で、元のファイルに変更がないことを確認して反映します。新規ファイルも作れます。重なる対象や依存元のパスは順番待ちになります。ビルドや広い範囲の編集には通常の排他タスクを使います。親が統合後のテストを実行します。
+各担当には対象ファイルと必要な指示だけを渡し、シェルを使わずに置換案を返してもらいます。回答は全体で8 MiBまで、置換は128件まで、変更後の対象ファイルは合計2 MiBまでです。ランタイムは置換箇所が一意で、元のファイルに変更がないことを確認して反映します。新規ファイルも作れます。重なる対象や依存元のパスは順番待ちになります。ビルドや広い範囲の編集には通常の排他タスクを使います。親が統合後のテストを実行します。
 
 調査結果で前提が変わったときは、親が後続作業の開始前に新しいタスクを追加し、`replan` で依存関係・担当 profile（`override`）・作業内容・対象・難易度を更新します。`depends_on` には更新後の依存先をすべて指定します。省略すると従来の指定を維持し、空リスト（CLI は `--clear-dependencies`）で外します。CLI の `--no-parallel` で排他タスクに戻せます。変更理由を `message` に記録します。生の報告や秘密情報は入れないでください。
 

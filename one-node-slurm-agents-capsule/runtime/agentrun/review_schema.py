@@ -107,7 +107,7 @@ RESPONSE_SCHEMA = object_schema(
 )
 
 
-def validate(value, schema, location="message"):
+def validate(value, schema, location="message", *, max_string=100000):
     """Check a wire value; each error names the exact place and what was expected there."""
     types = {"object": dict, "array": list, "string": str, "integer": int}
     if not isinstance(value, types[schema["type"]]) or isinstance(value, bool):
@@ -122,13 +122,13 @@ def validate(value, schema, location="message"):
                 [f"unknown field(s) {', '.join(unexpected)}"] if unexpected else [])
             raise ValueError(f"{location}: {'; '.join(parts)} (fields: {', '.join(schema['required'])})")
         for key, child in value.items():
-            validate(child, schema["properties"][key], location + "." + key)
+            validate(child, schema["properties"][key], location + "." + key, max_string=max_string)
     elif schema["type"] == "array":
         if len(value) > 1000:
             raise ValueError(location + ": too many elements")
         for index, child in enumerate(value):
-            validate(child, schema["items"], f"{location}[{index}]")
-    elif schema["type"] == "string" and len(value) > 100000:
+            validate(child, schema["items"], f"{location}[{index}]", max_string=max_string)
+    elif schema["type"] == "string" and len(value) > max_string:
         raise ValueError(location + ": string too long")
     elif schema["type"] == "integer" and value < schema.get("minimum", value):
         raise ValueError(location + ": out of range")

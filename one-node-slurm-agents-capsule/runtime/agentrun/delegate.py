@@ -2953,6 +2953,8 @@ class Delegations:
         self.stopping.set()
         if self.coordinator:
             self.coordinator.pool.close(seconds)
+            with self.coordinator.changed:
+                self.coordinator.changed.notify_all()
         with self.lock:
             self.closing = True
             jobs = list(self.jobs.values())

@@ -45,7 +45,8 @@ STILL_RUNNING = 124  # the exit code of `wait` while the delegation runs (as pro
 WAIT_STEP = 20  # seconds one wait request may block on the service
 # Seconds the client waits for an answer: a start snapshots the workspace, an apply merges file by file and
 # a model listing may install the CLI first.
-TIMEOUTS = {"start": 900, "apply": 900, "agents": 900, "wait": WAIT_STEP + 30, "events": WAIT_STEP + 30}
+TIMEOUTS = {"start": 900, "apply": 900, "agents": 900, "wait": WAIT_STEP + 30, "events": WAIT_STEP + 30,
+            "task_wait": 540 + 30}
 ACTIVE = ("queued", "installing", "running")
 # Set by `agent-delegate mcp` before it execs uv: the PID of the agent CLI that started the MCP server. The
 # server itself runs in uv's ephemeral environment (its PATH and VIRTUAL_ENV), which the service and every
@@ -293,6 +294,9 @@ def text_argument(inline, path, name):
 def main():
     parser = argparse.ArgumentParser(prog="agent-delegate", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="action", required=True)
+    log = sub.add_parser("session-log", help="Append the one session summary requested by an orchestrator hook")
+    log.add_argument("summary")
+    log.add_argument("--progress", action="store_true", help="Mark a mid-turn entry")
     sub.add_parser("mcp", help="Expose the same operations over stdio MCP")
     sub.add_parser("policy", help="Show the orchestrator's current delegation policy")
     read = sub.add_parser("read", help="Read one relative UTF-8 workspace file while investigations run")
@@ -311,7 +315,13 @@ def main():
     status.add_argument("task_id", nargs="?")
     status.add_argument("--plan-id")
     status.add_argument("--wait-seconds", type=float, help="Wait up to 20 seconds for one task to need attention")
-    sub.add_parser("task-result", help="Read untrusted reports and evidence").add_argument("task_id")
+    waiting = sub.add_parser("task-wait", help="Without terminal notices, wait once for any of these tasks")
+    waiting.add_argument("task_ids", nargs="+")
+    waiting.add_argument("--timeout", type=int, help="Seconds to wait (default 300, maximum 540)")
+    result = sub.add_parser("task-result", help="Read untrusted reports and evidence")
+    result.add_argument("task_id")
+    result.add_argument("--report-attempt", type=int, help="Read a page of the full report JSON (1-based attempt)")
+    result.add_argument("--offset", type=int, help="Character offset from the previous report page's next_offset")
     control = sub.add_parser("task-control", help="Act on one task")
     control.add_argument("task_id")
     control.add_argument("operation", choices=("cancel", "reply", "retry", "confirm", "repair", "recheck", "scope", "replan"))

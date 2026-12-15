@@ -62,6 +62,8 @@ elif 'target_id' in manifest:
                 verdict='request_changes' if problem else 'approve',
                 checked_paths=list(manifest['after']['hashes']),
                 findings=['README.md:1 fix'] if problem else [])
+    if 'long-review' in prompt:
+        result['summary'] = '監査結果' * 30000
 else:
     result=dict(status='done',summary=provider+' observed '+Path('source/README.md').read_text(),
                 questions=[],commands_run=[],artifacts=[],notes='')
@@ -143,6 +145,132 @@ class Configured(Team):
 
 
 class Tasks(Configured):
+    def test_session_log_hook_while_children_hold_workspace(self):
+        from shared_lease import child_lease
+        hooks = ROOT / "common/hooks"
+        env = dict(os.environ, PYTHONPATH=str(RUNTIME), AGENTRUN_ROLE="orchestrator", AGENTRUN_DIR=str(self.runs),
+                   AGENTRUN_SESSION_LOG_INTERVAL="1", SLURM_JOB_ID="100")
+
+        def hook(script, **payload):
+            result = subprocess.run([sys.executable, str(hooks / script)], input=json.dumps(payload), env=env,
+                                    text=True, capture_output=True, check=True, timeout=10)
+            return result.stdout
+
+        log = self.s.live / "session_log.md"
+        with child_lease(self.runs, False, threading.Event()), child_lease(self.runs, False, threading.Event()):
+            (self.s.live / ".session_log_clock.json").write_text('{"anchor":1,"idle":false}')
+            progress = hook("update_run_status.py", hook_event_name="PostToolUse", tool_name="Bash")
+            self.assertIn("agent-delegate session-log --progress", progress)
+            stop = hook("session_log.py", hook_event_name="Stop", session_id="parent")
+            self.assertIn("agent-delegate session-log '", stop)
+            self.assertNotIn("session_log.md", stop + progress)
+            self.assertEqual(hook("session_log.py", hook_event_name="Stop", stop_hook_active=True), "")
+            hook("block_dangerous_command.py", hook_event_name="PreToolUse", tool_name="Bash",
+                 tool_input={"command": "agent-delegate session-log --progress '調査を依頼'"})
+            self.s.call("session_log", dict(summary="調査を依頼", progress=True))
+        with child_lease(self.runs, True, threading.Event()):
+            self.s.call("session_log", dict(summary="調査を確認"))
+            for args in (dict(summary="2\nlines"), dict(summary="x", path="README.md"), dict(summary="x"*161)):
+                with self.assertRaises(ValueError):
+                    self.s.call("session_log", args)
+        lines = log.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith(" （途中）調査を依頼"))
+        self.assertTrue(lines[1].endswith(" 調査を確認"))
+        log.unlink()
+        for link in (os.symlink, os.link):
+            link(self.workspace / "README.md", log)
+            with self.assertRaises(ValueError):
+                self.s.call("session_log", dict(summary="no"))
+            log.unlink()
+        self.assertEqual((self.workspace / "README.md").read_text(), "hello\n")
+        self.assertFalse(self.s.coordinator.pool.quarantine)
+
+    def test_notification_and_wait_for_any_task_without_polling(self):
+        import inbox
+        from concurrent.futures import ThreadPoolExecutor
+        inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"reason": "turn_pending", "at": time.time()})
+        with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"):
+            first = self.submit("writer", capability="documentation", language="ja", task="mode=write-hang")
+            self.assertEqual(first["next_action"], "await_notice")
+        inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"reason": "disabled", "at": time.time()})
+        second = self.submit("queued")
+        self.assertEqual(second["next_action"], "task_wait")
+        ids = [first["task_id"], second["task_id"]]
+        params = dict(task_ids=ids, timeout=10)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(self.s.call, "task_wait", params)
+            self.assertFalse(waiting.done())
+            self.control(ids[1], "cancel")
+            answer = waiting.result(timeout=5)
+        self.assertFalse(answer["timed_out"])
+        self.assertEqual(answer["tasks"][1]["status"], "cancelled")
+        self.assertFalse(self.s.call("task_wait", params)["timed_out"])
+        self.assertTrue(self.s.call("task_wait", dict(task_ids=ids[:1], timeout=1))["timed_out"])
+        self.control(ids[0], "cancel")
+        for bad in (dict(task_ids=[]), dict(task_ids=ids*2), dict(timeout=0), dict(timeout=541), dict(timeout=True)):
+            with self.assertRaises(ValueError):
+                self.s.call("task_wait", params | bad)
+
+    def test_large_japanese_report_survives_restart_and_pages_without_another_turn(self):
+        import task_report
+        import inbox
+        from review_snapshot import canonical, digest
+        self.binary.write_text(SCRIPT.replace("summary=provider+", 'summary="実測🧪"*60000+provider+'))
+        key = self.submit("long")["task_id"]
+        result = self.wait(key)
+        self.assertEqual(result["status"], "verified", result.get("error"))
+        self.assertTrue(inbox.pending(self.runs / "live"))
+        attempt = result["attempts"][0]
+        self.assertTrue(attempt["report"]["truncated"])
+        ref = attempt["report_ref"]
+        self.assertEqual(ref["report_attempt"], 1)
+        self.assertGreater(ref["bytes"], 65536)
+        self.assertLess(self.s.coordinator.path.stat().st_size, task_report.INLINE)
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        parts, offset = [], 0
+        while offset is not None:
+            page = self.s.call("task_result", dict(task_id=key, report_attempt=1, offset=offset))
+            self.assertEqual(page["sha256"], ref["sha256"])
+            parts.append(page["content"])
+            offset = page["next_offset"]
+        raw = "".join(parts)
+        self.assertEqual(digest(raw.encode()), ref["sha256"])
+        self.assertEqual(json.loads(raw)["summary"], "実測🧪"*60000 + "claude observed hello\n")
+        self.assertEqual(canonical(json.loads(raw)), raw.encode())
+        self.assertEqual(self.s.call("task_status", dict(task_id=key))["attempt"], 1)
+        for number, offset in ((0, 0), (True, 0), (2, 0), (1, -1), (1, len(raw) + 1), (1, False)):
+            with self.assertRaises(ValueError):
+                self.s.call("task_result", dict(task_id=key, report_attempt=number, offset=offset))
+        path = self.s.store / "orchestration/reports" / ref["sha256"]
+        path.write_bytes(b"x" * ref["bytes"])
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            self.s.call("task_result", dict(task_id=key, report_attempt=1))
+        path.unlink()
+        path.symlink_to(self.workspace / "README.md")
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.s.call("task_result", dict(task_id=key, report_attempt=1))
+
+    def test_report_byte_boundary_and_schema_are_independent(self):
+        import task_report
+        from delegate import REPORT_SCHEMA
+        from agent_cli import ProviderError
+        from review_snapshot import canonical
+        from review_schema import validate
+        report = dict(status="done", summary="測定", notes="", artifacts=[], commands_run=[], questions=[])
+        report["notes"] = "a" * (8 * 1024 * 1024 - len(canonical(report)))
+        task_report.check(report, REPORT_SCHEMA)
+        with self.assertRaisesRegex(ValueError, "string too long"):
+            validate(report, REPORT_SCHEMA)
+        report["notes"] += "a"
+        with self.assertRaisesRegex(ProviderError, "8 MiB"):
+            task_report.check(report, REPORT_SCHEMA)
+        report["notes"] = ""
+        report["questions"] = "not a list"
+        with self.assertRaisesRegex(ValueError, "array"):
+            task_report.check(report, REPORT_SCHEMA)
+
     def test_unready_parent_is_refused_before_receipt_and_can_reuse_request(self):
         (self.runs / "orchestration/parent.json").unlink()
         policy = self.s.call("policy", {})
@@ -437,15 +565,19 @@ class Tasks(Configured):
             self.start(self.s, "claude")
 
     def test_same_provider_review_repair_and_limit(self):
-        key = self.submit("code", capability="implementation", task="mode=write finding")["task_id"]
+        key = self.submit("code", capability="implementation", task="mode=write finding long-review")["task_id"]
         first = self.wait(key)
         self.assertEqual(first["status"], "changes_requested", first)
+        self.assertEqual(first["attempts"][1]["report_ref"]["report_attempt"], 2)
         with self.assertRaises(ValueError):
             self.control(key, "confirm")
         self.control(key, "repair", "fixed mode=write")
         second = self.wait(key)
         self.assertEqual(second["status"], "verified", second)
         self.assertEqual(second["round"], 2)
+        self.assertEqual(second["attempts"][3]["report_ref"]["report_attempt"], 4)
+        original = self.s.call("task_result", dict(task_id=key, report_attempt=2))
+        self.assertIn("README.md:1 fix", original["content"])
         self.assertEqual(len(set(a["session_id"] for a in second["attempts"])), 4)
         self.assertEqual(len(set(a["route"]["agent"] for a in second["attempts"])), 1)
         self.control(key, "confirm")
@@ -468,6 +600,18 @@ class Tasks(Configured):
 
 
 class Recovery(Configured):
+    def test_large_artifact_list_requires_scope_for_every_path(self):
+        extras = [f"extra-{i:02d}" for i in range(8)]
+        self.report_as(f"result.update(summary='文'*50000, artifacts={extras!r})")
+        key = self.submit("large-scope", capability="implementation", task="mode=write")["task_id"]
+        self.assertEqual(self.wait(key)["status"], "needs_scope")
+        args = dict(task_id=key, operation="scope", paths=["README.md"] + extras[:5], message="Review all")
+        with self.assertRaisesRegex(ValueError, "reported artifacts"):
+            self.s.call("task_control", args)
+        args["paths"] += extras[5:]
+        self.s.call("task_control", args)
+        self.assertEqual(self.wait(key)["status"], "verified")
+
     def report_as(self, extra):
         self.binary.write_text(SCRIPT.replace("if mode in ('bad-report',",
                                               "if mode == 'write': " + extra + "\nif mode in ('bad-report',"))
@@ -676,14 +820,20 @@ class Matrix(Configured):
         fixtures.Transport.serve(self, orchestrator=True, routing=str(self.path))
         cli = fixtures.Transport.cli.__get__(self)
         self.assertTrue(json.loads(cli("policy").stdout)["enabled"])
+        self.assertTrue(json.loads(cli("session-log", "2件を確認").stdout)["logged"])
+        self.assertIn("2件を確認", (self.runs / "live/session_log.md").read_text())
         request = ("task", "--task", "inspect", "--capability", "investigation", "--path", "README.md",
                    "--request-id", "same")
         key = json.loads(cli(*request).stdout)["task_id"]
         with patch.object(delegate_mcp.client, "RUNTIME", self.socket_dir):
             self.assertEqual(delegate_mcp.delegate_read("README.md"), json.loads(cli("read", "README.md").stdout))
             self.assertEqual(delegate_mcp.delegate_task_status(key, wait_seconds=20)["status"], "verified")
+            self.assertEqual(delegate_mcp.delegate_task_wait([key]), json.loads(cli("task-wait", key).stdout))
             self.assertEqual(json.loads(cli("task-status", key, "--wait-seconds", "20").stdout)["status"], "verified")
             self.assertEqual(delegate_mcp.delegate_task_result(key)["task"], "inspect")
+            page = json.loads(cli("task-result", key, "--report-attempt", "1", "--offset", "0").stdout)
+            self.assertEqual(delegate_mcp.delegate_task_result(key, 1, 0), page)
+            self.assertEqual(json.loads(page["content"])["status"], "done")
             repeated = delegate_mcp.delegate_task("inspect", "investigation", paths=["README.md"], request_id="same")
             self.assertEqual(repeated["task_id"], key)
             self.assertTrue(repeated["repeated"])

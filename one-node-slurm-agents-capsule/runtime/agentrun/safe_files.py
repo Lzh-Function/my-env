@@ -96,7 +96,7 @@ def write(path, data, root, mode: int = 0o600, create_dirs: bool = True) -> None
         os.close(parent)
 
 
-def append(path, data, root, mode: int = 0o600, create_dirs: bool = True) -> None:
+def append(path, data, root, mode: int = 0o600, create_dirs: bool = True, *, single_link=False) -> None:
     """Append data to root/…/path; a link at the name is refused."""
     path, root = Path(path), Path(root)
     parts = _parts(path, root)
@@ -104,14 +104,15 @@ def append(path, data, root, mode: int = 0o600, create_dirs: bool = True) -> Non
         data = data.encode("utf-8")
     parent = open_dir(root, parts[:-1], create=create_dirs)
     try:
-        descriptor = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, mode,
+        descriptor = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, mode,
                              dir_fd=parent)
     except OSError as error:
         os.close(parent)
         raise UnsafePath(f"{path} に追記できません（シンボリックリンクか、通常のファイルではありません）") from error
     os.close(parent)
     with os.fdopen(descriptor, "ab") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (single_link and info.st_nlink != 1):
             raise UnsafePath(f"{path} は通常のファイルではありません")
         stream.write(data)
 

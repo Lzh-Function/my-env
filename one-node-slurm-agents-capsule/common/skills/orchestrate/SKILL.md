@@ -35,11 +35,20 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   Run integration tests as parent when the writers have finished.
 * Reconcile contradictory evidence yourself. Hand off confirmed decisions through
   dependencies. Separate implementation, independent review and documentation.
-  Keep responding to the user while jobs run. Check delegate_task_status on notices;
-  use delegate_task_result for evidence and delegate_task_control to reply, cancel
-  or confirm integration. For a single pending task, delegate_task_status with
-  wait_seconds=20 (CLI `agent-delegate task-status ID --wait-seconds 20`) waits
-  without holding a workspace lease. Never spin on status or launch provider CLIs directly.
+  Keep responding to the user while jobs run. Never poll status on a timer or
+  launch provider CLIs directly. Follow next_action on each receipt.
+  For await_notice, do independent work or end the current turn with a short
+  progress update. A terminal inbox notice will let you continue when a result,
+  question or failure arrives. Do not announce the task as finished.
+  For task_wait, when terminal notices are unavailable, wait once for any of
+  the active IDs with delegate_task_wait or `agent-delegate task-wait ID1 ID2`
+  (default 300 seconds, up to 540, set Claude Bash timeout to 600000 ms).
+  On timeout check for messages before waiting again. For check_dependencies,
+  handle prerequisites first. On a notice, inspect delegate_task_result directly.
+  For a truncated report, use the attempt's report_ref.report_attempt and
+  offset=0, then next_offset, to read the full JSON without repeating the work.
+  The report limit is 8 MiB. Never confirm from the preview alone.
+  Use delegate_task_control to reply, cancel or confirm integration.
   A route with review_capability starts its own review. Inspect that verdict
   before confirming the task. Do not queue a second audit for the same change.
 * Revisit the plan when an investigation finishes or a reviewer raises a finding.
@@ -83,3 +92,5 @@ Include the accepted conclusion, with no secrets or unrelated conversation.
   uncertain or incomplete work explicitly. Never retry an uncertain write blindly.
 * Keep parent commands in the foreground. While others work, use the task MCP
   tools or simple agent-delegate commands without shell pipelines or redirection.
+  For a session log hook run the requested `agent-delegate session-log` command
+  once. It works while delegated tasks run. Never wait for the workspace to log.

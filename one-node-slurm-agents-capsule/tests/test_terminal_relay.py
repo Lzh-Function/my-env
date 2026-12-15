@@ -230,6 +230,7 @@ class RelayTests(unittest.TestCase):
 
     def test_message_is_submitted_when_the_cli_waits(self):
         session = self.session()
+        session.wait(lambda: inbox.read_mark(session.live, inbox.RELAY_STATUS), "missing relay startup mark")
         inbox.put(session.live, "user", "hello")
         self.assert_delivered(session)
         self.assertEqual(session.close(), session.before)  # the terminal is restored
@@ -340,6 +341,7 @@ class RelayTests(unittest.TestCase):
 
     def test_relay_off_keeps_the_terminal_direct(self):
         session = self.session(env={"AGENTRUN_TERMINAL_RELAY": "0"})
+        self.assertIsNone(inbox.read_mark(session.live, inbox.RELAY_STATUS))
         inbox.put(session.live, "user", "hello")
         self.assert_waits(session)
         session.type(b"typed\r")

@@ -23,7 +23,7 @@ the integrated result. Return edits in order, using the exact original relative 
 source/. Each old string must occur exactly once at that step. Include enough unchanged
 context to make it unique. Use an empty old only for a missing or empty file. A null hash
 means a new file. Preserve unrelated edits. If you need other files or commands, report
-needs_input with a question and no edits. Keep the complete response under 64 KiB.
+needs_input with a question and no edits.
 """
 
 

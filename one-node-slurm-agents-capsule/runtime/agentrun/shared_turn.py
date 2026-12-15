@@ -7,11 +7,10 @@ from pathlib import Path
 
 import safe_files
 import scoped_edits
+import task_report
 import task_review
 from agent_cli import Delegate, ProviderError, Reviewer
 from review import check_model_selection
-from review_schema import validate
-from review_snapshot import canonical
 from routing import require
 from shared_lease import child_lease
 from shared_workspace import evidence, project_instructions
@@ -144,6 +143,8 @@ def run_turn(service, route, spec, stop, record):
                                "Start with manifest.json. If evidence is missing, request it from the parent.\n")
             prompt += "\nAssignment:\n" + spec["task"] + "\nAcceptance:\n" + spec["acceptance"]
             prompt += "\nScope (exact paths): " + json.dumps(spec["paths"], ensure_ascii=False)
+            prompt += (f"\nThe complete structured response can be up to {task_report.LIMIT // 2**20} MiB "
+                       "of UTF-8 JSON. Put conclusions first. Cite paths and lines where possible.")
             preflight(service)
             if stop.is_set():
                 raise InterruptedError("Cancelled before provider turn")
@@ -153,11 +154,10 @@ def run_turn(service, route, spec, stop, record):
                 model=route["model"], effort=route.get("effort"), **options)
             if direct and peer.config_changes():
                 raise ProviderError("guards_inactive", "Delegate changed its guard configuration")
-            validate(report, schema, "report")
+            task_report.check(report, schema)
             if audit:
                 require(report["target_id"] == manifest["target_id"], "Wrong review target")
                 require(session and session not in spec["previous_sessions"], "Reused provider conversation")
-            require(len(canonical(report)) <= 65536, "Report exceeds 64 KiB")
             if scoped:
                 edits = report.pop("edits")
                 require(report["status"] == "done" or not edits, "Cannot publish an incomplete proposal")

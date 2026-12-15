@@ -160,6 +160,8 @@ def progress(payload: dict) -> str | None:
     if now - max(clock["anchor"], last_line) < limit:
         return None
     write_clock({"anchor": now, "idle": False})  # asked once per interval, written or not
+    if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        return (log_command(progress=True) + " Continue your work without mentioning this line to the user.")
     return (f"This turn has been running for a while. Append one progress line to {LOG} with a single "
             f"shell command: `- {local_now()} （途中）<ここまでにしたこと（日本語で 40 字以内）>`. "
             "Then continue your work exactly where you were; do not mention this line to the user.")
@@ -256,6 +258,13 @@ def failed(payload: dict) -> None:
     module.mark_stopped(RUN / "live")  # the session waits for input again: messages may be typed
 
 
+def log_command(progress=False):
+    option = " --progress" if progress else ""
+    return (f"Run only `agent-delegate session-log{option} '<作業の要約を日本語で40字以内>'` once, "
+            "replacing the placeholder. It records the time and works while children run. "
+            "Do not redirect, wait, check status or retry for this log.")
+
+
 def log_line(payload: dict) -> str | None:
     clock = read_clock()
     if clock.get("idle") is not True:
@@ -281,6 +290,8 @@ def log_line(payload: dict) -> str | None:
         pass
     # Told to end with no text, models still confirm the write or repeat their answer (a
     # final message seems required); a fixed one-character final message is what they follow.
+    if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        return (log_command() + " If no new message needs handling, finish with exactly `.` (one period).")
     return (f"Before you stop, append one line to {LOG} with a single shell command: "
             f"`- {local_now()} <この返答でしたこと（日本語で 40 字以内）>`. "
             f"Your final message after that command must be exactly `.` (one period) and nothing else"

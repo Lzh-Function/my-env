@@ -773,6 +773,10 @@ def relay(command):
         finally:
             os.close(slave)
         messages.start(rows, columns)
+        if messages.enabled and messages.agent in PROMPTS:
+            # Let the orchestrator distinguish a listening terminal from a hook-only run
+            # before the first message is queued. disable() replaces this mark on error.
+            messages.report("turn_pending", ())
         tty.setraw(0, termios.TCSANOW)
         os.set_blocking(master, False)
         reading = [0, master]

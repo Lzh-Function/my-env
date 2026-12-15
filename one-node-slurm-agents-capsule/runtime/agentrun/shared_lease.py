@@ -17,7 +17,7 @@ HOOK_SETUP = (f"Run `{PROBE}` alone in the parent shell tool, then check delegat
               "If hooks_ready is still false, check PreToolUse and PostToolUse before retrying.")
 READS = {"Read", "Grep", "Glob", "read_file", "view_file", "view_file_outline", "view_code_item",
          "view_content_chunk", "list_dir", "find_by_name", "grep_search"}
-CONTROL = re.compile(r"""agent-delegate (?:policy|read|task(?:-status|-result|-control)?)"""
+CONTROL = re.compile(r"""agent-delegate (?:policy|read|session-log|task(?:-status|-wait|-result|-control)?)"""
                      r"""(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'|"[^"\n$`\\]*"))*""")
 
 
@@ -54,8 +54,9 @@ def gate(run, exclusive, *, name="lease", wait=0):
                 break
             except BlockingIOError as error:
                 if time.monotonic() >= deadline:
-                    raise WorkspaceBusy("Workspace busy. Use delegate_read during investigations, "
-                                        "or wait with delegate_task_status.") from error
+                    raise WorkspaceBusy("Workspace busy. Use delegate_read during investigations. "
+                                        "For a hook log use only agent-delegate session-log 'summary'. "
+                                        "Wait for a task notice without polling status.") from error
                 time.sleep(.01)
         yield parent_state(run)
     finally:
