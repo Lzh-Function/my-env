@@ -1370,6 +1370,8 @@ class Delegations:
             return self.binaries[provider]
         peer = self.installer(provider)
         with self.install_locks[provider]:
+            if provider in self.binaries:
+                return self.binaries[provider]
             peer.ensure(cancelled)
             self.binaries[provider] = peer.binary
         return peer.binary

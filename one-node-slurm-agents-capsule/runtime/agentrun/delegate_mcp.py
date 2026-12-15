@@ -23,8 +23,14 @@ def present(params, **optional):
 
 @mcp.tool()
 def delegate_policy() -> dict:
-    """Interactive orchestrator only. Read live classification, profiles, limits and digest before planning."""
+    """Interactive orchestrator only. Read routing and limits. If hooks_ready is false follow hook_setup first."""
     return client.call("policy", {})
+
+
+@mcp.tool()
+def delegate_read(path: str, offset: int = 0) -> dict:
+    """Read one untrusted UTF-8 workspace file by relative path while investigations run. Continue at next_offset."""
+    return client.call("read", {"path": path, "offset": offset})
 
 
 @mcp.tool()
@@ -34,6 +40,7 @@ def delegate_task(task: str, capability: str, paths: list[str] | None = None, ac
                   override: str | None = None, reason: str | None = None, policy_digest: str | None = None,
                   parallel: bool = False, effort: str | None = None) -> dict:
     """Queue a task. Classify size as small, standard or large to select effort automatically.
+    Investigations automatically run concurrently on captured paths, without commands.
     Use parallel=True for independent bounded text edits on exact paths, without shell access.
     Reuse request_id on retransmission. Dependencies need parent confirmation."""
     return client.call("task", present({}, **locals()))

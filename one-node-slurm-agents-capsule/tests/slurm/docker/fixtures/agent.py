@@ -216,6 +216,10 @@ if "--help" in ARGS:
 
 if ARGS and ARGS[0] == "sandbox":
     assert 'sandbox_mode="read-only"' in ARGS
+    # Reproduce the nested bind failure only for the orchestrator's captured investigation.
+    if Path("source/code.py").is_file() and "hashes" in json.loads(Path("manifest.json").read_text()):
+        print("bwrap: Can't bind mount /oldroot/ on /newroot/: Invalid argument", file=sys.stderr)
+        raise SystemExit(1)
     print("CAPSULE_REVIEW_SANDBOX_READ_ONLY_OK")
     raise SystemExit(0)
 
@@ -265,6 +269,10 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
                                            edits=[dict(path=name, old="draft", new="完成")]))
         raise SystemExit(0)
     if raw.startswith("Read-only investigation."):
+        if AGENT == "codex":
+            assert 'approval_policy="never"' in ARGS
+            assert "features.shell_tool=false" in ARGS and "mcp_servers.capsule-input.required=true" in ARGS
+            assert "Shell unavailable" in raw
         assert Path("source/code.py").read_text() == "value = 1\n"
         assert not Path("source/workspace-write.txt").exists()
         ident = str(uuid.uuid4())

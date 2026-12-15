@@ -71,6 +71,20 @@ class Evidence(unittest.TestCase):
 
 
 class Lease(unittest.TestCase):
+    def test_first_matching_foreground_shell_pair_arms_the_parent(self):
+        from shared_lease import PROBE, hooks_ready, parent_hook
+        for command in ("pwd", "agent-delegate policy", PROBE + "; agent-delegate policy", PROBE + " && pwd"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as folder:
+                run = Path(folder)
+                payload = dict(tool_name="Bash", tool_input={"command": command}, tool_use_id="1")
+                parent_hook(payload, True, run)
+                self.assertFalse(hooks_ready(run))
+                parent_hook(dict(payload, tool_use_id="2"), False, run)
+                self.assertFalse(hooks_ready(run))
+                notice = parent_hook(payload, False, run)
+                self.assertIn("hooks_ready=true", notice)
+                self.assertTrue(hooks_ready(run))
+
     def test_hooks_exclude_children_and_keep_control_available(self):
         import threading
         from shared_lease import PROBE, child_lease, parent_hook
@@ -85,12 +99,22 @@ class Lease(unittest.TestCase):
         parent_hook(probe, True, run)
         parent_hook(probe, False, run)
         with child_lease(run, False, stop), child_lease(run, False, stop):
+            read = dict(tool_name="Read", tool_input={"file_path": "a"})
+            parent_hook(read, True, run)
+            parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate read a"}), True, run)
+            # A scoped writer shares locks with other scoped writers. It still excludes the parent.
+            marker = run / "orchestration/owner-d-writer"
+            marker.touch()
+            with self.assertRaises(ValueError):
+                parent_hook(read, True, run)
+            marker.unlink()
             with self.assertRaises(ValueError):
                 parent_hook(edit, True, run)
             parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate task-status"}), True, run)
             confirm = 'agent-delegate task-control t-1 confirm --message "テスト 3 件成功"'
             parent_hook(dict(tool_name="Bash", tool_input={"command": confirm}), True, run)
-            for command in ("agent-delegate policy; touch a", confirm + " > a", confirm + ' "$(touch a)"',
+            for command in ("agent-delegate policy; touch a", "agent-delegate read a > b", "cat a",
+                            confirm + " > a", confirm + ' "$(touch a)"',
                             confirm + ' "`touch a`"'):
                 with self.assertRaises(ValueError):
                     parent_hook(dict(tool_name="Bash", tool_input={"command": command}), True, run)
@@ -100,5 +124,7 @@ class Lease(unittest.TestCase):
             parent_hook(probe, True, run)
         parent_hook(edit, False, run)
         with child_lease(run, True, stop):
+            with self.assertRaises(ValueError):
+                parent_hook(read, True, run)
             with self.assertRaises(ValueError), child_lease(run, False, stop):
                 self.fail()

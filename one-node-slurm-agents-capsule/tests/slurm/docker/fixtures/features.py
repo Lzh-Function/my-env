@@ -29,7 +29,7 @@ PEER = {"codex": "claude", "claude": "codex", "antigravity": "codex"}
 def check_orchestrator(agent, hooks):
     rules = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md"}
     assert "# Interactive role: orchestrator" in (Path.home() / rules[agent]).read_text()
-    command = "true agentrun-orchestrator-probe"
+    command = "true agentrun-orchestrator-probe; agent-delegate policy"
     for event, hook in (("PreToolUse", "block_dangerous_command.py"), ("PostToolUse", "record_file_changes.py")):
         args = [str(hooks / "worker_hook.py")]
         body = dict(tool_name="Bash", tool_input=dict(command=command))
@@ -43,6 +43,7 @@ def check_orchestrator(agent, hooks):
 
     policy = call("policy")
     assert policy["hooks_ready"] and policy["enabled"], policy
+    assert call("read", "code.py")["content"] == "value = 1\n"
     for peer in PEER:
         item = call("task", "--capability", "investigation", "--path", "code.py", "--task", "Read code.py",
                     "--override", peer, "--reason", "Offline provider matrix", "--plan-id", "matrix")
@@ -50,6 +51,9 @@ def check_orchestrator(agent, hooks):
         call("task-status", key, "--wait-seconds", "20")
         item = call("task-result", key)
         assert item["status"] == "verified", item
+        if peer == "codex":
+            assert item["input_access"]["shell_sandbox_available"] is False
+            assert item["input_access"]["transport"] == "capsule-input MCP"
         assert item["attempts"][0]["report"]["summary"] == peer + " read code.py"
         call("task-control", key, "confirm", "--message", "Checked code.py")
     assert call("task-status", "--plan-id", "matrix")["completed"]

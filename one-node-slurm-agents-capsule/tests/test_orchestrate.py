@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from test_cross_review import FAKE as READER
 from test_delegate_service import FAKE as WRITER, ROOT, RUNTIME, Fixture
+from agent_cli import Reviewer
 from shared_lease import PROBE, parent_hook
 from shared_turn import run_turn
 
@@ -20,6 +21,12 @@ CATALOG = READER[READER.index("home=Path"):READER.index("assert os.environ['AGEN
 READER_SCRIPT = READER[:READER.index("repair=prompt")] + r"""
 ident=str(uuid.uuid4())
 mode='read'
+if (home/'sandbox-unavailable').exists():
+    assert provider=='codex'
+    assert 'approval_policy="never"' in args
+    assert 'features.shell_tool=false' in args
+    assert 'mcp_servers.capsule-input.required=true' in args
+    assert 'Shell unavailable' in prompt and 'capsule-input MCP' in prompt
 if 'parallel-probe' in prompt:
     import time
     folder=Path(os.environ['AGENTRUN_DIR']).parents[2]
@@ -136,6 +143,111 @@ class Configured(Team):
 
 
 class Tasks(Configured):
+    def test_unready_parent_is_refused_before_receipt_and_can_reuse_request(self):
+        (self.runs / "orchestration/parent.json").unlink()
+        policy = self.s.call("policy", {})
+        self.assertFalse(policy["hooks_ready"])
+        self.assertIn(PROBE, policy["hook_setup"])
+        self.assertEqual(self.submit("local", capability="conversation")["executor"], "parent")
+        with self.assertRaisesRegex(ValueError, PROBE) as error:
+            self.submit("first")
+        self.assertEqual(error.exception.kind, "hooks_not_ready")
+        self.assertEqual(self.s.call("task_status", {})["tasks"], [])
+        self.assertEqual(self.s.coordinator.data["requests"], {})
+        payload = dict(tool_name="Bash", tool_input={"command": PROBE + "; agent-delegate policy"})
+        parent_hook(payload, True, self.runs)
+        with self.assertRaises(ValueError):
+            self.submit("first")
+        parent_hook(payload, False, self.runs)
+        key = self.submit("first")["task_id"]
+        self.assertEqual(self.wait(key)["status"], "verified")
+
+    def test_parent_read_pages_and_protects_private_inputs(self):
+        (self.workspace / "long").write_text("文" * 33000)
+        (self.workspace / "link").symlink_to("README.md")
+        (self.workspace / ".gitignore").write_text("ignored\n")
+        (self.workspace / "ignored").write_text("ignore me")
+        for path in ("link", "../outside", ".env", "ignored", "absent", "/etc/passwd"):
+            with self.assertRaises(ValueError, msg=path):
+                self.s.call("read", {"path": path})
+        first = self.s.call("read", {"path": "long"})
+        second = self.s.call("read", {"path": "long", "offset": first["next_offset"]})
+        self.assertIsNone(second["next_offset"])
+        self.assertEqual(first["sha256"], second["sha256"])
+        self.assertEqual(first["content"] + second["content"], "文" * 33000)
+        self.assertFalse(self.s.coordinator.pool.quarantine)
+
+    def codex_readers(self, marker):
+        self.policy["profiles"]["primary"] = dict(agent="codex", model=MODELS["codex"], effort="high")
+        self.update()
+        prepare = Reviewer.prepare_input_transport
+
+        def simulate(peer, directory, cancelled):
+            (peer.home / marker).touch()
+            prepare(peer, directory, cancelled)
+
+        return patch.object(Reviewer, "prepare_input_transport", simulate)
+
+    def test_three_codex_investigations_share_with_parent_without_nested_mounts(self):
+        arrived = threading.Barrier(4, timeout=25)
+        release = threading.Event()
+        turn = Reviewer.turn
+
+        def wait_for_parent(peer, *args, **kwargs):
+            arrived.wait()
+            if not release.wait(10):
+                raise TimeoutError("Parent read did not finish")
+            return turn(peer, *args, **kwargs)
+
+        with self.codex_readers("sandbox-unavailable"), patch.object(Reviewer, "turn", wait_for_parent):
+            # Accept a redundant --parallel on a reader without granting edit access.
+            jobs = [self.submit(f"i{i}", parallel=i == 2)["task_id"] for i in range(3)]
+            try:
+                arrived.wait()
+                self.assertEqual(self.s.call("read", {"path": "README.md"})["content"], "hello\n")
+                parent_hook(dict(tool_name="Read", tool_input={"file_path": "README.md"}), True, self.runs)
+                with self.assertRaisesRegex(ValueError, "busy"):
+                    parent_hook(dict(tool_name="Bash", tool_input={"command": "touch x"}), True, self.runs)
+            finally:
+                release.set()
+            results = [self.wait(key) for key in jobs]
+        for result in results:
+            self.assertEqual(result["status"], "verified", result.get("error"))
+            self.assertEqual(result["workspace_mode"], "captured_files")
+            self.assertFalse(result["input_access"]["shell_sandbox_available"])
+            self.assertEqual(result["input_access"]["transport"], "capsule-input MCP")
+        self.assertEqual(len({r["attempts"][0]["session_id"] for r in results}), 3)
+
+    def test_nested_mount_failure_keeps_edits_and_their_independent_audits(self):
+        with self.codex_readers("sandbox-unavailable"):
+            for parallel in (False, True):
+                if parallel:
+                    (self.workspace / "README.md").write_text("hello\n")
+                receipt = self.submit("edit" + str(parallel), capability="implementation",
+                                      parallel=parallel, task="mode=write")
+                self.assertEqual(receipt["workspace_mode"], "scoped_edits" if parallel else "shared_workspace")
+                result = self.wait(receipt["task_id"])
+                self.assertEqual(result["status"], "verified", result.get("error"))
+                work, review = result["attempts"]
+                self.assertEqual(review["report"]["verdict"], "approve")
+                self.assertFalse(review["input_access"]["shell_sandbox_available"])
+                if parallel:
+                    self.assertFalse(work["input_access"]["shell_sandbox_available"])
+
+    def test_unsafe_sandbox_blocks_review_and_retry_never_repeats_the_edit(self):
+        with self.codex_readers("sandbox-policy-broken"):
+            key = self.submit("unsafe", capability="implementation", task="mode=write")["task_id"]
+            failed = self.wait(key)
+            self.assertEqual(failed["error_kind"], "sandbox_probe_failed")
+            self.assertNotIn("launched_at", failed["attempts"][1])
+            summary = self.s.call("task_status", {"task_id": key})
+            self.assertFalse(summary["retryable_now"])
+            self.assertIn("Edits are live", summary["recovery"])
+        self.control(key, "retry", "Fixed the sandbox")
+        result = self.wait(key)
+        self.assertEqual(result["status"], "verified", result.get("error"))
+        self.assertEqual([a["phase"] for a in result["attempts"]], ["work", "review", "review"])
+
     def test_parallel_scoped_writers_and_reviews(self):
         import scoped_edits
 
@@ -297,6 +409,8 @@ class Tasks(Configured):
         self.assertEqual(self.wait(key)["status"], "verified")
         hanging = self.submit("w", capability="documentation", language="ja", task="mode=write-hang")["task_id"]
         self.wait(hanging, "running")
+        with self.assertRaisesRegex(ValueError, "busy"):
+            self.s.call("read", {"path": "README.md"})
         queued = self.submit("z")["task_id"]
         self.control(queued, "cancel")
         self.assertEqual(self.wait(queued)["attempts"], [])
@@ -413,6 +527,7 @@ class Matrix(Configured):
                    "--request-id", "same")
         key = json.loads(cli(*request).stdout)["task_id"]
         with patch.object(delegate_mcp.client, "RUNTIME", self.socket_dir):
+            self.assertEqual(delegate_mcp.delegate_read("README.md"), json.loads(cli("read", "README.md").stdout))
             self.assertEqual(delegate_mcp.delegate_task_status(key, wait_seconds=20)["status"], "verified")
             self.assertEqual(json.loads(cli("task-status", key, "--wait-seconds", "20").stdout)["status"], "verified")
             self.assertEqual(delegate_mcp.delegate_task_result(key)["task"], "inspect")

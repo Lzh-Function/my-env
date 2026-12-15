@@ -20,7 +20,7 @@ def conflicts(a, b):
 
 class TaskPool:
     """Short critical sections only. Reserved resources include the entire child lifetime.
-    A waiting writer is a barrier for later readers. Different providers may read together.
+    A waiting writer is a barrier for later readers. Each reader has a private CLI session.
     """
 
     def __init__(self):
@@ -60,8 +60,6 @@ class TaskPool:
                     break
                 if route["access"] == "write" and current:
                     break
-                if any(r["agent"] == route["agent"] for r in current):
-                    continue
             stop = threading.Event()
             job = threading.Thread(target=self._work, args=(key, run, finish, stop), daemon=True, name=key)
             self.pending.remove(item)

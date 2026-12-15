@@ -46,6 +46,7 @@ agentrun assist --agent claude --role orchestrator
 | MCP | セッション内の CLI | 用途 |
 |---|---|---|
 | `delegate_policy` | `agent-delegate policy` | 現行の判断基準とフックの準備状態 |
+| `delegate_read` | `agent-delegate read src/notify.py` | 調査中に親が作業先のテキストを読む |
 | `delegate_task` | `agent-delegate task --capability investigation --task '通知経路の調査' --path src/notify.py` | タスクの受付 |
 | `delegate_task_status` | `agent-delegate task-status --plan-id PLAN` | 進捗と待機理由 |
 | `delegate_task_status` | `agent-delegate task-status ID --wait-seconds 20` | 結果や質問が届くまで最長20秒待機 |
@@ -56,6 +57,14 @@ agentrun assist --agent claude --role orchestrator
 同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。再送には同じ `request_id` を使います。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。
 
 実装ルールに `review_capability` があるときは監査が自動で始まります。レビュアーは対象のコードとテスト内容を読み、親がテストを実行して結果を確認します。実行結果の確認だけを求められた場合は、親がコマンドと結果を確認し、機密情報を除いた要約を添えて `recheck` を使えます。
+
+## 調査を並行して進める
+
+読み取り専用の調査は、同じプロバイダでも別々の会話で並行して進みます。上限は `execution.max_active_tasks`（既定3件）です。独立した調査は続けて投入できます。`--parallel` はファイルを分けて編集するときに使います。
+
+子の調査対象は、親が `--path` で指定したファイルの写し（最大64件、合計2 MiB）です。コマンド実行が必要な実測や集計は、親が先に実行して結果をファイルにまとめ、調査対象に含めます。
+
+調査中の親は `delegate_read` または `agent-delegate read 相対パス` で作業先の UTF-8 ファイルを読めます。1回につき最大32,768文字で、続きは `--offset` に応答の `next_offset` を指定します。秘密情報用のパス、リンク、Git が無視するファイルは読めません。シェルでの任意のコマンド実行や編集は、子の終了まで待ちます。
 
 ## 並列実装と再計画
 
@@ -74,7 +83,11 @@ agent-delegate task --plan-id units --capability implementation --parallel --pat
 
 ## 作業の保護と復旧
 
-- 同じリポジトリは一つの管理対象 run で使います。異なるプロバイダの調査は並行できます。並列編集の間は親や通常の書き込み、監査を同時に実行しません。フック確認には親が `true agentrun-orchestrator-probe` を実行します。フックが応答しない場合は実行中の処理を確認し、セッションを終了して再開します。管理外の編集やバックグラウンド処理までは防げません。
+- 親のシェル操作で実行前後のフックが一致すると、その run の `hooks_ready` が自動で `true` になります。最初のコマンドの実行中はまだ `false` と表示されることがあります。`hooks_not_ready` の場合、委任はまだ登録されていません。親のシェルツールで `true agentrun-orchestrator-probe` を単独で実行し、次の操作で `agent-delegate policy` を確認します。応答がなければ実行前後のフック設定を確認します。
+- Codex が Apptainer 内で読み取り専用シェルを作れない場合、事前確認に成功した `capsule-input` MCP だけで調査、監査、並列編集の提案を続けます。`input_access.shell_sandbox_available` が `false` でも、この経路は利用できます。書き込みが許可されてしまう場合や、入力用 MCP が利用できない場合は停止します。
+- タスクの `workspace_mode` は、読み取り用の写し（`captured_files`）、指定ファイルへの置換案（`scoped_edits`）、共有リポジトリの直接編集（`shared_workspace`）のいずれかです。通常の実装と文書作成は CLI のホームと会話を分けて共有リポジトリを編集します。
+- 失敗時は `phase`、`error_kind`、`recovery`、`retryable_now` を確認します。自動監査（`phase=review`）で止まった場合も、実装はすでに反映されています。原因を解消したら、同じ ID に `agent-delegate task-control ID retry --message '監査環境を復旧'` を使うと監査だけを再試行します。
+- 同じリポジトリは一つの管理対象 run で使います。並列編集の間は親によるファイルの読み書き、通常の書き込み、監査を同時に実行しません。管理外の編集やバックグラウンド処理までは防げません。
 - 実装は共有ツリーに反映します。複数ファイルの反映中に停止すると一部だけ残ることがあります。自動取り消しはありません。記録と監査の対象は指定した相対ファイル名で、各時点で64件、合計2 MiB までです。並列編集では指定したファイルにだけ書き込めます。通常の排他タスクでは対象外の変更や元の編集との区別を親が確認します。
 - `needs_scope` では親が現物を確認し、`scope` に対象と説明を指定します。事前記録のないファイルは現状だけを監査します。`changes_requested` は指摘を確認して `repair`、`stale` は外部変更などを照合して必要に応じて `recheck` を使います。監査回数は `execution.max_review_rounds` が上限です。
 - `verified` では親が実際のファイルとテストを確認し、`confirm` に根拠を添えて完了にします。`unknown` は結果不明です。既存の変更を確認するまで再実行しないでください。履歴はセッション内の `/reviewer-sessions/orchestration/`、状態イベントは `/runs/orchestration/events.jsonl` に残ります。

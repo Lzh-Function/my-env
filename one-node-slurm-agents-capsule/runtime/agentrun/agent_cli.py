@@ -898,11 +898,13 @@ class Reviewer(ProviderCLI):
                     "Sandbox probe returned no read-only confirmation",
                 )
         except ProviderError as error:
-            diagnostic = (probe / "read/stderr.log").read_text(errors="replace")
-            if not any(
-                word in diagnostic.lower()
-                for word in ("bwrap:", "bubblewrap", "namespace", "unshare")
-            ):
+            diagnostic = (probe / "read/stderr.log").read_text(errors="replace").lower()
+            # A permissive sandbox or a missing success marker is never a mount failure.
+            unavailable = any(word in diagnostic for word in (
+                "bwrap:", "bubblewrap", "unshare failed", "failed to unshare",
+                "creating new namespace", "user namespaces are not enabled",
+            ))
+            if error.kind == "sandbox_probe_failed" or "sandbox allowed writes" in diagnostic or not unavailable:
                 raise ProviderError(
                     "sandbox_probe_failed",
                     f"Cannot verify the read-only sandbox; see {probe}/read/stderr.log",
@@ -961,6 +963,10 @@ class Reviewer(ProviderCLI):
                 "-o",
                 str(turn / "answer.json"),
             ]
+            if self.input_access and not self.input_access["shell_sandbox_available"]:
+                # Keep read-only and never-approve in force. Require the preflighted input
+                # server and remove the shell tool when a nested sandbox cannot start.
+                command += ["-c", "features.shell_tool=false", "-c", "mcp_servers.capsule-input.required=true"]
             if model:
                 command += ["--model", model]
             if effort:
