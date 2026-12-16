@@ -2597,16 +2597,32 @@ class ProcessesAndDisk(Fixture):
         service = self.service(timings={"partial_patch": 0.3})
         ident = self.start(service, "claude", "mode=write-hang")
         directory, copy = self.runs / "delegations" / ident, self.runs / "artifacts/delegations" / ident
-        self.wait_until(lambda: service.call("status", {"id": ident})["partial_patch"], "no partial patch")
+
+        def written():
+            with service.lock:
+                return [e for e in self.events(ident) if e["kind"] == "partial_patch"]
+
+        # Git may list untracked paths between the three writes. A README-only snapshot
+        # is valid then. Wait for the snapshot containing the last write before checking stability.
+        def caught_up():
+            versions = written()
+            if not versions or versions[-1]["files"] != 3:
+                return False
+            data = (copy / "result.partial.patch").read_bytes()
+            return len(data) == versions[-1]["bytes"] and b"+report of claude\n" in data
+
+        self.wait_until(caught_up, "the partial patch did not capture all three writes")
         summary = service.call("status", {"id": ident})
         self.assertEqual(summary["partial_patch"], str(copy / "result.partial.patch"))
         self.assertIsInstance(summary["partial_patch_at"], float)
-        self.assertIn(b"made-by-claude.txt", (copy / "result.partial.patch").read_bytes())
-        self.assertEqual((copy / "result.partial.patch").read_bytes(), (directory / "result.partial.patch").read_bytes())
+        data = (copy / "result.partial.patch").read_bytes()
+        self.assertIn(b"made-by-claude.txt", data)
+        self.assertIn(b"+changed by claude\n", data)
+        self.assertEqual(data, (directory / "result.partial.patch").read_bytes())
+        versions = written()
+        self.assertEqual(versions[-1]["files"], 3)
         time.sleep(1.5)  # several intervals: nothing changed meanwhile, so nothing was written again
-        written = [e for e in self.events(ident) if e["kind"] == "partial_patch"]
-        self.assertEqual(len(written), 1)
-        self.assertEqual(written[0]["files"], 3)
+        self.assertEqual(written(), versions)
         service.call("cancel", {"id": ident})
         state = self.finished(service, ident)
         self.assertIsNone(state["partial_patch"])
@@ -2618,11 +2634,14 @@ class ProcessesAndDisk(Fixture):
         self.running(service, quiet)
         reply = self.start(service, "antigravity", "mode=write")
         self.finished(service, reply)
+        # The first turn may have saved a partial patch while it was editing.
+        # Only the second turn leaves the previous patch unchanged.
+        before_reply = len(self.events(reply))
         service.call("reply", {"request_id": "again", "id": reply, "message": "mode=hang"})
         time.sleep(1.5)
-        for ident in (quiet, reply):
+        for ident, start in ((quiet, 0), (reply, before_reply)):
             self.assertIsNone(service.call("status", {"id": ident})["partial_patch"])
-            self.assertNotIn("partial_patch", [e["kind"] for e in self.events(ident)])
+            self.assertNotIn("partial_patch", [e["kind"] for e in self.events(ident)[start:]])
             service.call("cancel", {"id": ident})
             self.finished(service, ident)
 
