@@ -154,7 +154,7 @@ def safe_file(path, roots):
     return path
 
 
-def read_file(path, roots, *, limit=None, single_link=False):
+def read_file(path, roots, *, limit=None, single_link=False, reject_nested=False):
     limit = MAX_FILE if limit is None else min(limit, MAX_FILE)
     path = safe_file(path, roots)
     root = next(r for r in roots if path.is_relative_to(r))
@@ -171,6 +171,12 @@ def read_file(path, roots, *, limit=None, single_link=False):
             )
             os.close(directory)
             directory = child
+            if reject_nested:
+                try:
+                    os.stat(".git", dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise ValueError("Nested repositories are outside the workspace input scope")
         fd = os.open(
             parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
         )
@@ -186,13 +192,15 @@ def read_file(path, roots, *, limit=None, single_link=False):
             raise ValueError("Hard-linked inputs are not supported")
         if before.st_size > limit:
             raise InputTooLarge(path, before.st_size)
-        content = stream.read(limit + 1)
+        # A small source file should not allocate the entire remaining budget.
+        # One extra byte detects growth even if the file is then truncated again.
+        content = stream.read(before.st_size + 1)
         after = os.fstat(stream.fileno())
         if single_link and (after.st_nlink != 1 or before.st_ctime_ns != after.st_ctime_ns):
             raise ValueError("Input changed while being read")
         if len(content) > limit:
             raise InputTooLarge(path, len(content))
-        if (
+        if len(content) != before.st_size or (
             before.st_size,
             before.st_mtime_ns,
             before.st_ino,

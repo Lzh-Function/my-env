@@ -1,14 +1,14 @@
 """Parallel text edits. Only the coordinator can publish the proposed replacements."""
 import os
-from pathlib import Path
 import stat
+from pathlib import Path
 
 import safe_files
 from agent_cli import ProviderError
 from review_schema import STRING, STRINGS, object_schema
 from review_snapshot import SPECIAL, digest, read_file, safe_file
 from routing import require
-from shared_workspace import MAX_BYTES, evidence, validate_paths
+from shared_workspace import MAX_BYTES, matches, validate_paths
 from task_pool import overlaps
 
 SCHEMA = object_schema({
@@ -62,13 +62,17 @@ def prepare(paths, files, edits):
                 or not old and not value, "Expected one exact match")
         changes[name] = value.replace(old, new, 1).encode()
     require(sum(map(len, (files | changes).values())) <= MAX_BYTES, "Result exceeds evidence limit")
-    return changes
+    return {name: data for name, data in changes.items() if files.get(name) != data}
 
 
 def publish(repo, before, modes, changes, stop, record):
     """Validate the entire set before the first write. Never undo an interrupted write."""
     paths = list(before["hashes"])
-    if before != evidence(repo, paths)[0] or modes != file_modes(repo, paths):
+    try:
+        unchanged = matches(repo, paths, before) and modes == file_modes(repo, paths)
+    except (ValueError, OSError):
+        unchanged = False
+    if not unchanged:
         raise ProviderError("stale", "Workspace changed while proposing edits")
     if stop.is_set():
         raise InterruptedError("Cancelled before publication")

@@ -640,6 +640,8 @@ class ClusterTests(unittest.TestCase):
                     self.assertEqual(len(follow["depends_on"]), 2)
                     self.assertEqual(follow["attempts"][0]["effort"], "low")
                 self.assertFalse(list(run.glob("delegations/*/work")))
+                self.assertFalse(list(run.glob("delegations/*/input")))
+                self.assertEqual((repo / "parent-marker.txt").read_text(), "checked")
 
     def test_cancel_live_job_and_reject_concurrent_run(self):
         repo = self.repo("cancel-lock")

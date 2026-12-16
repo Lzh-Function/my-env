@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 
@@ -17,12 +18,16 @@ HOOK_SETUP = (f"Run `{PROBE}` alone in the parent shell tool, then check delegat
               "If hooks_ready is still false, check PreToolUse and PostToolUse before retrying.")
 READS = {"Read", "Grep", "Glob", "read_file", "view_file", "view_file_outline", "view_code_item",
          "view_content_chunk", "list_dir", "find_by_name", "grep_search"}
-CONTROL = re.compile(r"""agent-delegate (?:policy|read(?:-artifact)?|session-log|task(?:-status|-wait|-result|-control)?)"""
+CONTROL = re.compile(r"""agent-delegate (?:policy|list|search|process|read(?:-artifact)?|session-log|task(?:-status|-wait|-result|-control)?)"""
                      r"""(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'|"[^"\n$`\\]*"))*""")
 
 
 class WorkspaceBusy(ValueError):
     kind = "workspace_busy"
+
+
+PREVIOUS_OWNER = ("Workspace busy or ownership uncertain. Check agent-delegate policy. With legacy_parent_actions, "
+                  "use standalone agent-delegate list, search, read or process while an old investigation runs.")
 
 
 def parent_state(run):
@@ -54,10 +59,14 @@ def gate(run, exclusive, *, name="lease", wait=0):
                 break
             except BlockingIOError as error:
                 if time.monotonic() >= deadline:
-                    raise WorkspaceBusy("Workspace busy. Use delegate_read during investigations or "
-                                        "delegate_read_artifact for an exact experiment log. "
-                                        "For a hook log use only agent-delegate session-log 'summary'. "
-                                        "Wait for a task notice without polling status.") from error
+                    if any(path.glob("owner-read-*")):
+                        raise WorkspaceBusy(PREVIOUS_OWNER) from error
+                    hint = ("Wait for the writer's notice without polling status."
+                            if any(path.glob("owner-*")) else
+                            "A capture or publication can briefly block a command. "
+                            "Try delegate_list, delegate_search or delegate_read for workspace inspection.")
+                    raise WorkspaceBusy("Workspace busy. " + hint + " Run-local delegate_process, task controls "
+                                        "and agent-delegate session-log remain available.") from error
                 time.sleep(.01)
         yield parent_state(run)
     finally:
@@ -65,12 +74,26 @@ def gate(run, exclusive, *, name="lease", wait=0):
 
 
 @contextlib.contextmanager
-def parent_read(run):
-    """Share with readers only. Scoped editors also use shared locks, but have writer markers."""
+def parent_read(run, *, service=False):
+    """Capture readers share this gate. Exclude publication until the last read ends."""
+    root = run / "orchestration"
     with gate(run, False) as state:
-        if state.get("quarantine") or state.get("active") or any((run / "orchestration").glob("owner-d-*")):
-            raise ValueError("Workspace busy or ownership uncertain. Wait for the writer or inspect task status.")
-        yield
+        if any(root.glob("owner-read-*")):
+            raise WorkspaceBusy(PREVIOUS_OWNER)
+        if state.get("quarantine") or (root / "quarantine").exists() or state.get("active") or any(root.glob("owner-*")):
+            raise WorkspaceBusy("Workspace busy or ownership uncertain. Wait for the writer or inspect task status.")
+        if not service:
+            yield
+            return
+        # Like native reads, register with scoped publishers, allowing other
+        # readers to proceed and keeping expensive I/O out of the scheduler.
+        marker = root / ("reader-service-" + secrets.token_hex(16))
+        with gate(run, True, name="native-reads", wait=.2):
+            safe_files.write(marker, b"", run)
+        try:
+            yield
+        finally:
+            marker.unlink(missing_ok=True)
 
 
 def session_key(payload):
@@ -84,7 +107,7 @@ def end_parent_turn(payload, run):
     session = session_key(payload)
     readers = list((run / "orchestration").glob("reader-" + session + "-*"))
     if readers:
-        with gate(run, False, wait=2), gate(run, True, name="native-reads", wait=2):
+        with gate(run, False, wait=2):
             for marker in readers:
                 marker.unlink(missing_ok=True)
     if parent_state(run).get("active_session") == session:
@@ -122,15 +145,19 @@ def parent_hook(payload, before, run=None):
                     raise WorkspaceBusy("Identical read already running. Use delegate_read.")
                 safe_files.write(marker, token, run)
         else:
-            with gate(run, False, wait=2), gate(run, True, name="native-reads", wait=2):
+            # Only registration races with a publisher. A finished tool must
+            # be able to retire its marker even during a long parent lookup.
+            with gate(run, False, wait=2):
                 marker.unlink(missing_ok=True)
         return
     probe = name == "Bash" and command == PROBE
     failed = payload.get("hook_event_name") == "PostToolUseFailure"
     first_pair = False
-    with gate(run, True, wait=0 if before else 2) as state:
+    # Absorb the brief acquisition of a snapshot instead of making the model
+    # handle a spurious failure on its first command after dispatch.
+    with gate(run, True, wait=.35 if before else 2) as state:
         if before:
-            if state.get("quarantine") or any(root.glob("owner-*")):
+            if state.get("quarantine") or (root / "quarantine").exists() or any(root.glob("owner-*")):
                 raise ValueError("Workspace ownership uncertain. Inspect the run before resuming.")
             if any(root.glob("reader-*")):
                 raise WorkspaceBusy("Workspace busy. Wait for the parent read to complete.")
@@ -188,8 +215,11 @@ def child_lease(run, write, stop, *, scoped=False, timeout=30):
             except WorkspaceBusy:
                 pass  # release any partially acquired locks before waiting
             else:
-                if not state.get("ready") or state.get("quarantine"):
-                    raise ValueError("Check parent workspace state. " + HOOK_SETUP)
+                if (state.get("quarantine") or (run / "orchestration/quarantine").exists()
+                        or any((run / "orchestration").glob("owner-read-*"))):
+                    raise ValueError("Workspace ownership uncertain. Check the interrupted tasks.")
+                if not state.get("ready"):
+                    raise ValueError(HOOK_SETUP)
                 readers = (write or scoped) and any((run / "orchestration").glob("reader-*"))
                 if not state.get("active") and not readers:
                     yield

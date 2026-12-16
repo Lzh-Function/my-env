@@ -556,7 +556,12 @@ class ProviderCLI:
                 if hasattr(self, "refresh_lock"):
                     # Another parallel turn may already have published a newer login.
                     with self.refresh_lock:
-                        if target.is_symlink() or not target.is_file() or target.read_bytes() != self.credential_baseline[relative]:
+                        if target.is_symlink() or not target.is_file():
+                            continue
+                        if target.read_bytes() != self.credential_baseline[relative]:
+                            # Discard this stale refresh. A reused catalog peer can adopt
+                            # the winning parent login on its next ensure().
+                            self.credential_baseline[relative] = raw
                             continue
                         replace_bytes(target, raw)
                 else:
@@ -759,16 +764,29 @@ class ProviderCLI:
                                 "request": {"subtype": "initialize"}}) + "\n"
         scratch = self.runtime / "scratch" / "models"
         scratch.mkdir(parents=True, exist_ok=True)
-        process = subprocess.Popen(command, cwd=scratch, env=dict(self.env, CLAUDE_CODE_TMPDIR=str(scratch)),
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, start_new_session=True)
-        try:
-            stdout, stderr = process.communicate(stdin, timeout=MODEL_LIST_TIMEOUT)
-        except subprocess.TimeoutExpired as error:
-            raise ProviderError("model_list_unavailable", "Model listing timed out") from error
-        finally:
-            stop(process)
-            self.sync_credentials()
+        if cancelled.is_set():
+            raise InterruptedError("Model listing cancelled")
+        with subprocess.Popen(command, cwd=scratch, env=dict(self.env, CLAUDE_CODE_TMPDIR=str(scratch)),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, start_new_session=True) as process:
+            try:
+                deadline = time.monotonic() + MODEL_LIST_TIMEOUT
+                while not cancelled.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ProviderError("model_list_unavailable", "Model listing timed out")
+                    try:
+                        stdout, stderr = process.communicate(stdin, timeout=min(.25, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        # communicate retains buffered I/O across timeouts. Send
+                        # Claude's initialization request exactly once.
+                        stdin = None
+                else:
+                    raise InterruptedError("Model listing cancelled")
+            finally:
+                stop(process)
+                self.sync_credentials()
         if cancelled.is_set():
             raise InterruptedError("Model listing cancelled")
         if process.returncode:
@@ -791,8 +809,10 @@ class Reviewer(ProviderCLI):
     LABEL = "Reviewer"
     LABEL_JA = "監査担当"
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, snapshot_only=False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.snapshot_only = snapshot_only
+        self.snapshot_root = None
         atomic_json(
             self.home / ".claude/settings.json",
             {"disableAllHooks": True, "autoMemoryEnabled": False},
@@ -814,8 +834,22 @@ class Reviewer(ProviderCLI):
         return ("--restricted", "--safe-mode", "--tools", "--strict-mcp-config",
                 "--permission-prompts", "--json-schema")
 
+    @staticmethod
+    def _snapshot_identity(directory):
+        root = Path(directory)
+        try:
+            info = root.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                raise ProviderError("input_reader_unavailable", "Expected a captured input directory")
+            return root.resolve(strict=True), info.st_dev, info.st_ino
+        except OSError as error:
+            raise ProviderError("input_reader_unavailable", "Captured input directory unavailable") from error
+
     def prepare_input_transport(self, directory, cancelled):
+        self.snapshot_root = None
+        snapshot = self._snapshot_identity(directory) if self.snapshot_only else None
         if self.provider != "codex":
+            self.snapshot_root = snapshot
             return
         script = str(Path(__file__).with_name("review_inputs.py"))
         self.input_command = (
@@ -916,8 +950,16 @@ class Reviewer(ProviderCLI):
             "shell_sandbox_available": available,
             "sandbox_diagnostic": str(probe),
         }
+        if self.snapshot_only:
+            # The probe describes the host. A working read-only shell could
+            # still observe unrelated files changing in the live workspace.
+            self.input_access.update(snapshot_only=True, shell_enabled=False)
+            self.snapshot_root = snapshot
 
     def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled, model=None, effort=None):
+        if self.snapshot_only and (session_id is not None or self.snapshot_root is None
+                                   or self._snapshot_identity(directory) != self.snapshot_root):
+            raise ProviderError("input_reader_unavailable", "A fresh turn requires its prepared snapshot")
         self.last_session_id = session_id
         self.last_exit_code = None
         self.ensure(cancelled)
@@ -963,10 +1005,18 @@ class Reviewer(ProviderCLI):
                 "-o",
                 str(turn / "answer.json"),
             ]
-            if self.input_access and not self.input_access["shell_sandbox_available"]:
-                # Keep read-only and never-approve in force. Require the preflighted input
-                # server and remove the shell tool when a nested sandbox cannot start.
+            if self.snapshot_only or (self.input_access and not self.input_access["shell_sandbox_available"]):
                 command += ["-c", "features.shell_tool=false", "-c", "mcp_servers.capsule-input.required=true"]
+            if self.snapshot_only:
+                # In particular, Codex's native view_image accepts host paths.
+                # Images and PDFs remain available through the rooted MCP server.
+                command += ["-c", "features.view_image=false", "-c", "features.multi_agent=false",
+                            "-c", "features.multi_agent_v2=false", "-c", "features.plugins=false",
+                            "-c", "features.image_generation=false", "-c", "features.goals=false",
+                            "-c", 'web_search="disabled"']
+                # Codex filters the MCP environment. Preserve ownership so a
+                # surviving input reader can be swept after an interrupted CLI.
+                command += ["-c", 'mcp_servers.capsule-input.env_vars=["AGENTRUN_DELEGATION_ID","AGENTRUN_ROLE"]']
             if model:
                 command += ["--model", model]
             if effort:
@@ -989,6 +1039,8 @@ class Reviewer(ProviderCLI):
             atomic_json(settings_path, settings)
             hook = " ".join(shlex.quote(part) for part in
                             ("/usr/bin/python3", "-Es", str(REVIEW_HOOK), str(directory.resolve())))
+            if self.snapshot_only:
+                hook += " --snapshot-only"
             atomic_json(self.home / ".gemini/config/hooks.json", {"agentrun-review": {"PreToolUse": [
                 {"matcher": ".*", "hooks": [{"type": "command", "command": hook, "timeout": 30}]}]}})
             command = [self.binary, "--input-format", "stream-json", "--output-format", "stream-json",

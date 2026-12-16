@@ -22,6 +22,7 @@ risks, test coverage and acceptance criteria against the actual changes. The par
 and verifies execution before confirming. Missing execution logs alone do not block a static
 review unless those logs are required deliverables. Null hashes mean absent files.
 Paths in before.uncaptured have no baseline. Review their current content only.
+For files listed in unchanged, source/ is also the baseline. No second copy is supplied.
 Return the exact target_id from manifest.json and checked_paths as original relative names.
 Report actionable findings with path and line references. Approve only full coverage with no
 unresolved issues. Mark missing evidence incomplete. Use needs_input for questions.
@@ -30,8 +31,14 @@ unresolved issues. Mark missing evidence incomplete. Use needs_input for questio
 
 def remember(store, manifest, files):
     # Preserve the first preimage across repairs, including the user's pre-existing edits.
+    seen = set()
     for name, data in files.items():
         path = store / "orchestration/blobs" / manifest["hashes"][name]
+        if path in seen:
+            continue
+        seen.add(path)
+        if path.exists() and safe_files.read(path, store, len(data)) == data:
+            continue
         safe_files.write(path, data, store)
 
 
@@ -39,18 +46,24 @@ def inputs(store, spec, current, files):
     require(spec["paths"], "Supply exact paths before requesting review")
     if current != spec["expected"]:
         raise ProviderError("stale", "Files changed before review")
-    original, old, remaining = spec["original"], {}, MAX_BYTES
+    original, old, remaining, unchanged = spec["original"], {}, MAX_BYTES, []
     for name in validate_paths(spec["paths"]):
         sha = original["hashes"].get(name)
         if sha is None:
             continue
         require(isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha),
                 "Invalid evidence digest")
+        if sha == current["hashes"][name]:
+            unchanged.append(name)
+            remaining -= len(files[name])
+            require(remaining >= 0, "Original evidence exceeds input limit")
+            continue
         data = safe_files.read(store / "orchestration/blobs" / sha, store, remaining)
         require(len(data) <= remaining and digest(data) == sha, "Preimage corrupt or missing")
         remaining -= len(data)
         old[name] = data
-    target = {"before": original, "after": current, "review_id": "audit-" + secrets.token_hex(12)}
+    target = {"before": original, "after": current, "unchanged": unchanged,
+              "review_id": "audit-" + secrets.token_hex(12)}
     target["target_id"] = digest(canonical(target))
     return target, {"source": files, "before": old}
 

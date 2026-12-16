@@ -391,7 +391,7 @@ agentrun delegations cancel RUN_ID ID      # 動いている委任を止める
 
 ## 動いているセッションで使う
 
-`git pull` で agentrun を更新すると、すでに動いているセッションでも、CLI の `agent-delegate` はすぐに使えます。MCP のツール（`delegate_start` など。新しいオプションと `delegate_events` も）は、セッションの起動時に登録するので、セッションを再開（`agentrun resume`）するまで見えません。エージェントは、ツールが見えなければ CLI を使います。[設定の値](#設定の値)の環境変数も、再開するまで変わりません。
+`git pull` で agentrun を更新すると、ディレクトリをマウントしているセッションでは CLI の `agent-delegate` が更新されます。すでに起動した委任サービスや親の指示、登録済みの MCP ツール、[設定の値](#設定の値)の環境変数には古い内容が残ることがあります。Orchestrator では `agent-delegate policy` の `available_actions` または `legacy_parent_actions` にある操作を CLI から使えます。[既存セッションに更新を取り込む手順](orchestration.md#既存セッションに更新を取り込む)もご覧ください。
 
 更新の前から動いている対話セッションでは、終わったことの知らせが `［プロセス終了の通知 日時］` の見出しで届くことがあります。本文に委任の通知だと書いてあります。また、入力待ちのときに端末の中継が打ち込むメッセージには、下の「agentrun の注記」が付きません。再開すれば付きます。
 

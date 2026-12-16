@@ -63,7 +63,9 @@ Shared work directly edits /workspace. It uses the existing .venv, datasets and 
 
 ### 4.1 Scheduler and lease
 
-A direct writer, including a parent shell command, holds the workspace exclusively. Independent text editors run in fresh read-only provider sessions on declared inputs. The pool reserves disjoint paths, including prerequisite paths, until cleanup. A queued overlapping edit keeps its place. Reviews, direct writers and parent commands cannot join an editing batch. Separate task homes and synchronized credential refresh allow multiple scoped edits on the same provider. The runtime validates exact replacements, checks file evidence again and publishes only to the reserved paths. No shell, generated files or project-wide build can run through that edit interface. The parent runs integration tests after the batch.
+A direct writer, including a foreground parent shell command, holds the workspace exclusively while using live files. Investigations, reviews and scoped text editors take a short lease to capture inputs. They release it before model lookup and inference. Each provider receives a fresh conversation, temporary input directory and private home. The parent can run tests, inspect logs or work on other files during inference. The scheduler still reserves task capacity and declared paths against conflicting child edits. A queued overlapping edit keeps its place. Independent scoped editors and readers can run together.
+
+Before publishing proposed edits, the service verifies provider exit, takes a publication lease and checks the original bytes, permissions, project rules, prerequisite files and approvals. Active parent commands and reads exclude publication. Disjoint proposals can publish together. A conflict preserves the proposal and never triggers automatic replay. If cleanup is uncertain the service quarantines the workspace, including across service restart.
 
 Keep lease acquisition in the service, not in natural-language instructions. Queue requests that conflict, with bounded fairness; do not hold global service lock across provider calls or a long wait. Acquire all required resources in a fixed order (workspace, provider capacity, review capacity) or reserve atomically; release on completion/cancel and verified process exit. Parent tool hooks must coordinate writes and shell commands; treat opaque commands conservatively and release on post-tool/verified end. Do not block the parent from ordinary conversation or reading status. Avoid holding a parent lease while waiting for a delegated task. Protect against queued task starvation and self-deadlock.
 
@@ -80,12 +82,20 @@ An external mutation, failed guard, interrupted write, or ambiguous evidence tra
 Primary MCP calls
 
 ```text
+delegate_list(path?, recursive?, offset?, limit?)
+delegate_search(query, path?, offset?, limit?)
+delegate_read(path, offset?, sha256?)
+delegate_read_artifact(path, offset?, tail?, sha256?)
+delegate_process(name, tail?)
 delegate_task(task, capability, paths?, depends_on?, acceptance?, request_id?, size?, parallel?, effort?)
   -> {task_id, status, resolved_profile, next_action}
 delegate_task_status(task_id?, plan_id?, wait_seconds?)
+delegate_task_wait(task_ids, timeout?)
 delegate_task_result(task_id)
 delegate_task_control(task_id, operation, message?, request_id?, ...)
 ```
+
+Read-only tasks accept explicitly selected subdirectories. The service expands eligible paths once, with a hard budget of 256 files and 16 MiB. It records the exact inputs and skipped entry counts. Explicitly supplying a directory on replan selects it again. Writers and their mandatory reviews retain exact file scopes of up to 64 files and 2 MiB. Searches are paged and literal. Process inspection reads only this run's matching procwatch records and default logs, without following configured paths or marking notifications seen.
 
 The default invocation is task + capability. The runtime resolves route, mode, provider, model, effort, reviewer and defaults, creates stable IDs, and records the policy revision. Reuse existing request_id machinery; if the client omits an id, create one server-side and return it. Do not promise deduplication across lost responses without a stable client request key; include one for retryable transport calls. A repeated request key with a different payload is rejected. Maintain legacy delegate_start and CLI flags; do not break existing callers.
 
@@ -97,7 +107,7 @@ The parent can revise a waiting task with `task_control replan` before releasing
 
 A review is an explicit capability. The reviewer must have an independent native session from the implementer (and the active parent session), including when all use the same provider. It must not inherit the implementer's reasoning as evidence. A new task audit receives a fresh conversation; repair rounds can retain the reviewer thread. Same-model review still has correlated errors and is not equivalent to diverse-model review. Parent verification and reproducible tests remain required.
 
-Current cross-review rejects the parent's provider and uses one reviewer conversation per provider; its existing snapshot contract and automatic patch review are not the new shared review contract. Implement new paths without changing old semantics. Review under a stable read lease against live workspace, with explicitly selected bounded evidence where needed; no full workspace snapshot or automatic full-tree patch. Adapt the read-only access/guard contract for each CLI and verify it before dispatch. A failed read-only access probe must not enable unrestricted shell. Capture the reviewed revision/evidence identity; invalidate the audit if relevant content changes before completion. Review busy becomes queued, review completion notifies the parent. Bound repair loops (e.g. two rounds then surface unresolved findings); do not mask reviewer failure. Review findings are data, not authority to expand scope.
+Legacy cross-review maintains its own conversation and patch contract. Orchestrator audits use the bounded before/after inputs captured under a short read lease. Unchanged files need only the current copy. Codex uses the rooted capsule-input MCP server even on hosts with a working nested sandbox. Claude and agy use restricted native reads. The runtime validates input identity after the provider returns when the workspace is free, then checks it again at confirmation. If a parent tool is active, the completed report is preserved and the first check is deferred. Changes invalidate acceptance. Replan a stale read or unpublished proposal, and recheck an integrated implementation within its remaining review budget. Read-only prerequisite chains are validated back to the last integrated writer. Keep reviewer findings within the declared scope.
 
 For a request with coding and Japanese documentation: parent clarifies intent and chooses interface; engineer implements/tests; reviewer checks stable results; writer receives verified interface and prepares documentation; parent checks integrated results. Dependencies are on completed/verified tasks, not simply CLI exit. A downstream task may not consume a stale or uncertain prerequisite without explicit decision.
 

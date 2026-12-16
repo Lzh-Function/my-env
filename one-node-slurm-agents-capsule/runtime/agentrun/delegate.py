@@ -618,6 +618,7 @@ class Delegations:
         self.states, self.jobs, self.peers, self.installers = {}, {}, {}, {}
         self.inflight = {}  # request_id -> {"done": Event, "id", "error"} of a request still being handled
         self.install_locks = {provider: threading.Lock() for provider in PROVIDERS}
+        self.credential_locks = {provider: threading.Lock() for provider in PROVIDERS}
         self.closing = False
         self.stopping = threading.Event()
         self.watched, self.watcher = {}, None  # inbox notices (id -> (state, fallback lead, text)), their thread
@@ -1307,7 +1308,11 @@ class Delegations:
                 entry["error_kind"] = "missing_authentication"
             elif refresh:
                 try:
-                    entry["models"] = self.installer(provider).list_models(threading.Event())
+                    peer = self.installer(provider)
+                    # The installer has one private home per provider. Concurrent
+                    # refreshes must not share a partially updated catalog or login.
+                    with self.install_locks[provider]:
+                        entry["models"] = peer.list_models(self.stopping)
                 except (ProviderError, OSError, ValueError) as error:
                     entry.update(available=False, error_kind=getattr(error, "kind", "model_list_unavailable"),
                                  error=str(error))
@@ -1362,6 +1367,7 @@ class Delegations:
             if provider not in self.installers:
                 self.installers[provider] = self.new_peer(provider, self.root / "install" / provider,
                                                           self.binaries.get(provider))
+                self.installers[provider].refresh_lock = self.credential_locks[provider]
             return self.installers[provider]
 
     def binary(self, provider, cancelled):

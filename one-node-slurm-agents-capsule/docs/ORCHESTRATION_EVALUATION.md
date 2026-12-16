@@ -67,6 +67,14 @@ An earlier trial exhausted both review rounds because a static reviewer requeste
 
 Sizes are logical file lengths remaining in the two delegation directories. The service still writes status, logs and bounded evidence. These figures measure neither total device writes nor SSD lifetime. The compound regression also fails on calls to full snapshot, checkout, fingerprint, diff or review capture.
 
+## Parent operations during delegation
+
+On 2026-12-16 the local Docker matrix exercised all nine parent and reader combinations with real Slurm and Apptainer and fixture providers. For each parent, the Codex fixture paused after receiving a chapter selected by directory. The parent ran a foreground command that listed the directory and edited an unrelated file, searched chapter text, and inspected a failed procwatch record and its log. The investigation then finished and the parent confirmed it.
+
+The local stdio test holds a real MCP wait open while the same connection handles discovery and log requests. Separate tests cover concurrent scoped proposals, input changes, approval withdrawal, deferred checks, interrupted provider cleanup and recovery. A compatibility check used an isolated service from `e128260` with the updated CLI. The old investigation finished without restarting that service.
+
+The offline benchmark again found zero bytes in `work/` and `objects/` for shared execution across three trials. Captured tasks still write the selected inputs to a temporary directory. The tests check that the directory is removed and that identical review preimages are stored once. These checks use synthetic data and do not measure live model quality or site-specific HPC behavior.
+
 ## Reproduction
 
 Run from `one-node-slurm-agents-capsule`. These checks use fixture providers. The last command starts an isolated Docker Compose cluster with real Slurm and Apptainer and requires the [Docker test prerequisites](../tests/slurm/docker/README.md).

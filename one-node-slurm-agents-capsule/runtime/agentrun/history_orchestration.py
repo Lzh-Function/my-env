@@ -95,7 +95,7 @@ def task_summary(key, task):
         "status": name(task["status"]),
         "capability": name(route["capability"]),
         "route": route_summary(route),
-        "paths": strings(task["paths"], 64),
+        "paths": strings(task["paths"], 256),
         "depends_on": strings(task["depends_on"], 32),
         "parallel": task.get("parallel") is True,
         "replans": len(revisions),

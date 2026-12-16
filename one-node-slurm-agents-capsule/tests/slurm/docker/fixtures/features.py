@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -29,14 +30,20 @@ PEER = {"codex": "claude", "claude": "codex", "antigravity": "codex"}
 def check_orchestrator(agent, hooks):
     rules = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md"}
     assert "# Interactive role: orchestrator" in (Path.home() / rules[agent]).read_text()
-    command = "true agentrun-orchestrator-probe; agent-delegate policy"
-    for event, hook in (("PreToolUse", "block_dangerous_command.py"), ("PostToolUse", "record_file_changes.py")):
+
+    def hook_call(event, hook, command):
         args = [str(hooks / "worker_hook.py")]
         body = dict(tool_name="Bash", tool_input=dict(command=command))
         if agent == "antigravity":
             args.extend(["--antigravity", event])
             body = dict(hookEventName=event, toolCall=dict(name="run_command", args={"CommandLine": command}))
-        execute([*args, str(hooks / hook)], input=json.dumps(body))
+        result = execute([*args, str(hooks / hook)], input=json.dumps(body))
+        if agent == "antigravity" and event == "PreToolUse":
+            assert json.loads(result.stdout)["decision"] == "allow", result.stdout
+
+    command = "true agentrun-orchestrator-probe; agent-delegate policy"
+    hook_call("PreToolUse", "block_dangerous_command.py", command)
+    hook_call("PostToolUse", "record_file_changes.py", command)
 
     def call(*args):
         return json.loads(execute(["agent-delegate", *args]).stdout)
@@ -44,16 +51,47 @@ def check_orchestrator(agent, hooks):
     policy = call("policy")
     assert policy["hooks_ready"] and policy["enabled"], policy
     assert call("read", "code.py")["content"] == "value = 1\n"
+    docs = Path("/workspace/docs/plan")
+    docs.mkdir(parents=True)
+    (docs / "chapter.tex").write_text("chapter\n")
+    (docs / ".env").write_text("excluded\n")
     for peer in PEER:
-        item = call("task", "--capability", "investigation", "--path", "code.py", "--task", "Read code.py",
+        overlap = peer == "codex"
+        item = call("task", "--capability", "investigation", "--path", "code.py",
+                    "--task", "Read code.py parent-overlap" if overlap else "Read code.py",
+                    *(["--path", "docs/plan"] if overlap else []),
                     "--override", peer, "--reason", "Offline provider matrix", "--plan-id", "matrix")
         key = item["task_id"]
-        call("task-status", key, "--wait-seconds", "20")
+        if overlap:
+            deadline = time.monotonic() + 40
+            while not (ready := next(Path("/runs/delegations").glob("d-*/runtime/fixture-ready"), None)):
+                assert time.monotonic() < deadline, call("task-result", key)
+                time.sleep(.05)
+            try:
+                command = "ls docs/plan && printf checked > parent-marker.txt"
+                hook_call("PreToolUse", "block_dangerous_command.py", command)
+                execute(["bash", "-c", command], cwd="/workspace")
+                hook_call("PostToolUse", "record_file_changes.py", command)
+                assert call("read", "parent-marker.txt")["content"] == "checked"
+                assert [p["path"] for p in call("list", "docs/plan")["entries"]] == ["docs/plan/chapter.tex"]
+                assert call("search", "chapter", "docs/plan")["matches"][0]["line"] == 1
+                folder = Path("/runs/live/processes")
+                folder.mkdir(exist_ok=True)
+                log = folder / "cell64.log"
+                log.write_text("failed\n")
+                log.with_suffix(".json").write_text(json.dumps({"name": "cell64", "exit_code": 1, "log": str(log)}))
+                assert call("process", "cell64")["exit_code"] == 1
+                assert call("read-artifact", str(log))["content"] == "failed\n"
+            finally:
+                ready.with_name("fixture-release").touch()
+        call("task-wait", key, "--timeout", "20")
         item = call("task-result", key)
         assert item["status"] == "verified", item
         if peer == "codex":
             assert item["input_access"]["shell_sandbox_available"] is False
             assert item["input_access"]["transport"] == "capsule-input MCP"
+            assert item["input_count"] == 2 and item["skipped"]["excluded"] == 1
+            assert item["input_access"]["shell_enabled"] is False
         assert item["attempts"][0]["report"]["summary"] == peer + " read code.py"
         call("task-control", key, "confirm", "--message", "Checked code.py")
     assert call("task-status", "--plan-id", "matrix")["completed"]

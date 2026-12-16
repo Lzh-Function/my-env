@@ -55,8 +55,11 @@ if prompt.startswith("Propose scoped text edits"):
                 edits=[dict(path="notes.txt" if "wrong-target" in prompt else name,
                             old=old,new=old+"edited\n")])
 elif 'target_id' in manifest:
-    if 'README.md' in manifest['before']['hashes'] and 'README.md' not in manifest['before'].get('uncaptured', []):
-        assert Path('before/README.md').read_text() == 'hello\n'
+    if 'README.md' in manifest.get('unchanged', []):
+        assert not Path('before/README.md').exists()
+    elif 'README.md' in manifest['before']['hashes'] and 'README.md' not in manifest['before'].get('uncaptured', []):
+        expected = 'written by parent\n' if 'Use revised baseline' in prompt else 'hello\n'
+        assert Path('before/README.md').read_text() == expected
     problem = 'mode=write finding' in prompt and 'fixed' not in prompt
     result=dict(status='done', summary='review', target_id=manifest['target_id'],questions=[],
                 verdict='request_changes' if problem else 'approve',
@@ -108,7 +111,11 @@ class SharedTurns(Team):
                               dict(task="mode=write", acceptance="", timeout=10, paths=["README.md"]),
                               threading.Event(), record.update)
             self.assertEqual(result["status"], "done")
-            self.assertEqual(record["before"] == record["after"], role == "read")
+            if role == "read":
+                self.assertTrue(record["before"]["captured"])
+                self.assertNotIn("after", record)
+            else:
+                self.assertNotEqual(record["before"], record["after"])
         self.assertEqual((self.workspace / "notes.txt").read_text(), "uncommitted\n")
         self.assertIn("changed by claude", (self.workspace / "README.md").read_text())
 
@@ -135,13 +142,14 @@ class Configured(Team):
                     paths=["README.md"], request_id=name)
         return self.s.call("task", args | kwargs)
 
-    def wait(self, key, status=None, timeout=30):
+    def wait(self, key, status=None, timeout=30, *, launched=False):
         from orchestrate import LIVE
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = self.s.call("task_result", dict(task_id=key))
             if result["status"] == status or (not status and result["status"] not in LIVE):
-                return result
+                if not launched or result["attempts"][-1].get("launched_at"):
+                    return result
             time.sleep(.02)
         self.fail(str(result)[:2000])
 
@@ -400,11 +408,13 @@ class Tasks(Configured):
                 self.assertEqual(self.s.call("read", {"path": "README.md"})["content"], "hello\n")
                 result = self.s.call("read_artifact", {"path": "run.log"})
                 self.assertEqual(result["content"], "only parent sees this")
-                self.assertFalse(any(self.runs.glob("delegations/*/input/source/run.log")))
+                self.assertFalse(any(self.s.worker_home.glob(".team-*/input/source/run.log")))
                 parent_hook(dict(tool_name="Read", tool_input={"file_path": "README.md"}), True, self.runs)
                 parent_hook(dict(tool_name="Read", tool_input={"file_path": "README.md"}), False, self.runs)
-                with self.assertRaisesRegex(ValueError, "busy"):
-                    parent_hook(dict(tool_name="Bash", tool_input={"command": "touch x"}), True, self.runs)
+                shell = dict(tool_name="Bash", tool_input={"command": "touch x"})
+                parent_hook(shell, True, self.runs)
+                (self.workspace / "x").touch()
+                parent_hook(shell, False, self.runs)
             finally:
                 release.set()
             results = [self.wait(key) for key in jobs]
@@ -606,7 +616,7 @@ class Tasks(Configured):
         self.control(key, "reply", "mode=write")
         self.assertEqual(self.wait(key)["status"], "verified")
         hanging = self.submit("w", capability="documentation", language="ja", task="mode=write-hang")["task_id"]
-        self.wait(hanging, "running")
+        self.wait(hanging, "running", launched=True)
         with self.assertRaisesRegex(ValueError, "busy"):
             self.s.call("read", {"path": "README.md"})
         with self.assertRaisesRegex(ValueError, "busy"):
@@ -897,6 +907,20 @@ class Matrix(Configured):
         key = json.loads(cli(*request).stdout)["task_id"]
         with patch.object(delegate_mcp.client, "RUNTIME", self.socket_dir):
             self.assertEqual(delegate_mcp.delegate_read("README.md"), json.loads(cli("read", "README.md").stdout))
+            self.assertIn("process", delegate_mcp.delegate_policy()["available_actions"])
+            self.assertEqual(delegate_mcp.delegate_list(recursive=True), json.loads(cli("list", "--recursive").stdout))
+            self.assertEqual(delegate_mcp.delegate_search("hello", "README.md"),
+                             json.loads(cli("search", "hello", "README.md").stdout))
+            folder = self.runs / "live/processes"
+            folder.mkdir(exist_ok=True)
+            path = "/runs/live/processes/cell64.log"
+            (folder / "cell64.json").write_text(json.dumps(dict(name="cell64", log=path, exit_code=1)))
+            (folder / "cell64.log").write_text("cell64 失敗")
+            proc = json.loads(cli("process", "cell64", "--tail", "2").stdout)
+            self.assertEqual(proc["content"], "失敗")
+            self.assertEqual(proc, delegate_mcp.delegate_process("cell64", tail=2))
+            self.assertEqual(proc, delegate_mcp.delegate_read_artifact(path, tail=2))
+            self.assertEqual(proc, json.loads(cli("read-artifact", path, "--tail", "2").stdout))
             (self.workspace / ".gitignore").write_text("*.log\n")
             (self.workspace / "train.log").write_text("文" * 33000 + "time 1.4")
             tail = json.loads(cli("read-artifact", "train.log", "--tail", "8").stdout)
@@ -907,6 +931,8 @@ class Matrix(Configured):
                              json.loads(continued.stdout))
             for role in ("delegate", "reviewer"):
                 cli("read-artifact", "train.log", env={"AGENTRUN_ROLE": role}, expected=3)
+                for command in [("list",), ("search", "hello"), ("process", "cell64")]:
+                    cli(*command, env={"AGENTRUN_ROLE": role}, expected=3)
             self.assertEqual(delegate_mcp.delegate_task_status(key, wait_seconds=20)["status"], "verified")
             self.assertEqual(delegate_mcp.delegate_task_wait([key]), json.loads(cli("task-wait", key).stdout))
             self.assertEqual(json.loads(cli("task-status", key, "--wait-seconds", "20").stdout)["status"], "verified")

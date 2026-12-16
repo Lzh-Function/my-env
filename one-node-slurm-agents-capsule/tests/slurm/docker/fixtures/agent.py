@@ -275,6 +275,17 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
             assert "Shell unavailable" in raw
         assert Path("source/code.py").read_text() == "value = 1\n"
         assert not Path("source/workspace-write.txt").exists()
+        if "parent-overlap" in raw:
+            assert Path("source/docs/plan/chapter.tex").read_text() == "chapter\n"
+            assert not Path("source/docs/plan/.env").exists()
+            # Synchronize with the test driver via this mock CLI's own runtime,
+            # never the live worktree. Do not rely on a particular job speed.
+            runtime = Path(os.environ["AGENTRUN_DIR"])
+            (runtime / "fixture-ready").touch()
+            deadline = time.monotonic() + 40
+            while not (runtime / "fixture-release").exists():
+                assert time.monotonic() < deadline, "Parent did not finish its work during investigation"
+                time.sleep(.05)
         ident = str(uuid.uuid4())
         result = dict(status="done", summary=PROVIDER + " read code.py", questions=[],
                       commands_run=[], artifacts=[], notes="")

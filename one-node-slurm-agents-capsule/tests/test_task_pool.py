@@ -95,3 +95,20 @@ class ParallelPlan(unittest.TestCase):
         release.set()
         self.assertTrue(changed.wait(3))
         self.assertTrue(entered.is_set())
+
+    def test_disjoint_reader_and_editor_run_together_but_directory_and_prerequisite_conflicts_wait(self):
+        release, done = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        read, edit = dict(access="read"), dict(access="write")
+        for key, route, scope, inputs in (
+            ("read", read, [], ["Docs/", "config"]),
+            ("independent", edit, ["src/a"], ["config"]),
+            ("directory", edit, ["docs/guide.md"], []),
+            ("dependency", edit, ["config"], []),
+            ("overlap", read, [], ["src/a"]),
+        ):
+            self.pool.submit(key, route, 6, lambda stop: release.wait(5), lambda *args: done.set(),
+                             scope=scope, inputs=inputs)
+        self.assertEqual(set(self.pool.active), {"read", "independent"})
+        release.set()
+        self.assertTrue(done.wait(3))

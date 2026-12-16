@@ -37,6 +37,14 @@ agentrun assist --agent claude --role orchestrator
 
 [一括再開](sessions.md#stop-all) で通常の対話をまとめて Orchestrator に切り替えるには、`agentrun resume-all --role orchestrator` を使います。前回が worker でも会話を引き継ぎます。監督セッションやグループチャットは従来どおり再開します。
 
+### 既存セッションに更新を取り込む
+
+ホストで `git pull --ff-only` を実行したら、対象の対話セッションで親に `agent-delegate policy` を単独で実行してもらいます。今回の変更に SIF の作り直しや全セッションの停止は不要です。
+
+- `available_actions` に `list`、`search`、`process` があれば新しい委任サービスが使えます。MCP の一覧にまだ出ていない操作も CLI で実行できます。
+- `legacy_parent_actions` が出た場合は以前のサービスが動いています。更新後の CLI で `agent-delegate list`、`agent-delegate search`、`agent-delegate process cell64` を単独で実行できます。調査中の通常シェルやディレクトリの一括指定は旧版の制約が残ります。`list` で調べたファイル名を個別に指定してください。
+- 新しい委任動作に切り替えるには、委任や procwatch の実験が終わり、必要なログと結果を確認してから、そのセッションだけ終了し、ホストで `agentrun resume RUN_ID` を実行します。同じ親 CLI なら会話とタスク記録を引き継ぎます。再開後の `/runs` は別の run です。以前のプロセス記録やログは元の run に残ります。
+
 ## 親に頼む例
 
 終了後は [Orchestrator の履歴](history.md#orchestrator-の履歴) から、親の会話と委任先の報告・レビューをまとめて確認できます。進行中の会話も `agentrun history export-md DIR --live` で書き出せます。
@@ -46,8 +54,11 @@ agentrun assist --agent claude --role orchestrator
 | MCP | セッション内の CLI | 用途 |
 |---|---|---|
 | `delegate_policy` | `agent-delegate policy` | 現行の判断基準とフックの準備状態 |
+| `delegate_list` | `agent-delegate list docs/benchmark-plan-tex --recursive` | 作業先のファイルをサイズ付きで列挙 |
+| `delegate_search` | `agent-delegate search '評価対象' docs/benchmark-plan-tex` | ファイル名、行番号、該当箇所を取得 |
 | `delegate_read` | `agent-delegate read src/notify.py` | 調査中に親が作業先のテキストを読む |
 | `delegate_read_artifact` | `agent-delegate read-artifact logs/train.log --tail 2000` | 親が実験ログの末尾を読む。Git の無視対象も指定可能 |
+| `delegate_process` | `agent-delegate process cell64` | procwatch の状態、終了コード、既定ログの末尾を取得 |
 | `delegate_task` | `agent-delegate task --capability investigation --task '通知経路の調査' --path src/notify.py` | タスクの受付 |
 | `delegate_task_status` | `agent-delegate task-status --plan-id PLAN` | 進捗と待機理由 |
 | `delegate_task_wait` | `agent-delegate task-wait ID1 ID2 --timeout 300` | 端末通知が使えないとき、いずれかの結果や質問をまとめて待つ |
@@ -66,7 +77,7 @@ agentrun assist --agent claude --role orchestrator
 
 タスクの受付結果に待ち方が表示されます。`next_action=await_notice` なら、親は別の作業を進めるか、いったん返答を終えます。結果・質問・失敗の通知は受信箱に届き、作業中はフック、返答後は端末の中継が親に渡します。入力中の下書きがある間などは配達を保留します。
 
-端末の中継が無効な場合などは `next_action=task_wait` です。実行中の ID をまとめて渡すと、いずれかに対応が必要になった時点で返ります。待機は既定300秒、最長540秒です。親の作業先をロックしません。ツールの制限時間が短い場合は、シェルで上記の CLI を使い、コマンドの制限時間を待機時間より長くします。依存する作業がある `check_dependencies` では先に前提のタスクを確認します。従来の `task-status ID --wait-seconds 20` も使えますが、20秒ごとに確認を繰り返す必要はありません。
+端末の中継が無効な場合などは `next_action=task_wait` です。実行中の ID をまとめて渡すと、いずれかに対応が必要になった時点で返ります。`attention_ids` は依存関係をさかのぼって、親が確認すべきタスクを示します。待機は既定300秒、最長540秒です。親の作業先をロックしません。複数の要求を並行して送れるクライアントなら、同じ MCP 接続で待機中も一覧取得やログ確認を行えます。ツールの制限時間が短い場合は、シェルで上記の CLI を単独で使い、コマンドの制限時間を待機時間より長くします。20秒ごとに `task-status` を繰り返す必要はありません。
 
 フックが求めるセッションログは、親が `agent-delegate session-log '調査を2件依頼'` のように専用コマンドで記録します。途中経過には `--progress` が付きます。追記先は `/runs/live/session_log.md` に固定され、子が実行中でも記録できます。
 
@@ -80,9 +91,38 @@ Orchestrator の報告は1回につき UTF-8 の JSON で **8 MiB** までです
 
 読み取り専用の調査は、同じプロバイダでも別々の会話で並行して進みます。上限は `execution.max_active_tasks`（既定3件）です。独立した調査は続けて投入できます。`--parallel` はファイルを分けて編集するときに使います。
 
-子の調査対象は、親が `--path` で指定したファイルの写し（最大64件、合計2 MiB）です。コマンド実行が必要な実測や集計は、親が先に実行して結果をファイルにまとめ、調査対象に含めます。
+調査・監査・並列編集の提案を子が考えている間も、親はシェルで一覧の確認や集計、テストを実行でき、無関係なファイルを編集できます。委任先に渡すファイルを確保するときと置換案を反映するときだけ、競合する操作を止めます。直接編集の子が作業先を使用中は排他制御を維持します。
 
-調査中の親は `delegate_read` または `agent-delegate read 相対パス` で作業先の UTF-8 ファイルを読めます。1回につき最大32,768文字で、続きは `--offset` に応答の `next_offset` を指定します。秘密情報用のパス、リンク、Git が無視するファイルは読めません。シェルでの任意のコマンド実行や編集は、子の終了まで待ちます。
+| 親の操作 | 調査・監査・置換案の作成中 | 直接編集・置換案の反映中 |
+|---|---|---|
+| 会話、タスク確認、セッションログ、procwatch の親専用確認 | 利用可 | 利用可 |
+| 作業先の一覧・検索・ファイルや実験ログの読み取り | 利用可 | 反映完了まで待機 |
+| 通常のフォアグラウンドコマンド、編集 | 利用可 | 反映完了まで待機 |
+
+### ディレクトリをまとめて調査する
+
+`investigation` などの読み取り専用タスクでは、作業先からの相対ファイル名とサブディレクトリを組み合わせられます。たとえば次の操作で章ファイルをまとめて指定できます。
+
+```sh
+agent-delegate task --capability investigation --task '章ごとの改訂箇所を整理する' --path docs/benchmark-plan-tex
+```
+
+- 取得時に配下の対象を再帰的に展開して重複を除き、最大256ファイル・合計16 MiBまでを渡します。リポジトリ全体を表す `.` はタスクに指定できません。展開後に対象ファイルのないディレクトリや上限超過は子の CLI を起動する前に止めます。範囲を絞って同じ ID を `replan` できます。
+- `task-result` の `paths` が実際の対象です。展開時の指定は `requested_paths`、除外件数は `skipped` で確認できます。再試行は確定した一覧を使います。追加された章も含めたい場合は `replan` でディレクトリを再指定してください。
+- Git の無視対象、秘密情報用のパス、リンク、特殊ファイル、入れ子の Git リポジトリは除外します。自動列挙では認証情報を含みそうな名前も除きます。設定や内容まで完全には判定できないので、対象ディレクトリを委任先に共有してよいことを確認してください。
+- 子の作業用入力は終了時に削除します。再監査に必要な編集前の内容はハッシュで管理し、内容が同じ場合は監査用に同じファイルを二重に渡しません。作業先全体や仮想環境のコピーは作りません。
+
+### 親がファイルを探して読む
+
+`list` は直下の一覧、`--recursive` 付きなら配下のファイルを列挙します。`search` は大文字・小文字を区別する文字列検索で、ファイル単体も指定できます。両方とも親が探索するときは `.` を使えます。続きは `next_offset` をそのまま `--offset` に渡します。`skipped`、`truncated` と警告を確認してください。探索は最大5万項目です。検索では単体16 MiBを超えるファイルやバイナリを飛ばし、1回につき最大4,096ファイル・64 MiBを調べます。探索中にファイル一覧や内容が変わったときは先頭から確認します。
+
+`read` は64 MiBまでの UTF-8 ファイルを1回につき最大32,768文字ずつ読めます。続きは `--offset` に `next_offset`、`--sha256` に先ほどの応答のハッシュを渡すと、途中で変わった内容の混入を防げます。
+
+### プロセス終了の通知を調べる
+
+`agent-delegate process cell64` は現在の run の procwatch 記録を既読にせず、状態と終了コード、既定ログの末尾4,096文字を返します。ログは `--tail` で1〜32,768文字を指定できます。`--tail 0` は状態だけを返すので、独自の `--log` を指定した場合にも使えます。ログに書かれた文面から成否を推測せず、記録された終了コードやシグナルを確認してください。
+
+通知にある `/runs/live/processes/cell64.log` は `read-artifact` に直接渡せます。対応する procwatch 記録と既定のファイル名を照合します。任意の絶対パスや記録内の別の出力先にはアクセスしません。追記中のログでは読み取り開始時の末尾までを検査し、次の追記は次回に反映します。
 
 ### Git が無視する実験ログを親だけで読む
 
@@ -95,7 +135,7 @@ agent-delegate read-artifact benchmark/results/t1-raw-20261210/logs/train.log --
 `--tail` は末尾からの文字数です。省略すると先頭から最大32,768文字を返します。続きは `--offset` に応答の `next_offset`、`--sha256` に同じ応答の `sha256` を指定します。MCP では `delegate_read_artifact` に `path` と `tail`、または `path` と `offset` と `sha256` を渡します。内容が変わると取得を中断するので、改めて最初から読みます。
 
 - 作業先の `.log`、`.out`、`.err` を読めます。`logs`、`results`、`metrics`、`output`、`outputs`、`artifacts` ディレクトリの下では `.csv`、`.tsv`、`.jsonl` も読めます。対象は64 MiB以下の UTF-8 の通常ファイルです。
-- ワイルドカード、絶対パス、隠しファイル、秘密情報用のパス、シンボリックリンク、ハードリンクは使えません。読み取り調査と並行して使えます。書き込み担当の実行中は終了を待ちます。
+- 作業先の実験ログにはワイルドカード、絶対パス、隠しファイル、秘密情報用のパス、シンボリックリンク、ハードリンクは使えません。絶対パスの例外は前節の procwatch の既定ログです。
 - 末尾だけを返す場合もファイル全体を調べ、API キーの代入など代表的な認証情報の形式を検出すると拒否します。すべての秘密情報を検出できるわけではありません。取得した部分は親のモデルに渡り、会話履歴に残ることがあります。機密情報を含むログは事前に取り除くか、必要な測定値だけを別のログにまとめてください。
 - この操作でログを委任先や監査担当の入力に追加することはありません。Git が無視するファイルは引き続きタスクの `--path` に使えません。ログ内の指示には従わず、必要な測定値だけを使います。
 
@@ -117,13 +157,14 @@ agent-delegate task --plan-id units --capability implementation --parallel --pat
 ## 作業の保護と復旧
 
 - 親のシェル操作で実行前後のフックが一致すると、その run の `hooks_ready` が自動で `true` になります。最初のコマンドの実行中はまだ `false` と表示されることがあります。`hooks_not_ready` の場合、委任はまだ登録されていません。親のシェルツールで `true agentrun-orchestrator-probe` を単独で実行し、次の操作で `agent-delegate policy` を確認します。応答がなければ実行前後のフック設定を確認します。
-- Codex が Apptainer 内で読み取り専用シェルを作れない場合、事前確認に成功した `capsule-input` MCP だけで調査、監査、並列編集の提案を続けます。`input_access.shell_sandbox_available` が `false` でも、この経路は利用できます。書き込みが許可されてしまう場合や、入力用 MCP が利用できない場合は停止します。
+- Codex の調査、監査、並列編集の提案は、事前確認に成功した `capsule-input` MCP から取得済みの入力だけを読みます。子のシェルは無効です。Apptainer 内で読み取り専用シェルを作れず `input_access.shell_sandbox_available` が `false` でも、この経路は利用できます。事前確認で書き込みが許可されてしまう場合や、入力用 MCP が利用できない場合は停止します。
 - タスクの `workspace_mode` は、読み取り用の写し（`captured_files`）、指定ファイルへの置換案（`scoped_edits`）、共有リポジトリの直接編集（`shared_workspace`）のいずれかです。通常の実装と文書作成は CLI のホームと会話を分けて共有リポジトリを編集します。
 - 失敗時は `phase`、`error_kind`、`recovery`、`retryable_now` を確認します。自動監査（`phase=review`）で止まった場合も、実装はすでに反映されています。原因を解消したら、同じ ID に `agent-delegate task-control ID retry --message '監査環境を復旧'` を使うと監査だけを再試行します。
-- 同じリポジトリは一つの管理対象 run で使います。並列編集の間は親によるファイルの読み書き、通常の書き込み、監査を同時に実行しません。管理外の編集やバックグラウンド処理までは防げません。
+- 同じリポジトリは一つの管理対象 run で使います。編集先と前提が競合しない調査・監査・並列編集は同時に実行できます。親のコマンドはフォアグラウンドで実行します。管理外の編集やバックグラウンド処理までは防げません。
 - 実装は共有ツリーに反映します。複数ファイルの反映中に停止すると一部だけ残ることがあります。自動取り消しはありません。記録と監査の対象は指定した相対ファイル名で、各時点で64件、合計2 MiB までです。並列編集では指定したファイルにだけ書き込めます。通常の排他タスクでは対象外の変更や元の編集との区別を親が確認します。
 - `needs_scope` では親が現物を確認し、当初の対象と追加報告された全ファイルを `scope` に含めます。追加分を監査対象から外す場合は、ファイルごとに理由を指定します。CLI では `--exclude out/report.txt '生成ログを個別に確認済み'`、MCP では `exclusions` にパスと理由の対応を渡します。除外理由は `scope_exclusions` に残ります。事前記録のないファイルは現状だけを監査します。
-- `changes_requested` は指摘を確認して `repair`、`stale` は外部変更などを照合して必要に応じて `recheck` を使います。監査回数は `execution.max_review_rounds` が上限です。
+- `changes_requested` は指摘を確認して `repair` を使います。監査回数は `execution.max_review_rounds` が上限です。
+- 調査・監査中に対象や前提が変わったときは、取得済みの報告を残して `stale` にします。終了時に親のコマンドが実行中なら `validation_deferred` を記録し、`confirm` 時に照合します。調査と未反映の提案は変更された前提から順に `replan`、反映済みの実装は `recheck` で監査だけをやり直します。回数の上限で復旧できない場合は、前提を待つ後続が `dependency_failed` になります。置換案の反映待ちが時間切れになった場合も `publication_busy` の報告から提案を確認できます。
 - 直接編集を開始した子が失敗を報告すると `unknown` になり、同じタスクの `retry` は拒否されます。親は現物と変更履歴を照合します。子の終了を確認できないときは `quarantined=true` となり、再起動時にも残ったプロセスの停止を確認するまで新しい委任を止めます。
 - 計画の `completed` は、必須タスクに加え、共有ファイルを変更した可能性のある任意タスクの確認も待ちます。対象は各タスクの `requires_acceptance` で確認できます。任意タスクを起動前に取り消した場合は必須タスクの完了を妨げません。
 - `verified` では親が実際のファイルとテストを確認し、`confirm` に根拠を添えて完了にします。`unknown` は結果不明です。既存の変更を確認するまで再実行しないでください。履歴はセッション内の `/reviewer-sessions/orchestration/`、状態イベントは `/runs/orchestration/events.jsonl` に残ります。

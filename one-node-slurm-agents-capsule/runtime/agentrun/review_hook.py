@@ -17,7 +17,7 @@ PATH_KEYS = ("Path", "file_path", "path", "AbsolutePath", "TargetFile", "SearchP
 LIST_KEYS = ("paths", "files", "ImagePaths")
 
 
-def decide(payload, root):
+def decide(payload, root, *, snapshot_only=False):
     call = payload.get("toolCall")
     if not isinstance(call, dict):
         raise ValueError("toolCall is missing")
@@ -32,11 +32,27 @@ def decide(payload, root):
             if not isinstance(args[key], list):
                 raise ValueError("path list is malformed")
             paths.extend(args[key])
+    if snapshot_only:
+        # Listing and search may default to cwd. Never authorize a file read
+        # if a new tool version supplied a location we cannot interpret.
+        for key in args.keys() - set(PATH_KEYS + LIST_KEYS):
+            value = args[key]
+            if (isinstance(value, (str, list))
+                    and key.casefold().endswith(("path", "paths", "file", "files", "directory", "directories"))):
+                paths.extend(value if isinstance(value, list) else [value])
+        if not paths and tool not in {"list_dir", "find_by_name", "grep_search", "view_content_chunk"}:
+            raise ValueError("expected a captured input path")
     for value in paths:
         if not isinstance(value, str) or "\x00" in value:
             raise ValueError("path is malformed")
         path = Path(value).expanduser()
-        if not (path if path.is_absolute() else root / path).resolve().is_relative_to(root):
+        target = path if path.is_absolute() else root / path
+        if snapshot_only:
+            from safe_files import no_links
+
+            if not value or ".." in path.parts or not no_links(target, root):
+                raise ValueError("expected a path inside the captured input")
+        elif not target.resolve().is_relative_to(root):
             raise ValueError("the reviewer may only read its input: " + value)
 
 
@@ -50,7 +66,7 @@ def main():
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("hook input must be a JSON object")
-        decide(payload, root)
+        decide(payload, root, snapshot_only="--snapshot-only" in sys.argv[2:])
     except Exception as error:  # noqa: BLE001 -- any failure denies the tool call
         result = {"decision": "deny", "reason": "agentrun review policy: " + str(error)}
     print(json.dumps(result, ensure_ascii=False))

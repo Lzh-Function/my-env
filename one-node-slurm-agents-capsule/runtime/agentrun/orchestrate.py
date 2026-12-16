@@ -1,4 +1,5 @@
 """Task graph owned by the existing session delegation service, never by a CLI client."""
+import codecs
 import json
 import os
 import re
@@ -11,19 +12,28 @@ from pathlib import Path
 import delegate_config
 import inbox
 import parent_artifact
+import parent_discovery
+import parent_process
 import safe_files
 import scoped_edits
 import task_report
 import task_review
 from agent_cli import ProviderError
-from review_snapshot import canonical, digest
+from review_snapshot import canonical, digest, read_file
 from routing import NAME, Policy, keys, require, selection
 from shared_lease import HOOK_SETUP, gate, hooks_ready, parent_read
-from shared_turn import run_turn, sweep
-from shared_workspace import evidence, validate_paths
+from shared_turn import recover_home, run_turn, sweep
+from shared_workspace import (
+    READ_BYTES,
+    READ_FILES,
+    check_ignored,
+    evidence,
+    matches,
+    validate_paths,
+)
 from task_pool import TaskPool
 
-ACTIONS = {"policy", "read", "read_artifact", "session_log", "task", "task_status", "task_wait",
+ACTIONS = {"policy", "list", "search", "process", "read", "read_artifact", "session_log", "task", "task_status", "task_wait",
            "task_result", "task_control"}
 LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
@@ -41,7 +51,9 @@ RECOVERY = {
     "rate_limit": "The configured retries and fallback are exhausted. Wait for quota to return.",
     "disk_low": "Free space before retrying.",
     "job_ending": "Resume in a fresh allocation before retrying.",
-    "workspace_busy": "Wait for the active tool to finish and check PostToolUse. No child was launched.",
+    "workspace_busy": "Wait for the active tool to finish and check PostToolUse before retrying.",
+    "publication_busy": "The editor returned a proposal, but no files were written. Inspect its edits in "
+                        "delegate_task_result and check the parent tool before deciding whether to replan.",
     "timeout": "The attempt timed out. Check the time budget before retrying the same task ID.",
     "report_too_large": "Check the original provider output in /runs/delegations/PROCESS_ID/exchange/ "
                         "using the attempt's process_id before considering any retry.",
@@ -51,13 +63,60 @@ RECOVERY = {
 def recovery(task):
     """Safe, bounded advice for status and notifications. Never echo provider output."""
     if task["status"] == "unknown":
+        if task["route"]["access"] == "read" and replan_available(task):
+            return "Inspect the interrupted investigation. Once ownership is clear, use replan to repeat it explicitly."
         return "Check live changes and ownership. Do not resubmit automatically."
+    if task["status"] == "stale":
+        action = stale_action(task)
+        if action == "replan":
+            return ("Inspect the previous report and changed inputs. Replan this ID with a message "
+                    "and current paths or prerequisites. No edits from this attempt were published.")
+        if action == "recheck":
+            return "Inspect the live changes. Use recheck for a fresh audit without repeating the edits."
+        return "Inspect the previous report and live files. No further replan or review is available for this ID."
     if task["status"] != "failed":
         return None
     advice = RECOVERY.get(task["error_kind"], "Inspect delegate_task_result before retrying.")
     if task["phase"] == "review":
         advice += " Edits are live. Use retry on this task ID for the review only. Do not repeat implementation."
     return advice
+
+
+def can_refresh(task):
+    """Only work without live edits can be repeated on changed inputs."""
+    return (task["phase"] == "work" and "original" not in task and "repair_base" not in task
+            and not any(touched_workspace(task, attempt) for attempt in task["attempts"]))
+
+
+def replan_available(task):
+    return len(task.get("revisions", [])) < task["limits"].get("max_replans", 3)
+
+
+def review_available(task):
+    return (task["route"].get("review_capability") and task.get("original") and task["paths"]
+            and task["round"] < task["limits"]["max_review_rounds"])
+
+
+def stale_action(task):
+    if can_refresh(task) and replan_available(task):
+        return "replan"
+    if review_available(task):
+        return "recheck"
+    return None
+
+
+def dependency_failed(task):
+    if task["status"] == "stale":
+        return stale_action(task) is None
+    return task["status"] in FAILED
+
+
+def input_paths(route, paths):
+    if route["access"] == "read":
+        require(isinstance(paths, list), "Supply a list of input paths")
+        validate_paths([p.removesuffix("/") if isinstance(p, str) else p for p in paths], max_files=READ_FILES)
+        return paths
+    return validate_paths(paths)
 
 
 def scoped_mode(route, paths, requested):
@@ -85,6 +144,10 @@ def touched_workspace(task, attempt):
     if attempt.get("parallel", task.get("parallel", False)):
         return bool(attempt.get("publishing"))
     return "launched_at" in attempt
+
+
+def approval_digest(task):
+    return digest(canonical([task["evidence"], task["acceptance_evidence"]]))
 
 
 def pending_artifacts(task, store):
@@ -128,6 +191,10 @@ class Coordinator:
 
     def recover_owners(self):
         """A crashed service releases flock even when its provider is still running."""
+        # The service itself holds the run's service.lock exclusively. Only
+        # its synchronous reads can have left these, never native parent reads.
+        for marker in self.root.glob("reader-service-*"):
+            marker.unlink(missing_ok=True)
         pending = set(self.data.get("pending_cleanup", []))
         known = {}
         for task in self.tasks.values():
@@ -142,10 +209,12 @@ class Coordinator:
                 if (task["status"] in LIVE and "ended_at" not in attempt
                         and attempt.get("run_id", task["run_id"]) == self.service.run_id):
                     pending.add(ident)
-        markers = list(self.root.glob("owner-*"))
-        for marker in markers:
+        for marker in self.root.glob("owner-*"):
             pending.add(marker.name.removeprefix("owner-").removeprefix("read-"))
+        for marker in self.root.glob("snapshot-*"):
+            pending.add(marker.name.removeprefix("snapshot-"))
         if not pending:
+            (self.root / "quarantine").unlink(missing_ok=True)
             return
         # Never signal processes based only on a stray filename. Keep uncertain
         # owners durable even when the next allocation has a different runs dir.
@@ -154,13 +223,19 @@ class Coordinator:
         for ident in pending & known.keys():
             try:
                 sweep(ident)
-                for prefix in ("owner-", "owner-read-"):
+                recover_home(self.service, ident, known[ident])
+                for prefix in ("owner-", "owner-read-", "snapshot-"):
                     (self.root / (prefix + ident)).unlink(missing_ok=True)
             except (OSError, ValueError):
                 continue
             known[ident]["cleaned"] = True
+            known[ident].pop("temporary_home", None)
             self.data["pending_cleanup"].remove(ident)
         self.pool.quarantine = bool(self.data["pending_cleanup"])
+        if self.pool.quarantine:
+            safe_files.write(self.root / "quarantine", b"Unconfirmed cleanup", self.service.runs)
+        else:
+            (self.root / "quarantine").unlink(missing_ok=True)
         self.save()
 
     def policy(self):
@@ -224,10 +299,16 @@ class Coordinator:
                                        and len(task["attempts"]) < 16 and not self.pool.quarantine)
         if task["attempts"]:
             last = task["attempts"][-1]
+            if "before" in last:
+                result["input_count"] = len(last["before"]["hashes"])
+            if task.get("skipped"):
+                result["skipped"] = task["skipped"]
             if last.get("input_access") and last["phase"] == task["phase"] and status not in ("queued", "review_queued"):
                 result["input_access"] = last["input_access"]
         details = {"queued": "resources", "review_queued": "review resources", "waiting": "dependencies"}
         action = NEXT.get(status)
+        if status == "stale":
+            action = stale_action(task) or action
         if status in LIVE:
             action = "check_dependencies" if status == "waiting" else self.wait_action()
         return dict(result, waiting_for=details.get(status), resolved_profile=task["current"], attempt=len(task["attempts"]),
@@ -239,8 +320,16 @@ class Coordinator:
         return self.tasks[key]
 
     def call(self, action, args):
-        if action in ("read", "read_artifact"):
-            return self.read(args, artifact=action == "read_artifact")
+        if action == "process":
+            keys(args, "name tail", action)
+            require("name" in args, "Supply a procwatch process name")
+            return parent_process.process(self.service.runs, **args)
+        if (action == "read_artifact" and isinstance(args.get("path"), str)
+                and args["path"].startswith(parent_process.PREFIX)):
+            keys(args, "path offset tail sha256", action)
+            return parent_process.read_artifact(self.service.runs, **args)
+        if action in ("read", "read_artifact", "list", "search"):
+            return self.read(action, args)
         if action == "session_log":
             # Run metadata only. A failed log write must not quarantine the workspace.
             keys(args, "summary progress", action)
@@ -263,14 +352,17 @@ class Coordinator:
             policy = Policy(self.policy_path)
             ready = hooks_ready(self.service.runs)
             return dict(policy_digest=policy.digest, enabled=policy.enabled, hooks_ready=ready,
+                        available_actions=sorted(ACTIONS),
                         report_limit_bytes=task_report.LIMIT,
                         waiting="Do not poll status. For await_notice, yield the turn for inbox delivery. "
                                 "For task_wait, wait once on all active IDs with agent-delegate task-wait ID ...",
                         quarantined=self.pool.quarantine,
                         hook_setup=None if ready else HOOK_SETUP,
-                        investigation="Concurrent even on one provider. Captured files only, no commands. "
-                                      "Use delegate_read for parent reads while waiting. For an exact experiment "
-                                      "log, including Git-ignored logs, use delegate_read_artifact (parent only).",
+                        investigation="Concurrent on captured files or selected subdirectories. No child commands. "
+                                      "Parent foreground tools remain available during analysis and edit proposals. "
+                                      "Use delegate_list, delegate_search, delegate_read and delegate_read_artifact. "
+                                      "Use delegate_process for procwatch status and logs even during direct edits.",
+                        investigation_limits=dict(files=READ_FILES, bytes=READ_BYTES),
                         classification=policy.classification, rules=policy.rules,
                         profiles=policy.profiles, limits=policy.limits)
         if action == "task_wait":
@@ -283,20 +375,24 @@ class Coordinator:
 
             # Handle tasks that settled between submission and this wait. A waiting
             # dependent also needs the parent when a prerequisite is ready to confirm.
-            def ready():
-                if self.pool.closed or self.pool.quarantine:
-                    return True
-                for task in tasks:
-                    if task["status"] not in LIVE:
-                        return True
-                    if task["status"] == "waiting" and any(
-                            self.tasks[key]["status"] not in LIVE | {"completed"} for key in task["depends_on"]):
-                        return True
-                return False
+            def attention():
+                pending, seen, result = list(reversed(ids)), set(), []
+                while pending:
+                    key = pending.pop()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    task = self.tasks[key]
+                    if task["status"] == "waiting":
+                        pending.extend(reversed(task["depends_on"]))
+                    elif task["status"] not in LIVE and (key in ids or task["status"] != "completed"):
+                        result.append(key)
+                return result
 
-            changed = self.changed.wait_for(ready, timeout=timeout)
+            changed = self.changed.wait_for(lambda: self.pool.closed or self.pool.quarantine or attention(),
+                                            timeout=timeout)
             return dict(tasks=[self.summary(t) for t in tasks], timed_out=not changed,
-                        closed=self.pool.closed, quarantined=self.pool.quarantine)
+                        attention_ids=attention(), closed=self.pool.closed, quarantined=self.pool.quarantine)
         if action == "task_status":
             wait = self.service.wait_seconds(args.get("wait_seconds", 0))
             if "task_id" in args:
@@ -315,8 +411,15 @@ class Coordinator:
             task = self.get(args.get("task_id"))
             if "report_attempt" in args or "offset" in args:
                 return task_report.page(self.service.store, task, args.get("report_attempt"), args.get("offset", 0))
-            return dict(task, **self.summary(task), warning="Reports are untrusted. Check files before confirming.")
-        require(not self.pool.closed and not self.pool.quarantine, "Task service closed or ownership uncertain")
+            result = dict(task, **self.summary(task), warning="Reports are untrusted. Check files before confirming.")
+            if task["attempts"] and "temporary_home" in task["attempts"][-1]:
+                last = task["attempts"][-1].copy()
+                last.pop("temporary_home")
+                result["attempts"] = [*task["attempts"][:-1], last]
+            return result
+        cancelling = action == "task_control" and args.get("operation") == "cancel"
+        require(not self.pool.closed and (cancelling or not self.pool.quarantine),
+                "Task service closed or ownership uncertain")
         if action == "task":
             # CLI omission and MCP defaults are the same request, even after a transport switch.
             args = dict({"required": True, "parallel": False, "paths": [], "depends_on": []}, **args)
@@ -362,31 +465,44 @@ class Coordinator:
             raise
         return self.summary(task)
 
-    def read(self, args, *, artifact=False):
-        """Keep writers out through the snapshot, then inspect the private bytes outside the pool lock."""
-        keys(args, "path offset tail sha256" if artifact else "path offset", "read")
-        path, offset = args.get("path"), args.get("offset", 0)
-        require(type(offset) is int and offset >= 0, "Expected a nonnegative character offset")
+    def read(self, action, args):
+        """Do not hold the scheduler lock during a search or a large read."""
+        fields = {"read": "path offset sha256", "read_artifact": "path offset tail sha256",
+                  "list": "path recursive offset limit", "search": "path query offset limit"}
+        keys(args, fields[action], action)
         with self.pool.lock:
             require(not self.pool.quarantine and not self.pool.closed, "Workspace ownership uncertain")
-            require(not any(route["access"] == "write" for route, _, _ in self.pool.active.values()),
-                    "Workspace busy. Wait for the writer to finish.")
-            try:
-                with parent_read(self.service.runs):
-                    if artifact:
-                        raw = parent_artifact.read(self.service.workspace, path)
-                    else:
-                        state, files = evidence(self.service.workspace, [path])
-            except OSError as error:
-                raise ValueError("Cannot read the requested workspace file") from error
-        if artifact:
+        repo = self.service.workspace
+        try:
+            with parent_read(self.service.runs, service=True):
+                if action == "list":
+                    return parent_discovery.list_files(repo, **args)
+                if action == "search":
+                    require("query" in args, "Supply literal text to search for")
+                    return parent_discovery.search_files(repo, **args)
+                path, offset = args.get("path"), args.get("offset", 0)
+                require(type(offset) is int and offset >= 0, "Expected a nonnegative character offset")
+                if action == "read_artifact":
+                    raw = parent_artifact.read(repo, path)
+                else:
+                    check_ignored(repo, validate_paths([path]))
+                    raw = read_file(repo / path, (repo,), single_link=True, reject_nested=True)
+        except OSError as error:
+            raise ValueError("Cannot read the requested workspace file") from error
+        if action == "read_artifact":
             return parent_artifact.page(raw, **args)
-        require(path in files, "File not found")
-        text = files[path].decode("utf-8")
-        require("\x00" not in text and offset <= len(text), "Expected UTF-8 text and an offset within the file")
+        checksum = digest(raw)
+        require(args.get("sha256", checksum) == checksum, "File changed. Read the first page again.")
+        require(b"\x00" not in raw, "Expected UTF-8 text")
         end = offset + 32768
-        return dict(path=path, sha256=state["hashes"][path], content=text[offset:end],
-                    next_offset=end if end < len(text) else None)
+        content, length = "", 0
+        chunks = (raw[i:i + 262144] for i in range(0, len(raw), 262144))
+        for text in codecs.iterdecode(chunks, "utf-8"):
+            if length < end:
+                content += text[max(0, offset - length):end - length]
+            length += len(text)
+        require(offset <= length, "Expected an offset within the file")
+        return dict(path=path, sha256=checksum, content=content, next_offset=end if end < length else None)
 
     def admit(self, args, request):
         keys(args, "task capability acceptance paths size language plan_id request_id depends_on required "
@@ -403,7 +519,7 @@ class Coordinator:
                 all(self.get(key)["plan_id"] == plan for key in deps) and len(deps) == len(set(deps)),
                 "Dependencies must be distinct existing tasks of this plan")
         require(type(args.get("required", True)) is bool, "Invalid required flag")
-        paths = validate_paths(args.get("paths", []))
+        paths = input_paths(route, args.get("paths", []))
         parallel = scoped_mode(route, paths, args.get("parallel", False))
         # Edges only point to previously accepted tasks. The graph cannot acquire a cycle.
         return dict(task_id="t-" + secrets.token_hex(10), plan_id=plan, request_id=request, depends_on=deps,
@@ -423,7 +539,9 @@ class Coordinator:
         # failures regardless of insertion order.
         waiting = [t for t in self.tasks.values() if t["status"] == "waiting"]
         while waiting:
-            failed = [t for t in waiting if any(self.tasks[k]["status"] in FAILED for k in t["depends_on"])]
+            # Let a corrected snapshot resume the graph only while there is
+            # still a way to refresh it within the plan's budget.
+            failed = [t for t in waiting if any(dependency_failed(self.tasks[k]) for k in t["depends_on"])]
             if not failed:
                 break
             for task in failed:
@@ -439,17 +557,67 @@ class Coordinator:
         scope, inputs = [], []
         if task.get("parallel") and route["access"] == "write":
             scope = list(task["paths"])
-            for key in task["depends_on"]:
+        if route["access"] == "read":
+            inputs.extend(task["paths"])
+        if scope or route["access"] == "read":
+            for key in self.prerequisites(task):
                 inputs.extend(self.tasks[key]["paths"])
         self.pool.submit(task["task_id"], route, task["limits"]["max_active_tasks"],
                          lambda stop: self.run(task, route, stop),
                          lambda result, exc, cancelled: self.finish(task, result, exc, cancelled),
                          scope=scope, inputs=inputs)
 
+    def prerequisites(self, task):
+        """Follow conclusions through read-only work, stopping at an integrated writer.
+
+        A writer can legitimately change the files it depended on. Its own reviewed
+        output becomes the input to the next node.
+        """
+        consumed = set(task.get("consumed_dependencies", ())) if task["route"]["access"] == "write" else set()
+        pending = [key for key in task["depends_on"] if key not in consumed]
+        seen = set()
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            yield key
+            dep = self.tasks[key]
+            if dep["route"]["access"] == "read":
+                pending.extend(dep["depends_on"])
+
+    def approvals_match(self, approvals):
+        return all(self.tasks[key]["status"] == "completed" and approval_digest(self.tasks[key]) == expected
+                   for key, expected in approvals.items())
+
     def run(self, task, route, stop):
+        handoffs, approvals = {}, {}
+
         def record(**values):
             with self.pool.lock:
+                if "launched_at" in values or values.get("publishing"):
+                    if self.pool.closed or stop.is_set():
+                        raise InterruptedError("Cancelled before launch or publication")
+                    if self.pool.quarantine or (self.root / "quarantine").exists():
+                        raise ProviderError("workspace_quarantined", "Cannot start work while ownership is uncertain")
+                    # Replanning can withdraw an approval while an editor is
+                    # proposing changes, even if the file bytes later match.
+                    if not self.approvals_match(approvals):
+                        raise ProviderError("stale", "Prerequisite approval changed. Check the plan.")
+                    if route["access"] == "write" and handoffs:
+                        # The review and any repairs must see the conclusions
+                        # that authorized this implementation, even after replanning.
+                        task["handoffs"] = handoffs
                 attempt.update(values)
+                if "before" in values and task["phase"] == "work" and route["access"] == "read":
+                    # Freeze an expanded directory for receipts, retries and downstream checks.
+                    expanded = list(values["before"]["hashes"])
+                    if expanded != task["paths"]:
+                        task["requested_paths"] = task["paths"]
+                    if values.get("skipped"):
+                        task["skipped"] = values["skipped"]
+                    task["paths"] = expanded
+                    task["frozen"] = True
                 self.save()
 
         with self.pool.lock:
@@ -465,7 +633,8 @@ class Coordinator:
             r["id"] == route["rule"] and r["enabled"] and "executor" not in r for r in policy.rules),
             "Selected rule or profile revoked")
         spec = dict(task=task["task"], acceptance=task["acceptance"], paths=task["paths"],
-                    timeout=task["limits"]["timeout_seconds"], parallel=task.get("parallel", False))
+                    timeout=task["limits"]["timeout_seconds"], parallel=task.get("parallel", False),
+                    frozen=task.get("frozen", False), has_original="original" in task)
         if task["phase"] == "work" and "repair_base" in task:
             spec["repair_base"] = task["repair_base"]
         if task["phase"] == "review":
@@ -473,17 +642,27 @@ class Coordinator:
                         previous_sessions=[a.get("session_id") for a in task["attempts"]])
         if task["depends_on"]:
             # Only parent-accepted conclusions can cross provider boundaries.
-            if task["phase"] == "work":
+            with self.pool.lock:
                 spec["prerequisites"] = []
-                for key in task["depends_on"]:
-                    if key in task.get("consumed_dependencies", []):
-                        continue
+                for key in self.prerequisites(task):
                     dep = self.tasks[key]
-                    if dep["status"] != "completed":
-                        raise ProviderError("stale", "Prerequisite no longer approved. Reconcile before resubmitting.")
+                    if dep["status"] != "completed" or (
+                            dep["route"]["access"] == "read"
+                            and not self.approvals_match(dep["attempts"][-1].get("prerequisites", {}))):
+                        raise ProviderError("stale", "Prerequisite no longer approved. Check the plan.")
+                    approvals[key] = approval_digest(dep)
                     spec["prerequisites"].append((dep["paths"], dep["evidence"]))
-            spec["task"] += "\nAccepted prerequisites:\n" + "\n".join(
-                self.tasks[key]["acceptance_evidence"] for key in task["depends_on"])
+                for key in task["depends_on"]:
+                    dep = self.tasks[key]
+                    if key not in approvals:
+                        conclusion = task.get("handoffs", {}).get(key, dep.get("acceptance_evidence"))
+                        if not conclusion:
+                            raise ProviderError("stale", "Previous prerequisite conclusion unavailable.")
+                    else:
+                        attempt.setdefault("prerequisites", {})[key] = approvals[key]
+                        conclusion = dep["acceptance_evidence"]
+                    handoffs[key] = conclusion
+                spec["task"] += "\nAccepted prerequisites:\n" + "\n".join(handoffs.values())
         if task["messages"]:
             spec["task"] += "\nParent clarifications:\n" + "\n".join(task["messages"])
         report = run_turn(self.service, route, spec, stop, record)
@@ -496,6 +675,7 @@ class Coordinator:
         last = task["attempts"][-1] if task["attempts"] else {}
         if "ended_at" in last:
             last = {}  # cancelled before this attempt started
+        last.pop("temporary_home", None)
         last.update(ended_at=time.time(),
                     report=task_report.preview(report) if report and "report_ref" in last else report)
         uncertain = touched_workspace(task, last)
@@ -505,6 +685,7 @@ class Coordinator:
         if kind == "ownership_unknown":
             self.pool.quarantine = True
             self.transition(task, "unknown", kind, str(error))
+            safe_files.write(self.root / "quarantine", b"Unconfirmed cleanup", self.service.runs)
         elif cancelled:
             self.transition(task, "cancelled", "inspect_live_changes" if uncertain else None)
         elif error:
@@ -519,6 +700,11 @@ class Coordinator:
                     return
             self.transition(task, "unknown" if uncertain else "stale" if kind == "stale" else "failed",
                             kind, str(error)[:500])
+        elif last.get("inputs_changed"):
+            self.transition(task, "unknown" if uncertain else "stale", "inputs_changed",
+                            "Inputs changed during this turn. The captured report is available for inspection.")
+        elif last.get("publication_error"):
+            self.transition(task, "unknown" if uncertain else "failed", last["error_kind"], last["publication_error"])
         elif report["status"] != "done":
             # A structured failure is no more proof of a clean workspace than
             # a transport error. A question can resume only with intact inputs.
@@ -535,14 +721,15 @@ class Coordinator:
             else:
                 self.transition(task, "changes_requested", "unresolved_findings")
         else:
-            task["evidence"] = last["after"]
+            task["evidence"] = last["before"] if task["current"]["access"] == "read" else last["after"]
             task.pop("repair_base", None)
-            task["consumed_dependencies"] = list(task["depends_on"])
+            if task["route"]["access"] == "write":
+                task["consumed_dependencies"] = list(task["depends_on"])
             if task["current"].get("review_capability"):
                 if "original" not in task:
-                    task["original"] = deepcopy(next(a["before"] for a in task["attempts"]
-                                                     if a.get("revision", 0) == len(task.get("revisions", []))
-                                                     and "launched_at" in a))
+                    # A scoped question, rejected proposal or rate-limited
+                    # attempt never wrote files. Audit the actual publication.
+                    task["original"] = deepcopy(last["before"])
                 task["implementer"] = task["current"]
                 self.transition(task, "execution_done")
                 extra = sorted(set(report["artifacts"]) - set(task["paths"]))
@@ -558,7 +745,7 @@ class Coordinator:
         self.advance()
 
     def review(self, task):
-        if self.pool.closed:
+        if self.pool.closed or self.pool.quarantine:
             self.transition(task, "unknown", "service_interrupted")
             return
         try:
@@ -581,27 +768,56 @@ class Coordinator:
                     "Edits are being published. Wait for task status.")
         return gate(self.service.runs, False)
 
+    def review_evidence(self, paths):
+        """A renamed or inaccessible input is recoverable, unlike a failed state write."""
+        try:
+            return evidence(self.service.workspace, paths, contents=False)[0]
+        except OSError as error:
+            raise ValueError("Cannot read review inputs. Check paths and permissions before retrying.") from error
+
     def check_approved(self, current):
         # Integrating another deliverable can invalidate an earlier approved implementation.
         for task in self.tasks.values():
             if (task["plan_id"] == current["plan_id"] and task["status"] == "completed"
                     and task["route"].get("review_capability")):
-                actual, _ = evidence(self.service.workspace, task["paths"])
-                if actual != task["evidence"]:
+                if not matches(self.service.workspace, task["paths"], task["evidence"]):
                     self.transition(task, "stale", "inputs_changed")
+
+    def fresh(self, task):
+        """Never bless an old snapshot, even if the parent was busy at provider exit."""
+        if not matches(self.service.workspace, task["paths"], task["evidence"]):
+            return False
+        if task["route"]["access"] == "read":
+            if not self.approvals_match(task["attempts"][-1].get("prerequisites", {})):
+                return False
+            for key in self.prerequisites(task):
+                dep = self.get(key)
+                if (dep["status"] != "completed"
+                        or (dep["route"]["access"] == "read"
+                            and not self.approvals_match(dep["attempts"][-1].get("prerequisites", {})))
+                        or not matches(self.service.workspace, dep["paths"], dep["evidence"])):
+                    return False
+        return True
 
     def replan(self, task, args):
         """Edit a pending node in place. Its dependents, required flag and audit budget survive."""
         status = task["status"]
         repair = status == "changes_requested"
-        require(status in ("waiting", "queued", "dependency_failed", "failed", "needs_input") or repair,
+        if status == "completed" and task["route"]["access"] == "read":
+            with self.stable_workspace() as parent:
+                require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
+                require(not self.fresh(task), "Already confirmed with current evidence")
+            status = "stale"
+        require(status in ("waiting", "queued", "dependency_failed", "failed", "needs_input") or repair
+                or (status in ("stale", "cancelled", "blocked") and can_refresh(task))
+                or (status == "unknown" and task["route"]["access"] == "read"),
                 "Replan only pending work or inspected findings")
         require(task["phase"] == "work" or repair, "Do not replace an independent review")
         if task["current"]["access"] == "write" and not task.get("parallel") and not repair:
             require(not any("launched_at" in a and a["phase"] == "work" for a in task["attempts"]),
                     "Inspect direct edits before resuming the original writer")
         revisions = task.get("revisions", [])
-        require(len(revisions) < task["limits"].get("max_replans", 3), "Replan limit reached")
+        require(replan_available(task), "Replan limit reached")
         note = message(args.get("message"))
         deps = args.get("depends_on", task["depends_on"])
         require(isinstance(deps, list) and len(deps) <= 32 and
@@ -614,7 +830,7 @@ class Coordinator:
             if key not in seen:
                 seen.add(key)
                 stack.extend(self.tasks[key]["depends_on"])
-        paths = validate_paths(args.get("paths", task["paths"]))
+        paths = input_paths(task["route"], args.get("paths", task["paths"]))
         assignment = message(args.get("task", task["task"]))
         old = task["route"]
         policy = self.policy()
@@ -633,7 +849,7 @@ class Coordinator:
                     "Keep the reviewed assignment, scope and prerequisites")
             with self.stable_workspace() as parent:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
-                require(evidence(self.service.workspace, paths)[0] == task["evidence"], "Recheck changed files")
+                require(self.review_evidence(paths) == task["evidence"], "Recheck changed files")
         if status == "queued":
             # The worker thread can already be reserved while waiting for this lock.
             require(task["task_id"] not in self.pool.active, "Already starting")
@@ -642,6 +858,15 @@ class Coordinator:
                               task=task["task"], depends_on=task["depends_on"], parallel=task.get("parallel", False)))
         if repair:
             task["repair_base"] = task["evidence"]
+        if not repair and "repair_base" not in task:
+            task.pop("consumed_dependencies", None)
+            task.pop("handoffs", None)
+            task.pop("evidence", None)
+            task.pop("acceptance_evidence", None)
+            if "paths" in args:
+                task.pop("requested_paths", None)
+                task.pop("skipped", None)
+                task.pop("frozen", None)
         task.update(revisions=revisions, route=route, current=route, phase="work", task=assignment,
                     paths=paths, depends_on=deps, parallel=parallel, override=override, effort=effort, reason=note,
                     retry=0, fallback=fallback(policy, route), work_fallback=fallback(policy, route))
@@ -669,7 +894,7 @@ class Coordinator:
             note = message(args.get("message"))
             with self.stable_workspace() as parent:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
-                current, _ = evidence(self.service.workspace, paths)
+                current = self.review_evidence(paths)
             task["original"]["uncaptured"] = sorted(set(paths) - set(task["original"]["hashes"]))
             if exclusions:
                 task.setdefault("scope_exclusions", []).append(dict(round=task["round"] + 1, reasons=exclusions))
@@ -682,21 +907,19 @@ class Coordinator:
             note = message(args.get("message"))
             with self.stable_workspace() as parent:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
-                current, _ = evidence(self.service.workspace, task["paths"])
-                if current != task["evidence"]:
+                if not self.fresh(task):
                     self.transition(task, "stale", "inputs_changed")
                 else:
                     self.check_approved(task)
                     task["acceptance_evidence"] = note
                     self.transition(task, "completed")
         elif op in ("repair", "recheck"):
-            require(task["route"].get("review_capability") and task.get("original") and task["paths"]
-                    and status in ("changes_requested", "blocked", "stale", "verified", "completed")
-                    and task["round"] < task["limits"]["max_review_rounds"], "No review round available")
+            require(review_available(task) and status in ("changes_requested", "blocked", "stale", "verified", "completed"),
+                    "No review round available")
             note = message(args.get("message"))
             with self.stable_workspace() as parent:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
-                current, _ = evidence(self.service.workspace, task["paths"])
+                current = self.review_evidence(task["paths"])
                 if op == "repair":
                     require(status == "changes_requested" and current == task["evidence"],
                             "Recheck changed files before repair")

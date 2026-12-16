@@ -74,6 +74,8 @@ class Evidence(unittest.TestCase):
 
     def test_maximum_scope_audit_manifest_is_line_addressable(self):
         import json
+        from unittest.mock import patch
+        import safe_files
         import task_review
         from review_snapshot import canonical
         from shared_turn import supply
@@ -83,9 +85,14 @@ class Evidence(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x")
         snapshot, files = evidence(self.repo, paths)
-        task_review.remember(self.repo, snapshot, files)
+        with patch.object(safe_files, "write", wraps=safe_files.write) as write:
+            task_review.remember(self.repo, snapshot, files)
+            task_review.remember(self.repo, snapshot, files)
+            write.assert_called_once()
         spec = dict(paths=paths, original=snapshot, expected=snapshot)
         manifest, sections = task_review.inputs(self.repo, spec, snapshot, files)
+        self.assertEqual(manifest["unchanged"], paths)
+        self.assertEqual(sections["before"], {})
         self.assertGreater(len(canonical(manifest)), 128 * 1024)
         supply(self.repo / "input", manifest, sections)
         raw = (self.repo / "input/manifest.json").read_bytes()
@@ -203,6 +210,22 @@ class Lease(unittest.TestCase):
                     with self.assertRaises(WorkspaceBusy):
                         parent_hook(read, True, run)
 
+    def test_native_post_and_stop_release_markers_during_an_older_service_lookup(self):
+        from shared_lease import end_parent_turn, gate, parent_hook
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            read = dict(tool_name="Read", session_id="one", tool_use_id="1", tool_input={"file_path": "a"})
+            parent_hook(read, True, run)
+            parent_hook(dict(read, tool_use_id="2"), True, run)
+            with gate(run, False), gate(run, True, name="native-reads"):
+                parent_hook(read, False, run)
+                self.assertEqual(len(list((run / "orchestration").glob("reader-*"))), 1)
+                end_parent_turn(dict(session_id="one"), run)
+                self.assertFalse(any((run / "orchestration").glob("reader-*")))
+            shell = dict(tool_name="Bash", tool_input={"command": "pwd"})
+            parent_hook(shell, True, run)
+            parent_hook(shell, False, run)
+
     def test_first_matching_foreground_shell_pair_arms_the_parent(self):
         from shared_lease import PROBE, hooks_ready, parent_hook
         for command in ("pwd", "agent-delegate policy", PROBE + "; agent-delegate policy", PROBE + " && pwd"):
@@ -246,7 +269,9 @@ class Lease(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parent_hook(edit, True, run)
             parent_hook(dict(tool_name="Bash", tool_input={"command": "agent-delegate task-status"}), True, run)
-            for command in ("agent-delegate task-wait t-1 t-2", "agent-delegate session-log '調査を依頼'"):
+            for command in ("agent-delegate task-wait t-1 t-2", "agent-delegate session-log '調査を依頼'",
+                            "agent-delegate list docs/ --recursive", "agent-delegate search '第1章' docs",
+                            "agent-delegate process cell64 --tail 50"):
                 parent_hook(dict(tool_name="Bash", tool_input={"command": command}), True, run)
             confirm = 'agent-delegate task-control t-1 confirm --message "テスト 3 件成功"'
             parent_hook(dict(tool_name="Bash", tool_input={"command": confirm}), True, run)
@@ -255,7 +280,8 @@ class Lease(unittest.TestCase):
                             "agent-delegate read-artifact $(touch a)", "agent-delegate read-artifact logs/*.log",
                             "agent-delegate session-log 'ok' >> a", "agent-delegate session-log \"$(touch a)\"",
                             "agent-delegate task-wait t-1; touch a", "echo ok >> /runs/live/session_log.md",
-                            confirm + " > a", confirm + ' "$(touch a)"',
+                            "agent-delegate list docs/ > result", "agent-delegate process foo && touch a",
+                            'agent-delegate search "$(touch a)"', confirm + " > a", confirm + ' "$(touch a)"',
                             confirm + ' "`touch a`"'):
                 with self.assertRaises(ValueError):
                     parent_hook(dict(tool_name="Bash", tool_input={"command": command}), True, run)

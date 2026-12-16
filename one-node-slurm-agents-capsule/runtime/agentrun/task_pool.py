@@ -1,14 +1,17 @@
 """Run-local scheduler. Callbacks never hold a resource while waiting for another."""
-from collections import deque
 import threading
 import time
 import unicodedata
+from collections import deque
 
 
 def overlaps(first, second):
     """Treat aliases on case-insensitive filesystems and file/directory prefixes as conflicts."""
+    if not first or not second:
+        return False
+
     def keys(paths):
-        return [unicodedata.normalize("NFC", p.casefold()) + "/" for p in paths]
+        return [unicodedata.normalize("NFC", p.casefold().rstrip("/")) + "/" for p in paths]
     a, b = keys(first), keys(second)
     return any(x.startswith(y) or y.startswith(x) for x in a for y in b)
 
@@ -20,7 +23,7 @@ def conflicts(a, b):
 
 class TaskPool:
     """Short critical sections only. Reserved resources include the entire child lifetime.
-    A waiting writer is a barrier for later readers. Each reader has a private CLI session.
+    A direct writer is a barrier. Disjoint readers and scoped editors can share a batch.
     """
 
     def __init__(self):
@@ -46,20 +49,14 @@ class TaskPool:
             current = [entry[0] for entry in self.active.values()]
             if len(current) >= limit:
                 break
-            scope = route["scope"]
-            if scope:
-                # Only the restricted text editors can share a writer lease. An
-                # earlier queued editor still reserves its place on those paths.
-                if any(not r["scope"] for r in current):
-                    break
-                if any(conflicts(route, other) for other in waiting_scopes + current):
-                    waiting_scopes.append(route)
-                    continue
-            else:
-                if waiting_scopes or any(r["access"] == "write" for r in current):
-                    break
-                if route["access"] == "write" and current:
-                    break
+            if any(r["access"] == "write" and not r["scope"] for r in current):
+                break
+            if route["access"] == "write" and not route["scope"] and (waiting_scopes or current):
+                break
+            # An earlier request still reserves its place on overlapping paths.
+            if any(conflicts(route, other) for other in waiting_scopes + current):
+                waiting_scopes.append(route)
+                continue
             stop = threading.Event()
             job = threading.Thread(target=self._work, args=(key, run, finish, stop), daemon=True, name=key)
             self.pending.remove(item)

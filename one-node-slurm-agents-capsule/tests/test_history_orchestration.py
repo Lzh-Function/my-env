@@ -63,6 +63,19 @@ class OrchestrationTests(base.Base):
         self.history_cli("export-md", str(vault))
         return [p.read_text() for p in sorted(vault.glob("*.md"))]
 
+    def test_history_keeps_the_entire_expanded_investigation_scope(self):
+        self.codex()
+        paths = [f"docs/chapter-{i:03}.tex" for i in range(256)]
+        reader = {**REVIEWER, "capability": "investigation"}
+        attempt = {"route": reader, "phase": "work", "report": {"status": "done", "summary": "調査完了"},
+                   "before": {"hashes": dict.fromkeys(paths, "PRIVATE HASH")}, "temporary_home": {"name": "PRIVATE HOME"}}
+        self.store_tasks(task(paths=paths, requested_paths=["docs"], route=reader, attempts=[attempt]))
+        result = collector.archive(self.run)
+        self.assertEqual(result["warnings"], [])
+        item, = self.metadata(result)["orchestration"]
+        self.assertEqual(item["paths"], paths)
+        self.assertNotIn("PRIVATE", json.dumps(item))
+
     def test_list_search_review_repair_and_note(self):
         self.codex()
         first = task(parallel=True, revisions=[{"reason": "RAW REPLAN"}])

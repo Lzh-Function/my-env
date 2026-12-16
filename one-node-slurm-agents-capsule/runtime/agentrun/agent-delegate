@@ -46,7 +46,7 @@ WAIT_STEP = 20  # seconds one wait request may block on the service
 # Seconds the client waits for an answer: a start snapshots the workspace, an apply merges file by file and
 # a model listing may install the CLI first.
 TIMEOUTS = {"start": 900, "apply": 900, "agents": 900, "wait": WAIT_STEP + 30, "events": WAIT_STEP + 30,
-            "task_wait": 540 + 30}
+            "task_wait": 540 + 30, "process": 300, "read_artifact": 300}
 ACTIVE = ("queued", "installing", "running")
 # Set by `agent-delegate mcp` before it execs uv: the PID of the agent CLI that started the MCP server. The
 # server itself runs in uv's ephemeral environment (its PATH and VIRTUAL_ENV), which the service and every
@@ -239,6 +239,44 @@ def ensure_service():
             time.sleep(0.1)
 
 
+PARENT_READS = ("list", "search", "process")
+
+
+def previous_service_read(action, params):
+    """A running pre-upgrade orchestrator can finish its tasks without a service restart."""
+    import parent_discovery
+    import parent_process
+    import safe_files
+    from routing import require
+    from shared_lease import gate
+
+    # Only the previous parent's explicit unsupported-action response reaches here.
+    # Never follow client path overrides into another workspace or run.
+    run, repo = Path(PATHS["runs"]), Path(PATHS["workspace"])
+    config = json.loads(safe_files.read(RUNTIME / "config.json", RUNTIME, 1024 * 1024))
+    launch = json.loads(safe_files.read(run / "launch.json", run, 1024 * 1024))
+    require(isinstance(config, dict) and config.get("orchestrator") is True and config.get("runs") == str(run)
+            and config.get("workspace") == str(repo) and isinstance(launch, dict) and launch.get("role") == "orchestrator",
+            "Cannot verify the running orchestrator")
+    response = exchange("policy", {}, 10)
+    policy = response.get("result") if isinstance(response, dict) and "error" not in response else None
+    require(isinstance(policy, dict) and "available_actions" not in policy and policy.get("policy_digest")
+            and policy.get("hooks_ready") is True and policy.get("quarantined") is False,
+            "Cannot verify the previous service. Check agent-delegate policy.")
+    if action == "process":
+        return parent_process.process(run, **params)
+    # Old readers held a shared lease and owner-read-* while running. Old
+    # scoped writers also held native-reads shared. Take it exclusively for
+    # the lookup itself, without creating reader markers an old service cannot recover.
+    root = run / "orchestration"
+    with gate(run, False) as state, gate(run, True, name="native-reads", wait=.2):
+        require(state.get("ready") is True and not state.get("active") and not state.get("quarantine")
+                and not (root / "quarantine").exists() and not any(root.glob("owner-d-*")),
+                "Workspace busy or ownership uncertain")
+        lookup = {"list": parent_discovery.list_files, "search": parent_discovery.search_files}[action]
+        return lookup(repo, **params)
+
+
 def call(action, params, timeout=None):
     """One request to the service (started first when needed); ValueError carries its error."""
     ensure_service()
@@ -247,7 +285,15 @@ def call(action, params, timeout=None):
     except (OSError, ValueError) as error:
         raise Unavailable("委任サービスとのやり取りに失敗しました: " + str(error)) from error
     if "error" in result:
+        if (action in PARENT_READS and result["error"] == "Unknown delegation action: " + action
+                and service_environment().get("AGENTRUN_ROLE") == "orchestrator"):
+            return previous_service_read(action, params)
         raise ValueError(result["error"] + (" [" + result["kind"] + "]" if result.get("kind") else ""))
+    if action == "policy" and "available_actions" not in result["result"]:
+        result["result"].update(legacy_parent_actions=PARENT_READS,
+                                upgrade="Previous service. Use agent-delegate list, search and process in the CLI. "
+                                        "Keep task paths to individual files. After all tasks and procwatch jobs "
+                                        "finish, resume just this run for the new scheduler.")
     return result["result"]
 
 
@@ -299,11 +345,23 @@ def main():
     log.add_argument("--progress", action="store_true", help="Mark a mid-turn entry")
     sub.add_parser("mcp", help="Expose the same operations over stdio MCP")
     sub.add_parser("policy", help="Show the orchestrator's current delegation policy")
+    listing = sub.add_parser("list", help="Parent only. List eligible workspace files and directories")
+    listing.add_argument("--recursive", action="store_true", help="List files below the directory")
+    search = sub.add_parser("search", help="Parent only. Find literal text in eligible UTF-8 workspace files")
+    search.add_argument("query")
+    for command in (listing, search):
+        command.add_argument("path", nargs="?", default=".", help="Relative workspace path")
+        command.add_argument("--offset", type=int, help="Continue at the returned next_offset")
+        command.add_argument("--limit", type=int, help="Maximum entries for this page")
+    process = sub.add_parser("process", help="Parent only. Inspect procwatch without acknowledging a notice")
+    process.add_argument("name")
+    process.add_argument("--tail", type=int, metavar="CHARS", help="Last 1-32768 characters (default 4096), 0 for status only")
     read = sub.add_parser("read", help="Read one relative UTF-8 workspace file while investigations run")
     read.add_argument("path")
     read.add_argument("--offset", type=int, default=0, help="Character offset from a previous next_offset")
+    read.add_argument("--sha256", help="Require unchanged contents while paging")
     artifact = sub.add_parser("read-artifact", help="Parent only. Read an exact experiment log, including ignored logs")
-    artifact.add_argument("path", help="One literal workspace-relative log path")
+    artifact.add_argument("path", help="One workspace-relative experiment log or /runs/live/processes/NAME.log")
     position = artifact.add_mutually_exclusive_group()
     position.add_argument("--offset", type=int, help="Continue at next_offset with --sha256")
     position.add_argument("--tail", type=int, metavar="CHARS", help="Read the last 1-32768 characters")
@@ -315,7 +373,8 @@ def main():
         task.add_argument("--" + field)
     task.add_argument("--parallel", action="store_true", default=None, help="Scoped text edits on disjoint files")
     task.add_argument("--optional", action="store_false", dest="required", default=None)
-    task.add_argument("--path", action="append", dest="paths")
+    task.add_argument("--path", action="append", dest="paths",
+                      help="Exact workspace file or, for a read-only task, a selected subdirectory")
     task.add_argument("--depends-on", action="append")
     status = sub.add_parser("task-status", help="List tasks, optionally by plan or ID")
     status.add_argument("task_id", nargs="?")
