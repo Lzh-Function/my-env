@@ -219,10 +219,10 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(session.delivered(), [])
         self.assertEqual(len(inbox.pending(session.live)), 1)
 
-    def assert_delivered(self, session, text="hello"):
+    def assert_delivered(self, session, text="hello", prefix="［ユーザーからの伝言 "):
         session.wait(lambda: any(text in s for s in session.submitted()), "the message was not submitted")
         submitted = [s for s in session.submitted() if text in s][0]
-        self.assertTrue(submitted.startswith("［ユーザーからの伝言 "), submitted)
+        self.assertTrue(submitted.startswith(prefix), submitted)
         self.assertEqual(submitted.split("\n", 1)[1], text)
         [message] = session.delivered()
         self.assertEqual(message["via"], "terminal")
@@ -331,6 +331,12 @@ class RelayTests(unittest.TestCase):
         started = time.monotonic()
         self.assert_delivered(session)
         self.assertGreaterEqual(time.monotonic() - started, 3.5)
+
+    def test_untouched_terminal_does_not_wait_for_a_nonexistent_keystroke(self):
+        session = self.session(env={"AGENTRUN_INBOX_QUIET": "600"})
+        inbox.put(session.live, "process", "finished with no console input")
+        self.assert_delivered(session, "finished with no console input", "［プロセス終了の通知 ")
+        self.assertEqual(len(session.submitted()), 1)
 
     def test_without_a_known_input_box_nothing_is_typed(self):
         session = self.session(agent=None)
@@ -507,6 +513,45 @@ class MirrorTests(unittest.TestCase):
 
 class MessagesTests(unittest.TestCase):
     """Keys typed while a message is being pasted wait for its Enter."""
+
+    def test_native_wake_has_priority_then_falls_back_without_overwriting_a_draft(self):
+        with tempfile.TemporaryDirectory() as temp:
+            live = Path(temp) / "live"
+            live.mkdir()
+            inbox.mark_stopped(live)
+            written = []
+            messages = relay.Messages(Path(temp), "claude", written.append)
+            messages.inbox = inbox
+            messages.mirror = type("M", (), {"input_empty": lambda self, agent: True,
+                                             "current": lambda self: True, "last_change": 0.0})()
+            messages.keys.last_key = messages.last_output = time.monotonic() - 150
+            messages.status_at = time.monotonic() - 31
+            messages.step()
+            self.assertEqual(inbox.relay_status(live), "ready")  # refreshed even with an empty inbox
+            item = inbox.put(live, "delegate", "Task done")
+            with os.fdopen(inbox.wake_lock(live, create=True), "wb") as listener:
+                fcntl.flock(listener, fcntl.LOCK_EX)
+                messages.next_check = 0
+                messages.step()
+                self.assertEqual(inbox.relay_status(live), "claude_wake")
+                self.assertFalse(written)
+            mark = live / inbox.WAKE_REQUEST
+            inbox.write_json(mark, {"at": time.time(), "ids": [item["id"]]})
+            messages.next_check = 0
+            messages.step()
+            self.assertFalse(written)
+            inbox.write_json(mark, {"at": time.time() - inbox.WAKE_GRACE - 1, "ids": [item["id"]]})
+            messages.keys.count = 3
+            messages.next_check = 0
+            messages.step()
+            self.assertFalse(written)
+            self.assertEqual(inbox.relay_status(live), "input_pending")
+            messages.keys.count = messages.next_check = 0
+            messages.step()
+            self.assertEqual(len(written), 1)
+            self.assertIn(b"Task done", written[0])
+            self.assertEqual(inbox.delivered(live)[0]["via"], "terminal")
+            self.assertEqual(inbox.receipt_ids(live)["pending"], [item["id"]])
 
     def test_partial_input_and_nonempty_or_unavailable_screens_do_not_recover(self):
         with tempfile.TemporaryDirectory() as temp:

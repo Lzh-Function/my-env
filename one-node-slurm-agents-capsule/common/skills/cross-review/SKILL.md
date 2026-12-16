@@ -16,12 +16,12 @@ To have another agent do work (edit files, run commands) rather than audit it, u
 | 1. Write a brief file | `/runs/artifacts/review-brief.md` | same |
 | 2. Pick a model | `review_models(reviewers=["codex"])` | `agent-review models --reviewers codex` |
 | 3. Start | `review_start(request_id="start-1", brief="/runs/artifacts/review-brief.md", reviewers=["codex"], models={"codex": "<id>"})` | `agent-review run --request-id start-1 --brief /runs/artifacts/review-brief.md --reviewers codex --model codex=<id>` |
-| 4. Wait | `review_events(review_id, after=cursor)` until `waiting_reply` or an end state | `agent-review wait REVIEW_ID` (blocks; run it in the background if your shell tool has a short timeout) |
+| 4. Wait | `review_events(review_id, after=cursor)` until `waiting_reply` or an end state | `agent-review wait REVIEW_ID --timeout 540` (use a longer shell timeout) |
 | 5. Answer a question | `review_reply(review_id, request_id="reply-1", answers=[{"question_id": "q1", "answer": "..."}])` | `agent-review reply REVIEW_ID --request-id reply-1 --message '{"answers":[...]}' --wait` |
 | 6. After fixing findings | `review_recheck(review_id, request_id="recheck-1", response={"responses": [...]})` | `agent-review recheck REVIEW_ID --request-id recheck-1 --response-json '{"responses":[...]}' --wait` |
 | 7. Report | provider, model, review ID, verdict, applicability, open findings | same |
 
-`agent-review wait` prints a short summary with a `next` hint; `status` and `events` print the full state.
+`agent-review wait` prints a short summary with a `next` hint; `status` and `events` print the full state. Interactive parents receive a `［相互監査の通知 …］` inbox update for an unseen question, result, failure or timeout. Show the receipt in the conversation and inspect `review_status` for that ID. Avoid timer-based status polling.
 
 ## Reviewers
 

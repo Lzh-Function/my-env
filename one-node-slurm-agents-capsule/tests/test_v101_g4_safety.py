@@ -244,7 +244,8 @@ class ManifestTests(unittest.TestCase):
         expected = {}
         for event in sorted({g["event"] for g in claude["hooks"]}):
             expected[event] = [{"matcher": g["matcher"], "hooks": [
-                dict({"type": "command", "command": "~/.claude/hooks/" + e["script"]}, **({"if": e["if"]} if e.get("if") else {}))
+                dict({"type": "command", "command": "~/.claude/hooks/" + e["script"]},
+                     **{key: e[key] for key in ("if", "asyncRewake", "timeout") if key in e})
                 for e in g["entries"]]} for g in claude["hooks"] if g["event"] == event]
         self.assertEqual(json.loads((ROOT / "agents/claude/settings.json").read_text())["hooks"], expected)
         prefix = "/home/sandbox/ai-agent-config/common/hooks/"

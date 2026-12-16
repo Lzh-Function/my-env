@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "runtime/agentrun"
 sys.path.insert(0, str(RUNTIME))
 import history_export
+import inbox
 import review
 import review_snapshot
 import sessions
@@ -290,6 +291,50 @@ class CrossReviewTests(unittest.TestCase):
         self.brief.write_text("approve")
         self.reviews = review.Reviews(self.config)
         self.addCleanup(self.reviews.close)
+
+    def test_unseen_review_question_and_result_notify_only_the_interactive_parent(self):
+        live = self.run / "live"
+        live.mkdir()
+        self.assertFalse(self.reviews.interactive)
+        (self.run / "prompt.txt").write_text(inbox.INTERACTIVE_PROMPT)
+        self.reviews.close()
+        self.reviews = review.Reviews(self.config)
+        self.addCleanup(self.reviews.close)
+        self.assertTrue(self.reviews.interactive)
+        ident = self.start()
+
+        def unseen(status):
+            with self.reviews.changed:
+                self.assertTrue(self.reviews.changed.wait_for(
+                    lambda: self.reviews.rounds[ident]["status"] == status, timeout=30))
+                self.assertIn(ident, self.reviews.notices)
+                self.reviews.notices[ident] = time.monotonic() - 1
+            self.reviews.tick()
+            self.reviews.tick()
+            notice, = inbox.take(live, "hook-stop")
+            self.assertEqual((notice["kind"], notice["review_id"], notice["outcome"]), ("review", ident, status))
+            self.assertIn("agent-review status " + ident, notice["text"])
+            self.assertNotIn("q1", notice["text"])
+            self.assertNotIn("subject-wise", notice["text"])
+
+        unseen("waiting_reply")
+        self.answer(ident)
+        self.reviews.tick()
+        unseen("success")
+
+    def test_read_review_does_not_notify_again(self):
+        self.reviews.interactive = True
+        ident = self.start()
+        self.wait(ident)
+        self.assertNotIn(ident, self.reviews.notices)
+        self.answer(ident)
+        self.reviews.tick()
+        with self.reviews.changed:
+            self.assertTrue(self.reviews.changed.wait_for(
+                lambda: self.reviews.rounds[ident]["status"] in review.TERMINAL, timeout=30))
+            self.assertIn(ident, self.reviews.notices)
+        self.reviews.call("events", {"review_id": ident})
+        self.assertNotIn(ident, self.reviews.notices)
 
     def test_models_lists_current_cli_catalog_without_account_data(self):
         listing = self.reviews.call("models", {})["reviewers"]

@@ -158,6 +158,16 @@ class Configured(Team):
 
 
 class Tasks(Configured):
+    def test_stale_or_blocked_relays_do_not_recommend_ending_the_turn(self):
+        import inbox
+        for primary in ("codex", "antigravity"):
+            with patch.dict(self.s.config, worker_agent=primary), patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"):
+                for age, reason in ((0, "turn_pending"), (0, "ready"), (91, "ready"), (1, "screen_unavailable"),
+                                    (1, "input_pending"), (1, "disabled"), (0, "invalid")):
+                    inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"at": time.time() - age, "reason": reason})
+                    self.assertEqual(self.s.coordinator.wait_action(),
+                                     "await_notice" if not age and reason != "invalid" else "task_wait")
+
     def test_session_log_hook_while_children_hold_workspace(self):
         from shared_lease import child_lease
         hooks = ROOT / "common/hooks"
@@ -200,12 +210,22 @@ class Tasks(Configured):
         self.assertFalse(self.s.coordinator.pool.quarantine)
 
     def test_notification_and_wait_for_any_task_without_polling(self):
-        import inbox
+        import fcntl
         from concurrent.futures import ThreadPoolExecutor
+
+        import inbox
         inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"reason": "turn_pending", "at": time.time()})
         with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"):
-            first = self.submit("writer", capability="documentation", language="ja", task="mode=write-hang")
-            self.assertEqual(first["next_action"], "await_notice")
+            self.assertEqual(self.s.coordinator.wait_action(), "task_wait")  # no native Claude listener
+            self.assertIsNone(self.s.call("policy", {})["idle_delivery"])
+            with os.fdopen(inbox.wake_lock(self.s.live, create=True), "wb") as listener:
+                fcntl.flock(listener, fcntl.LOCK_EX)
+                self.assertEqual(self.s.call("policy", {})["idle_delivery"], "claude_hook")
+                first = self.submit("writer", capability="documentation", language="ja", task="mode=write-hang")
+                self.assertEqual(first["next_action"], "await_notice")
+                with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="0"):
+                    self.assertEqual(self.s.coordinator.wait_action(), "task_wait")
+            self.assertEqual(self.s.coordinator.wait_action(), "task_wait")
         inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"reason": "disabled", "at": time.time()})
         second = self.submit("queued")
         self.assertEqual(second["next_action"], "task_wait")
@@ -218,6 +238,8 @@ class Tasks(Configured):
             answer = waiting.result(timeout=5)
         self.assertFalse(answer["timed_out"])
         self.assertEqual(answer["tasks"][1]["status"], "cancelled")
+        self.assertTrue(any(m.get("delegation") == ids[1] and m.get("outcome") == "cancelled"
+                            for m in map(inbox.read, inbox.pending(self.s.live))))
         self.assertFalse(self.s.call("task_wait", params)["timed_out"])
         self.assertTrue(self.s.call("task_wait", dict(task_ids=ids[:1], timeout=1))["timed_out"])
         self.control(ids[0], "cancel")
@@ -680,6 +702,118 @@ class Tasks(Configured):
 
 
 class Recovery(Configured):
+    def check_now(self):
+        with self.s.coordinator.pool.lock:
+            self.s.coordinator.notices.next_check = 0
+            self.s.coordinator.check_notices()
+
+    def test_second_review_claimed_without_reading_the_result_is_reminded_once(self):
+        import inbox
+        key = self.submit("code", capability="implementation", task="mode=write finding long-review")["task_id"]
+        self.assertEqual(self.wait(key)["status"], "changes_requested")
+        inbox.take(self.s.live, "hook-stop")
+        self.control(key, "repair", "fixed mode=write")
+        current = self.s.call("task_status", {"task_id": key, "wait_seconds": 20})
+        self.assertEqual(current["status"], "verified")
+        self.assertEqual(current["notice_state"], "posted")
+        [lost] = inbox.take(self.s.live, "hook-prompt")
+        self.assertFalse(inbox.pending(self.s.live))
+        self.assertIn("第2回", inbox.receipt(lost))
+        # A summary and a page of the previous round do not acknowledge the new report.
+        self.s.call("task_result", {"task_id": key, "report_attempt": 2})
+        self.check_now()
+        self.assertFalse(self.notices())
+        with patch("task_notice.RESULT_GRACE", 0):
+            self.check_now()
+            [reminder] = inbox.take(self.s.live, "hook-stop")
+            self.assertEqual(reminder["delegation"], key)
+            self.assertIn("第2回", inbox.receipt(reminder))
+            self.assertIn("結果未取得", inbox.receipt(reminder))
+            self.assertNotIn("README.md", str(reminder))
+            self.check_now()
+            self.s.close()
+            self.s = self.service(orchestrator=True, routing=str(self.path))
+            self.check_now()
+        self.assertFalse(self.notices())
+        self.assertEqual(self.s.call("task_status", {"task_id": key})["notice_state"], "reminded")
+        result = self.s.call("task_result", {"task_id": key})
+        self.assertEqual(result["notice_state"], "retrieved")
+        self.assertEqual(len(result["attempts"]), 4)
+        self.assertEqual(result["status"], "verified")  # no automatic confirmation
+
+    def test_full_inbox_retries_then_waits_for_delivery_and_stops_after_retrieval(self):
+        import inbox
+        for _ in range(inbox.PENDING_LIMIT):
+            inbox.put(self.s.live, "user", "busy")
+        key = self.submit("busy")["task_id"]
+        current = self.s.call("task_status", {"task_id": key, "wait_seconds": 20})
+        self.assertTrue(current["notice_failed"])
+        self.assertEqual(current["notice_state"], "retrying")
+        self.assertEqual(len(inbox.take(self.s.live, "hook-stop")), inbox.PENDING_LIMIT)
+        self.check_now()
+        with patch("task_notice.RESULT_GRACE", 0):
+            self.check_now()
+            [first] = inbox.take(self.s.live, "hook-prompt")
+            self.assertEqual(first["delegation"], key)
+            self.assertFalse(first["result_reminder"])
+            self.s.call("task_result", {"task_id": key})
+            self.check_now()
+            self.s.close()
+            self.s = self.service(orchestrator=True, routing=str(self.path))
+            self.check_now()
+        self.assertFalse(inbox.pending(self.s.live))
+        current = self.s.call("task_status", {"task_id": key})
+        self.assertEqual(current["notice_state"], "retrieved")
+        self.assertNotIn("notice_failed", current)
+
+    def test_missing_inbox_file_recovers_without_a_status_call(self):
+        import inbox
+        with patch("task_notice.CHECK_INTERVAL", 0):
+            key = self.submit("missing")["task_id"]
+            self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+            [path] = inbox.pending(self.s.live)
+            path.unlink()
+            deadline = time.monotonic() + 8
+            while not inbox.pending(self.s.live) and time.monotonic() < deadline:
+                time.sleep(.05)
+            [reminder] = self.notices()
+            self.assertEqual(reminder["delegation"], key)
+            self.assertTrue(reminder["result_reminder"])
+        self.assertEqual(len(self.s.call("task_result", {"task_id": key})["attempts"]), 1)
+
+    def test_interrupted_handoff_recovers_and_reading_a_current_report_counts(self):
+        import inbox
+        key = self.submit("interrupted")["task_id"]
+        self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+        [pending] = inbox.pending(self.s.live)
+        done = pending.parent / "delivered"
+        done.mkdir(exist_ok=True)
+        pending.rename(done / pending.name)  # simulate a hook dying before it stamped or emitted the message
+        with patch("task_notice.RESULT_GRACE", 0):
+            self.check_now()
+        [recovered] = self.notices()
+        self.assertTrue(recovered["result_reminder"])
+        self.s.call("task_result", {"task_id": key, "report_attempt": 1})
+        self.assertEqual(self.s.call("task_status", {"task_id": key})["notice_state"], "retrieved")
+
+    def test_resume_recovers_only_unretrieved_results_even_with_a_new_run_directory(self):
+        import inbox
+        key = self.submit("old")["task_id"]
+        read = self.submit("read")["task_id"]
+        self.wait(read)
+        self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+        inbox.take(self.s.live, "hook-stop")
+        self.s.close()
+        fresh = self.root / "r2"
+        (fresh / "live").mkdir(parents=True)
+        (fresh / "session.json").write_text(json.dumps({"agent": self.worker_agent, "run_id": "r2"}))
+        self.s = self.service(orchestrator=True, routing=str(self.path), runs=str(fresh))
+        self.check_now()
+        [reminder] = inbox.take(self.s.live, "hook-prompt")
+        self.assertEqual(reminder["delegation"], key)
+        self.assertTrue(reminder["result_reminder"])
+        self.assertEqual(self.s.call("task_status", {"task_id": read})["notice_state"], "retrieved")
+
     def test_large_artifact_list_requires_scope_for_every_path(self):
         extras = [f"extra-{i:02d}" for i in range(8)]
         self.report_as(f"result.update(summary='文'*50000, artifacts={extras!r})")

@@ -49,6 +49,7 @@ def start(name: str, command: list[str], log: str | None) -> int:
     record = launch(name, command, log)
     if record.get("error"):
         out(f"{name} を起動できませんでした: {record['error']}")
+        mark_seen(record, status(record))
         return 1
     out(f"開始しました: {name}（pid {record['pid']}）")
     out(f"ログ: {record['log']}")
@@ -112,6 +113,7 @@ def run(name: str | None, command: list[str], log: str | None, detach_after: flo
     record = launch(name, command, log)
     if record.get("error"):
         out(f"起動できませんでした: {record['error']}")
+        mark_seen(record, status(record))
         return 127
     deadline = time.time() + detach_after
     position = 0
@@ -193,7 +195,8 @@ def supervise(name: str) -> int:
                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as error:
             log.write(f"procwatch: 起動できませんでした: {error}\n".encode())
-            store.update(name, exit_code=127, error=str(error), ended_at=store.now_text(), ended_epoch=time.time())
+            ended = store.update(name, exit_code=127, error=str(error), ended_at=store.now_text(), ended_epoch=time.time())
+            notify(ended)
             return 0
         store.update(name, pid=child.pid, pgid=child.pid, pid_ticks=store.start_ticks(child.pid))
         while True:
@@ -203,27 +206,29 @@ def supervise(name: str) -> int:
             except InterruptedError:
                 continue
     ended = {"ended_at": store.now_text(), "ended_epoch": time.time()}
-    store.update(name, **({"signal": -code} if code < 0 else {"exit_code": code}), **ended)
-    notify(name)
+    notify(store.update(name, **({"signal": -code} if code < 0 else {"exit_code": code}), **ended))
     return 0
 
 
 NOTIFY_GRACE = 3.0  # `procwatch run` marks a result seen within half a second, `procwatch wait` within two
 
 
-def notify(name: str) -> None:
+def notify(ended: dict) -> None:
     """Tell the agent's session that a process ended (PROCWATCH_NOTIFY_INBOX: an agentrun run's inbox).
 
     Skipped when the agent already saw the result (`run` in the foreground, `wait`, `status`). The
     message is one JSON file, written as agentrun's runtime/agentrun/inbox.py expects; agentrun hands
-    it to the agent at its next tool call or stop, or types it in once the idle session is quiet.
+    it to the agent through a hook or the idle session's relay.
     """
     box = os.environ.get("PROCWATCH_NOTIFY_INBOX")
     if not box:
         return
     time.sleep(NOTIFY_GRACE)
+    name = ended["name"]
     record = store.read(name)
-    if not record or record.get("seen"):
+    if (not record or record.get("seen") or record.get("started_epoch") != ended.get("started_epoch")
+            or record.get("ended_epoch") != ended.get("ended_epoch")):
+        # Reusing the name during the grace period must not announce the new job as finished.
         return
     if record.get("error"):
         how = f"起動できませんでした（{record['error']}）"
@@ -240,6 +245,7 @@ def notify(name: str) -> None:
         now = time.time()
         ident = time.strftime("%Y%m%dT%H%M%S", time.localtime(now)) + f"{int(now % 1 * 1e6):06d}-" + os.urandom(3).hex()
         message = {"id": ident, "kind": "process", "text": text, "created_at": now, "from": "procwatch", "process": name}
+        message.update({key: record[key] for key in ("exit_code", "signal", "ended_epoch") if key in record})
         temporary = directory / f".tmp-{os.getpid()}-{ident}.json"
         temporary.write_text(json.dumps(message, ensure_ascii=False), encoding="utf-8")
         temporary.replace(directory / f"{ident}.json")

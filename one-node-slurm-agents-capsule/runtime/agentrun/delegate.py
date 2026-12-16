@@ -1175,7 +1175,9 @@ class Delegations:
         result["review_id"] = (reviews[-1]["review_id"] if reviews and state.get("reviewed_patch")
                                == state.get("patch_sha256") else None)
         result["review_error"] = state.get("review_error")
-        result["next"] = self.next_step(state, self.interactive)
+        can_yield = self.interactive and state["status"] in ACTIVE and bool(
+            inbox.idle_delivery(self.live, self.config["worker_agent"]))
+        result["next"] = self.next_step(state, can_yield)
         if verbose:
             result["progress"] = self.progress(state)
         return result
@@ -2580,7 +2582,7 @@ class Delegations:
         if not self.interactive:
             return
         try:
-            message = inbox.put(self.live, "delegate", text, delegation=state["id"])
+            message = inbox.put(self.live, "delegate", text, delegation=state["id"], outcome=state["status"])
         except (inbox.InboxError, OSError) as error:
             log("cannot put the notice for " + state["id"] + " in the inbox: " + str(error))
             return
@@ -2817,12 +2819,17 @@ class Delegations:
         return None
 
     def watch_cancel_requests(self):
-        """The service's thread for cancel_requests, every timings["cancel_check"] seconds until close()."""
+        """Run host cancellation checks and bounded notification recovery until close()."""
         while not self.stopping.wait(self.timings["cancel_check"]):
             try:
                 self.cancel_requests()
             except Exception as error:  # noqa: BLE001 -- one bad check must not end the watching
                 log("cannot check the host's cancel requests: " + type(error).__name__ + ": " + str(error))
+            if self.coordinator:
+                try:
+                    self.coordinator.check_notices()
+                except Exception as error:  # noqa: BLE001 -- keep cancellation independent of notices
+                    log("cannot check task notices: " + type(error).__name__ + ": " + str(error))
 
     def stop_strays(self, states):
         """Stop the processes the delegations of states left running, wherever they are

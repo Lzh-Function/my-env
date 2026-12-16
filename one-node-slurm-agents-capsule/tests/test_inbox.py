@@ -489,6 +489,21 @@ class SendCommandTests(unittest.TestCase):
         self.assertIn("ユーザーからの伝言", status.stdout)
         self.assertEqual(self.send("--status").returncode, 0)
 
+    def test_status_shows_the_same_round_and_receipt_as_the_parent(self):
+        live = self.runs["beta/r3"] / "live"
+        item = inbox.put(live, "delegate", "private", delegation="t-" + "5" * 20,
+                         phase="review", outcome="verified", review_round=2, result_reminder=True)
+        inbox.write_json(live / inbox.WAKE_REQUEST, {"at": item["created_at"], "ids": [item["id"]]})
+        inbox.track_receipts(live, inbox.take(live, "hook-prompt"))
+        status = self.send("--status", "beta/r3")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("verified（第2回）（結果未取得）", status.stdout)
+        self.assertIn("自動復帰要求あり", status.stdout)
+        self.assertNotIn("親の返答に通知行あり", status.stdout)
+        self.assertNotIn("private", status.stdout)
+        inbox.check_receipts(live, inbox.receipt(item))
+        self.assertIn("親の返答に通知行あり", self.send("--status", "beta/r3").stdout)
+
     def test_wait_prints_the_reply(self):
         import sessions
         from datetime import datetime, timezone

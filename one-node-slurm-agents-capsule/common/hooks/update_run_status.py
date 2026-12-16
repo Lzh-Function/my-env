@@ -70,10 +70,11 @@ def main() -> int:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import session_log
 
-        reason = session_log.midturn(payload)
+        receipts = []
+        reason = session_log.midturn(payload, receipts)
         if reason:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": reason}},
-                             ensure_ascii=False))
+            session_log.emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": reason}},
+                             receipts)
     return 0
 
 

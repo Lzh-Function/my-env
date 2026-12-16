@@ -1746,7 +1746,9 @@ hooks_manifest_shape() {
       ) and (
         .matcher | type == "string"
       ) and (
-        .entries | type == "array" and all(.[]; (.script | type == "string"))
+        .entries | type == "array" and all(.[]; (.script | type == "string") and
+          (if .script == "claude_wake.py" then .asyncRewake == true and .timeout == 604800
+           else (has("asyncRewake") or has("timeout")) | not end))
       ))) and
       ((.ignored // []) | type == "array" and all(.[]; type == "string"))
     ' ;;
@@ -1893,6 +1895,7 @@ render_claude_settings_hooks() {
             hooks: [
               .entries[] |
               {"type": "command", "command": ("~/.claude/hooks/" + .script)} +
+              (if .asyncRewake then {asyncRewake: true, timeout: .timeout} else {} end) +
               if .if then {"if": .if} else {} end
             ]
           }

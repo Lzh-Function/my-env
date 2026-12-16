@@ -19,11 +19,13 @@ one ended, carries a note saying so (render(..., delegated=True), delegation_nea
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 import unicodedata
@@ -31,20 +33,22 @@ from datetime import datetime
 from pathlib import Path
 
 import safe_files
-from obsidian_note import zone  # imported here, not when used: the hooks take this folder off sys.path again
+from obsidian_note import zone
 
 TEXT_LIMIT = 4000
 # A group chat turn carries what the other models said; a delegation notice lists changed files.
 TEXT_LIMITS = {"group": 16000, "delegate": 8000}
 PENDING_LIMIT = 20
 MESSAGE_BYTES = 256 * 1024  # a message file larger than this is not read
-KINDS = ("overseer", "user", "process", "group", "delegate")
+BACKGROUND = ("process", "delegate", "review")
+KINDS = ("overseer", "user", "process", "group", "delegate", "review")
 HEADINGS = {
     "overseer": "監督セッション経由のユーザーの依頼",
     "user": "ユーザーからの伝言",
     "process": "プロセス終了の通知",
     "group": "グループチャット",
     "delegate": "委任した作業の終了の通知",  # written by agent-delegate's service from its own fields only
+    "review": "相互監査の通知",
 }
 # Delivered messages start with one of these; history counts them as not typed by the user.
 PREFIXES = tuple("［" + heading for heading in HEADINGS.values())
@@ -176,8 +180,7 @@ def interactive(run: Path) -> bool:
 
 
 def stamp_ok(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) \
-        and 0 <= value < 1e11
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1e11
 
 
 def checked(value) -> dict | None:
@@ -190,7 +193,7 @@ def checked(value) -> dict | None:
     if not text or len(text) > TEXT_LIMITS.get(value["kind"], TEXT_LIMIT):
         return None
     value = dict(value, text=text)
-    for name in ("created_at", "delivered_at"):
+    for name in ("created_at", "delivered_at", "wake_requested_at"):
         if name in value and not stamp_ok(value[name]):
             del value[name]
     for name in ("id", "via", "from"):
@@ -206,7 +209,7 @@ def read(path: Path) -> dict | None:
         if len(raw) > MESSAGE_BYTES:
             return None
         value = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, RecursionError):
         return None
     return checked(value)
 
@@ -227,12 +230,14 @@ def set_aside(path: Path, box: Path) -> None:
         pass
 
 
-def take(live: Path, via: str) -> list[dict]:
+def take(live: Path, via: str, *, background_only=False) -> list[dict]:
     """Claim every undelivered message, oldest first; each is moved to delivered/ by this caller only."""
     box = folder(live)
     done = box / "delivered"
     taken = []
     for path in pending(live):
+        if background_only and (read(path) or {}).get("kind") not in BACKGROUND:
+            continue
         if not safe_dir(done):
             break
         try:
@@ -249,6 +254,11 @@ def take(live: Path, via: str) -> list[dict]:
             set_aside(target, box)
             continue
         message.update(delivered_at=time.time(), via=via, arrived_at=arrived)  # overwrites any key it had
+        message.pop("wake_requested_at", None)
+        if message["kind"] in BACKGROUND:
+            requested = wake_requested(live, (path,))
+            if requested:
+                message["wake_requested_at"] = requested
         try:
             write_json(target, message)
         except OSError:
@@ -259,6 +269,54 @@ def take(live: Path, via: str) -> list[dict]:
 
 def stamp(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, zone()).strftime("%Y-%m-%d %H:%M")
+
+
+def receipt(message: dict) -> str:
+    """One public line. No free text, titles, paths, reviewer answers or tool output from the writable inbox."""
+    kind = message.get("kind")
+    if kind not in BACKGROUND:
+        return ""
+    when = datetime.fromtimestamp(message["created_at"], zone()).strftime("%H:%M:%S") if "created_at" in message else "?"
+    status = message.get("outcome")
+    phase = message.get("phase")
+    if kind == "delegate" and status is None:
+        # Already-running coordinators put phase/status only in a fixed prefix. Never echo arbitrary text.
+        match = re.match(r"^Task (t-[0-9a-f]{20}) (work|review) ([a-z_]{1,24})\b", message.get("text", ""))
+        if match and match[1] == message.get("delegation"):
+            phase, status = match[2], match[3]
+    if status not in ("done", "success", "verified", "needs_input", "waiting_reply", "changes_requested",
+                      "failed", "unknown", "timeout", "cancelled", "stale", "blocked", "needs_scope",
+                      "dependency_failed", "interrupted", "guards_inactive", "startup_hang", "running"):
+        status = "更新"
+    if kind == "process":
+        label, name = "プロセス", message.get("process")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            name = ""
+        for field, prefix in (("exit_code", "exit"), ("signal", "signal")):
+            value = message.get(field)
+            if type(value) is int and 0 <= value <= 255:
+                status = f"{prefix} {value}"
+                break
+        else:
+            status = "終了"
+    elif kind == "review":
+        label, name = "相互監査", message.get("review_id")
+        if not isinstance(name, str) or not re.fullmatch(r"review-[0-9a-f]{32}", name):
+            name = ""
+    else:
+        label, name = "委任", message.get("delegation")
+        if not isinstance(name, str) or not (DELEGATION_ID.fullmatch(name) or re.fullmatch(r"t-[0-9a-f]{20}", name)):
+            name = ""
+        if phase == "review" or message.get("capability") == "code_review":
+            label = "委任監査"
+            number = message.get("review_round")
+            if type(number) is int and 1 < number <= 99:
+                status += f"（第{number}回）"
+        elif message.get("capability") == "investigation":
+            label = "委任調査"
+        if message.get("result_reminder") is True:
+            status += "（結果未取得）"
+    return f"［{label}通知 {when}］{name} {status}"
 
 
 def quote_headings(text: str) -> str:
@@ -414,7 +472,121 @@ def moment(value) -> float:
     return value if math.isfinite(value) and 0 < value < 1e10 else 0.0
 
 
+WAKE_LOCK = ".claude_wake.lock"
+WAKE_REQUEST = ".claude_wake.json"
+WAKE_GRACE = 30
+RECEIPTS = ".claude_receipts.json"
+
+
+def receipt_ids(live: Path) -> dict:
+    """Only inbox IDs, never the response or the notification body. Expire unfinished reminders."""
+    mark = read_mark(live, RECEIPTS)
+    if not isinstance(mark, dict):
+        mark = {}
+    result = {}
+    for key in ("pending", "reminded", "seen"):
+        ids = mark.get(key)
+        if not isinstance(ids, list) or (key != "seen" and not 0 <= time.time() - moment(mark.get("at")) < 3600):
+            ids = []
+        result[key] = [s for s in ids if isinstance(s, str) and IDENT.fullmatch(s)]
+    return result
+
+
+def save_receipts(live: Path, groups: dict) -> bool:
+    mark = {key: ids[-PENDING_LIMIT:] for key, ids in groups.items()}
+    try:
+        write_json(live / RECEIPTS, {**mark, "at": time.time()})
+    except OSError:
+        return False
+    return True
+
+
+def track_receipts(live: Path, messages: list[dict]) -> None:
+    ids = [m["id"] for m in messages if m["kind"] in BACKGROUND and IDENT.fullmatch(m.get("id", ""))]
+    if ids:
+        groups = receipt_ids(live)
+        groups["pending"].extend(ids)
+        save_receipts(live, groups)
+
+
+def check_receipts(live: Path, last: str) -> list[str]:
+    """Confirm exact matches at Stop. Ask for each missing line once, then only check the next reply."""
+    groups = receipt_ids(live)
+    if not groups["pending"] and not groups["reminded"]:
+        return []
+    missing = []
+    lines = []
+    for ident in groups["pending"] + groups["reminded"]:
+        item = state(live, ident)
+        if not item or "delivered_at" not in item:
+            continue
+        line = receipt(item)
+        if line and line in last:
+            groups["seen"].append(ident)
+        elif line and ident in groups["pending"]:
+            missing.append(ident)
+            lines.append(line)
+    groups.update(pending=[], reminded=missing)
+    return lines if save_receipts(live, groups) else []  # do not block repeatedly on a failed write
+
+
+def wake_lock(live: Path, create=False) -> int:
+    """A run-local lock, held only by a live Claude async hook. A stale file never means 'listening'."""
+    flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
+    if live.is_symlink():
+        raise OSError("Unsafe live directory")
+    fd = os.open(live / WAKE_LOCK, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise OSError("Unsafe idle watcher lock")
+    return fd
+
+
+def wake_armed(live: Path) -> bool:
+    try:
+        fd = wake_lock(live)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return False
+
+
+def wake_requested(live: Path, paths) -> float:
+    """The wake request covered a pending message. Only the receiving hook/relay can mark it delivered."""
+    mark = read_mark(live, WAKE_REQUEST)
+    if (isinstance(mark, dict) and isinstance(mark.get("ids"), list)
+            and any(p.stem in mark["ids"] for p in paths)):
+        return moment(mark.get("at"))
+    return 0.0
+
+
+def waking(live: Path, paths) -> bool:
+    """Give Claude first refusal, then let the ordinary guarded terminal relay try."""
+    requested = wake_requested(live, paths)
+    if requested:
+        return 0 <= time.time() - requested < WAKE_GRACE
+    if not wake_armed(live):
+        return False
+    for p in paths:
+        if not IDENT.fullmatch(p.stem) or (read(p) or {}).get("kind") not in BACKGROUND:
+            continue
+        try:
+            # Even a stuck lock holder cannot disable the fallback indefinitely.
+            if time.time() - p.lstat().st_ctime < WAKE_GRACE:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 RELAY_STATUS = ".terminal_relay_status.json"
+RELAY_FRESH = 90
 RELAY_REASONS = {
     "ready": "the terminal relay is ready to deliver",
     "keyboard_active": "waiting for the keyboard quiet period",
@@ -422,19 +594,33 @@ RELAY_REASONS = {
     "turn_pending": "waiting for the turn to finish or the idle timeout",
     "output_active": "waiting for visible screen changes to stop",
     "input_pending": "the input box is nonempty or cannot be confirmed empty",
+    "claude_wake": "waiting for Claude Code to pick up a background notification",
     "disabled": "terminal delivery is disabled; waiting for a tool or stop hook",
 }
 
 
-def relay_waiting_reason(live: Path, since: float) -> str:
-    """A recent relay check made after this message was sent, or no known reason."""
+def relay_status(live: Path, since: float = 0) -> str:
     value = read_mark(live, RELAY_STATUS)
     if not isinstance(value, dict):
         return ""
     at, reason = moment(value.get("at")), value.get("reason")
-    if not at or not since <= at <= time.time() or time.time() - at > 90 or not isinstance(reason, str):
+    if not at or not since <= at <= time.time() or time.time() - at > RELAY_FRESH or not isinstance(reason, str):
         return ""
-    return RELAY_REASONS.get(reason, "")
+    return reason if reason in RELAY_REASONS else ""
+
+
+def relay_waiting_reason(live: Path, since: float) -> str:
+    """A recent relay check made after this message was sent, or no known reason."""
+    return RELAY_REASONS.get(relay_status(live, since), "")
+
+
+def idle_delivery(live: Path, agent: str) -> str | None:
+    """Can a parent safely yield its turn? A Remote Control user may never touch the PTY."""
+    if os.environ.get("AGENTRUN_TERMINAL_RELAY") == "0" or len(pending(live)) >= PENDING_LIMIT:
+        return None
+    if agent == "claude":
+        return "claude_hook" if wake_armed(live) else None
+    return "terminal" if relay_status(live) in ("ready", "turn_pending") else None
 
 
 def mark_failed(live: Path, error: str) -> None:
@@ -531,17 +717,26 @@ def choose(found: list[tuple[str, Path]], names: list[str], everything: bool, pr
     return chosen
 
 
-def describe(message: dict) -> str:
+def describe(message: dict, confirmed=()) -> str:
     """One line for the person's terminal (the file came from a folder the agent can write: checked again)."""
     message = checked(message)
     if message is None:
         return "  ?  （読めない伝言）"
     when = stamp(message["created_at"]) if "created_at" in message else "?"
     if "delivered_at" in message:
-        how = {"terminal": "入力欄", "hook-stop": "返答の終わり", "hook-midturn": "作業中"}.get(message.get("via"), "?")
+        how = {"terminal": "入力欄", "hook-stop": "返答の終わり", "hook-midturn": "作業中",
+               "hook-prompt": "プロンプト受信時"}.get(message.get("via"), "?")
         state = f"届いた {stamp(message['delivered_at'])}（{how}）"
+        if "created_at" in message:
+            state += f"  配達まで {max(0, message['delivered_at'] - message['created_at']):.1f} 秒"
+        if message.get("wake_requested_at"):
+            state += "  Claude 自動復帰要求あり"
+        if message.get("id") in confirmed:
+            state += "  親の返答に通知行あり"
     else:
         state = "待機中"
+    if message["kind"] in BACKGROUND and any(k in message for k in ("outcome", "exit_code", "signal")):
+        return f"  {when}  {receipt(message)}  {state}"
     first = message["text"].splitlines()[0].replace("\t", " ") if message["text"] else ""
     return f"  {when}  {HEADINGS[message['kind']]}  {state}  {first[:60]}"
 
@@ -577,8 +772,11 @@ def send_command(argv: list[str]) -> int:
                 messages = sorted(delivered(run / "live") + [m for m in map(read, pending(run / "live")) if m],
                                   key=lambda m: m.get("created_at", 0))
                 print(label)
-                for message in messages[-10:] or []:
-                    print(describe(message))
+                if any("delivered_at" not in m for m in messages):
+                    print("  配達待ちの状態: " + (relay_status(run / "live") or "最近の端末記録なし"))
+                confirmed = receipt_ids(run / "live")["seen"]
+                for message in messages[-10:]:
+                    print(describe(message, confirmed))
                 if not messages:
                     print("  （伝言なし）")
             if not chosen:

@@ -91,6 +91,15 @@
             "command": "~/.claude/hooks/record_file_changes.py"
           }
         ]
+      },
+      {
+        "matcher": "mcp__delegate__.*|mcp__cross-review__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session_log.py"
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [
@@ -150,6 +159,19 @@
         ]
       }
     ],
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/claude_wake.py",
+            "asyncRewake": true,
+            "timeout": 604800
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "matcher": "",
@@ -161,6 +183,12 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/session_log.py"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/claude_wake.py",
+            "asyncRewake": true,
+            "timeout": 604800
           }
         ]
       }
@@ -172,6 +200,23 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/session_log.py"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/session_log.py"
+          },
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/claude_wake.py",
+            "asyncRewake": true,
+            "timeout": 604800
           }
         ]
       }

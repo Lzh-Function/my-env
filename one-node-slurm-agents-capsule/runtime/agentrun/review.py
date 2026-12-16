@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
+import inbox
 import safe_files
 from agent_cli import (DEFAULT_REVIEWER, EFFORT_NAME, IDENT, MODEL_NAME, PROVIDERS, ProviderError, Reviewer,
                        cleanup_recorded_processes)
@@ -55,6 +56,7 @@ from review_schema import (  # noqa: F401 -- re-exported
 )
 
 TERMINAL = {"success", "failed", "cancelled", "timeout"}
+NOTICE_GRACE = 3.0  # Let a pending agent-review wait or review_events receive the update directly.
 # Delegations (delegate.py) in RUN/delegations/<id>/state.json: those still at work in /workspace itself make a
 # review's snapshot catch their changes half-made (see in_place_delegations).
 DELEGATION_ID = re.compile(r"d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
@@ -162,6 +164,8 @@ class Reviews:
             Path(config["repo"]).resolve(),
         )
         self.root = self.run / "reviews"
+        self.interactive = inbox.interactive(self.run) and not (self.run / "overseer.json").exists()
+        self.notices = {}
         self.root.mkdir(parents=True, exist_ok=True)
         cleanup_recorded_processes(self.root)
         self.lock = threading.RLock()
@@ -360,6 +364,11 @@ class Reviews:
             mark = "`" * width
             stream.write(f"{mark}json\n{body}\n{mark}\n")
         self.persist(state)
+        if self.interactive:
+            ident = state["review_id"]
+            self.notices.pop(ident, None)
+            if kind in ("question", "review_result", "failed", "timeout"):
+                self.notices[ident] = time.monotonic() + NOTICE_GRACE
         return value
 
     def call(self, action, params):
@@ -395,7 +404,9 @@ class Reviews:
             if action in ("status", "events"):
                 state = self.get(params["review_id"])
                 if action == "status":
-                    return self.public(state)
+                    result = self.public(state)
+                    self.notices.pop(state["review_id"], None)
+                    return result
                 cursor = int(params.get("after", 0))
                 deadline = time.monotonic() + min(
                     20, max(0, float(params.get("wait_seconds", 0)))
@@ -409,10 +420,12 @@ class Reviews:
                     self.changed.wait(remaining)
                 self.local.inputs = {}  # files may have changed during the wait
                 records = read_events(self.round_dir(state) / "events.jsonl")
-                return dict(
+                result = dict(
                     self.public(state),
                     events=[r for r in records if r["sequence"] > cursor],
                 )
+                self.notices.pop(state["review_id"], None)
+                return result
             if action not in ("run", "reply", "recheck", "retry", "cancel", "extend"):
                 raise ValueError("Unknown review operation")
             if action == "reply":
@@ -823,6 +836,19 @@ class Reviews:
 
     def tick(self):
         with self.lock:
+            for ident, due in list(self.notices.items()):
+                if time.monotonic() < due or self.closed:
+                    continue
+                status = self.rounds[ident]["status"]
+                # Only service-generated fields. The reviewer message stays in the review.
+                try:
+                    inbox.put(self.run / "live", "review",
+                              f"Review {ident} {status}. Check agent-review status {ident}.",
+                              review_id=ident, outcome=status)
+                except (inbox.InboxError, OSError):
+                    self.notices[ident] = time.monotonic() + 10  # e.g. a full inbox
+                else:
+                    self.notices.pop(ident)
             for state in self.rounds.values():
                 if (
                     state["status"] == "prepared"

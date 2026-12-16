@@ -154,6 +154,8 @@ class ProcwatchTest(unittest.TestCase):
         self.cli("start", "train", "--", "bash", "-c", "exit 3", PROCWATCH_NOTIFY_INBOX=str(inbox))
         [message] = notices(1)
         self.assertEqual((message["kind"], message["from"], message["process"]), ("process", "procwatch", "train"))
+        self.assertEqual(message["exit_code"], 3)
+        self.assertLessEqual(message["ended_epoch"], message["created_at"])
         self.assertIn("プロセス train が終了しました（exit 3）。ログ: ", message["text"])
         self.assertTrue(message["id"].endswith(".json") is False and len(message["id"]) > 20)
         # Seen in the foreground (`run`) or by `wait`: nothing to announce.
@@ -166,6 +168,21 @@ class ProcwatchTest(unittest.TestCase):
         self.cli("start", "plain", "--", "true")
         time.sleep(4)
         self.assertEqual(len(notices(1, timeout=0)), 1)
+
+    def test_reuse_during_grace_and_a_reported_launch_error_do_not_send_false_notices(self):
+        inbox = self.root / "inbox"
+        settings = {"PROCWATCH_NOTIFY_INBOX": str(inbox)}
+        self.cli("start", "again", "--", "true", **settings)
+        deadline = time.monotonic() + 5
+        while self.record("again").get("ended_epoch") is None:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        self.cli("start", "again", "--", "bash", "-c", "exit 4", **settings)
+        self.cli("start", "bad", "--", "command-does-not-exist-agentrun", expected=1, **settings)
+        self.assertTrue(self.record("bad")["seen"])
+        time.sleep(4)
+        notice, = [json.loads(p.read_text()) for p in inbox.glob("*.json")]
+        self.assertEqual((notice["process"], notice["exit_code"]), ("again", 4))
 
     def test_pretool_hook_refuses_background_launches_in_each_cli(self):
         def claude(command, **extra):

@@ -380,6 +380,12 @@ def claude_transcript(path, run, store, warnings, entries=None):
             if typ == "text" and role in ("user", "assistant") and not record.get("isMeta"):
                 text = block.get("text", "")
                 if isinstance(text, str) and text.strip():
+                    # Claude records native task wakes as user turns, even when nobody sent a prompt.
+                    # Fold these like other tool events and keep them out of user-request lookups.
+                    if (role == "user" and record.get("promptSource") == "system"
+                            and record.get("turnOrigin") == "task_notification"):
+                        parts.append(detail(f"Claude Code task notification · {record.get('timestamp', '')}", text))
+                        continue
                     parts.append(turn(entries, role.title(), record.get("timestamp", ""), text))
             elif typ == "thinking" and isinstance(block.get("thinking"), str) and block["thinking"].strip():
                 parts.append(thinking(record.get("timestamp", ""), block["thinking"]))

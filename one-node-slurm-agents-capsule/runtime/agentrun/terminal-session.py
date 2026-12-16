@@ -206,7 +206,7 @@ class Keys:
 
     def __init__(self):
         self.count = 0
-        self.last_key = time.monotonic()
+        self.last_key = None  # starting the relay is not a keystroke, especially under Remote Control
         self.last_enter = 0.0  # wall clock, compared with the Stop hook's time
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.partial = ""
@@ -633,6 +633,11 @@ class Messages:
         self.keys.flush_stale()
         pending = self.inbox.pending(self.live)
         if not pending:
+            if self.agent in PROMPTS and now - self.status_at >= 30:
+                self.report(self.waiting_reason(now), ())
+            return
+        if self.agent == "claude" and self.inbox.waking(self.live, pending):
+            self.report("claude_wake", tuple(path.name for path in pending))
             return
         reason = self.waiting_reason(now)
         self.report(reason, tuple(path.name for path in pending))
@@ -645,6 +650,8 @@ class Messages:
         if not text:
             self.log("届ける本文がありませんでした: " + ", ".join(str(m.get("id")) for m in messages))
             return
+        if self.agent == "claude":
+            self.inbox.track_receipts(self.live, messages)
         self.write((PASTE_START + text + PASTE_END).encode("utf-8"))
         self.typed_ids = [str(m.get("id")) for m in messages]
         self.enter_at = time.monotonic() + SUBMIT_DELAY
@@ -664,7 +671,7 @@ class Messages:
 
     def waiting_reason(self, now):
         keys = self.keys
-        if now - keys.last_key < self.quiet:
+        if keys.last_key is not None and now - keys.last_key < self.quiet:
             return "keyboard_active"
         if keys.paste or keys.partial or keys.decoder.getstate()[0]:
             return "input_pending"

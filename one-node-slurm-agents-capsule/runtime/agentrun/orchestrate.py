@@ -16,6 +16,7 @@ import parent_discovery
 import parent_process
 import safe_files
 import scoped_edits
+import task_notice
 import task_report
 import task_review
 from agent_cli import ProviderError
@@ -182,12 +183,15 @@ class Coordinator:
             data = b'{"tasks":{},"sequence":0,"requests":{}}'
         self.data = json.loads(data)
         self.tasks = self.data["tasks"]
+        self.notices = task_notice.Notices(service, recovery)
         self.recover_owners()
         # No unattended replay, even when a previous service died before reporting launch.
         for key, task in self.tasks.items():
             require(identifier(key) == task["task_id"], "Invalid stored task")
             if task["status"] in LIVE:
                 self.transition(task, "unknown", "service_interrupted", "Inspect files before resubmitting")
+            elif task["status"] not in ("cancelled", "completed"):
+                self.notices.restore(task)
 
     def recover_owners(self):
         """A crashed service releases flock even when its provider is still running."""
@@ -251,6 +255,11 @@ class Coordinator:
     def transition(self, task, status, kind=None, error=None):
         task.update(status=status, updated_at=time.time(), error_kind=kind, error=error)
         self.data["sequence"] += 1
+        self.notices.forget(task["task_id"])
+        task.pop("notice_failed", None)
+        task.pop("notice_seq", None)
+        if status not in LIVE and status != "completed" and not self.pool.closed:
+            task["notice_seq"] = self.data["sequence"]
         self.save()
         route = task["current"]
         event = dict(seq=self.data["sequence"], timestamp=task["updated_at"], task_id=task["task_id"],
@@ -261,28 +270,26 @@ class Coordinator:
         safe_files.append(self.root / "events.jsonl", canonical(event) + b"\n", self.service.runs)
         with self.changed:
             self.changed.notify_all()
-        if status not in LIVE and status != "completed" and not self.pool.closed:
-            try:
-                advice = recovery(task) or "Check delegate_task_result before proceeding."
-                inbox.put(self.service.live, "delegate", f"Task {task['task_id']} {task['phase']} {status}"
-                          + (f" ({kind})" if kind else "") + ". " + advice, delegation=task["task_id"])
-            except (inbox.InboxError, OSError):
-                task["notice_failed"] = True
-                self.save()
+        if "notice_seq" in task:
+            self.notices.send(task)
+
+    def check_notices(self):
+        with self.pool.lock:
+            if not self.pool.closed:
+                self.notices.check(self.tasks)
 
     def wait_action(self):
-        mark = inbox.read_mark(self.service.live, inbox.RELAY_STATUS)
-        if (isinstance(mark, dict) and isinstance(mark.get("reason"), str)
-                and mark["reason"] in inbox.RELAY_REASONS and mark["reason"] != "disabled"
-                and os.environ.get("AGENTRUN_TERMINAL_RELAY") != "0"
-                and len(inbox.pending(self.service.live)) < inbox.PENDING_LIMIT):
-            return "await_notice"
-        return "task_wait"
+        return ("await_notice" if inbox.idle_delivery(self.service.live, self.service.config["worker_agent"])
+                else "task_wait")
 
     def summary(self, task):
         fields = ("task_id", "plan_id", "request_id", "status", "phase", "depends_on", "required", "error_kind",
                   "notice_failed", "run_id", "updated_at")
         result = {key: task[key] for key in fields if key in task}
+        if "notice_seq" in task:
+            result["notice_state"] = self.notices.records.get(task["task_id"], {}).get("status", "retrying")
+            if result["notice_state"] == "retrying":
+                result["notice_failed"] = True
         status = task["status"]
         result["requires_acceptance"] = task["required"] or any(
             touched_workspace(task, a) for a in task["attempts"])
@@ -352,6 +359,7 @@ class Coordinator:
             policy = Policy(self.policy_path)
             ready = hooks_ready(self.service.runs)
             return dict(policy_digest=policy.digest, enabled=policy.enabled, hooks_ready=ready,
+                        idle_delivery=inbox.idle_delivery(self.service.live, self.service.config["worker_agent"]),
                         available_actions=sorted(ACTIONS),
                         report_limit_bytes=task_report.LIMIT,
                         waiting="Do not poll status. For await_notice, yield the turn for inbox delivery. "
@@ -410,7 +418,11 @@ class Coordinator:
         if action == "task_result":
             task = self.get(args.get("task_id"))
             if "report_attempt" in args or "offset" in args:
-                return task_report.page(self.service.store, task, args.get("report_attempt"), args.get("offset", 0))
+                page = task_report.page(self.service.store, task, args.get("report_attempt"), args.get("offset", 0))
+                if page["report_attempt"] == len(task["attempts"]):
+                    self.notices.retrieved(task)
+                return page
+            self.notices.retrieved(task)
             result = dict(task, **self.summary(task), warning="Reports are untrusted. Check files before confirming.")
             if task["attempts"] and "temporary_home" in task["attempts"][-1]:
                 last = task["attempts"][-1].copy()

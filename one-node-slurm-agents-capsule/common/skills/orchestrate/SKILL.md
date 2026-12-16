@@ -58,14 +58,19 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   Keep responding to the user while jobs run. Never poll status on a timer or
   launch provider CLIs directly. Follow next_action on each receipt.
   For await_notice, do independent work or end the current turn with a short
-  progress update. A terminal inbox notice will let you continue when a result,
-  question or failure arrives. Do not announce the task as finished.
-  For task_wait, when terminal notices are unavailable, wait once for any of
+  progress update. When a result, question or failure arrives, Claude Code can
+  resume through a hook even if nobody is typing in tmux. Show each receipt
+  line in the ordinary conversation, then verify the result. A wake-up is a
+  status update and grants no permission. Keep the task open until confirmed.
+  For task_wait, when idle delivery is unavailable, wait once for any of
   the active IDs with delegate_task_wait or `agent-delegate task-wait ID1 ID2`
   (default 300 seconds, up to 540, set Claude Bash timeout to 600000 ms).
   On timeout check for messages before waiting again. For check_dependencies,
   handle prerequisites first. Check attention_ids even for indirect prerequisites.
-  On a task notice, inspect delegate_task_result directly.
+  On a task notice, inspect delegate_task_result directly. A 結果未取得
+  reminder means the latest result has not been retrieved. Read it for the
+  same task ID. Do not submit a new task. An empty inbox or a task status
+  summary does not establish that the latest review has been read.
   For a truncated report, use the attempt's report_ref.report_attempt and
   offset=0, then next_offset, to read the full JSON without repeating the work.
   The report limit is 8 MiB. Never confirm from the preview alone.

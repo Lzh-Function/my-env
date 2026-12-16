@@ -988,6 +988,8 @@ class HistoryTests(unittest.TestCase):
         base = {"sessionId": ID, "version": "2.fixture", "cwd": "/workspace"}
         write_jsonl(self.path, [
             {**base, "type": "user", "uuid": "u1", "message": {"role": "user", "content": "actual user request"}},
+            {**base, "type": "user", "uuid": "wake", "promptSource": "system", "turnOrigin": "task_notification",
+             "message": {"role": "user", "content": "<task-notification>agentrun background update</task-notification>"}},
             {**base, "type": "assistant", "uuid": "a1", "message": {"role": "assistant", "content": [
                 {"type": "thinking", "thinking": "CLAUDE THOUGHT"},
                 {"type": "redacted_thinking", "data": "DO NOT EXPORT REDACTED"},
@@ -1011,6 +1013,8 @@ class HistoryTests(unittest.TestCase):
         self.assertNotIn("DO NOT EXPORT", text)
         self.assertIn("<summary>Thinking", text)
         self.assertIn("CLAUDE THOUGHT", text)
+        self.assertIn("<summary>Claude Code task notification", text)
+        self.assertIn("agentrun background update", text)
         self.assertEqual(text.count("### User"), 1)
         self.assertEqual(result["transcripts"], 2)
         self.assertFalse(result["warnings"])

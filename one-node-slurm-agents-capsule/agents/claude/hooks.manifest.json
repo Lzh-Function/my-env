@@ -49,14 +49,36 @@
       ]
     },
     {
+      "event": "SessionStart",
+      "matcher": "",
+      "entries": [
+        {"script": "claude_wake.py", "asyncRewake": true, "timeout": 604800}
+      ]
+    },
+    {
+      "event": "UserPromptSubmit",
+      "matcher": "",
+      "entries": [
+        {"script": "session_log.py"},
+        {"script": "claude_wake.py", "asyncRewake": true, "timeout": 604800}
+      ]
+    },
+    {
+      "event": "PostToolUse",
+      "matcher": "mcp__delegate__.*|mcp__cross-review__.*",
+      "entries": [
+        {"script": "session_log.py"}
+      ]
+    },
+    {
       "event": "Stop",
       "matcher": "",
       "entries": [
         {"script": "stop_notify.py"},
-        {"script": "session_log.py"}
+        {"script": "session_log.py"},
+        {"script": "claude_wake.py", "asyncRewake": true, "timeout": 604800}
       ]
-    }
- ,
+    },
     {
       "event": "StopFailure",
       "matcher": "",

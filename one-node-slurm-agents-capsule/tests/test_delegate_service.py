@@ -1644,7 +1644,9 @@ class TurnChecks(Fixture):
             with self.subTest(interactive=interactive):
                 service = self.service(interactive=interactive)
                 ident = self.start(service, "codex", "mode=hang")
-                step = service.call("status", {"id": ident})["next"]
+                self.assertIn("agent-delegate wait " + ident, service.call("status", {"id": ident})["next"])
+                with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"), patch.object(delegate.inbox, "wake_armed", return_value=True):
+                    step = service.call("status", {"id": ident})["next"]
                 if interactive:
                     self.assertTrue(step.startswith("still running: tell the user the ID " + ident
                                                     + " and end your turn"), step)
