@@ -163,8 +163,25 @@ def failure_summary(attempt):
     return summary
 
 
+def check_claude_login(home):
+    """Do not spend a parent turn or rotate an expired OAuth login in a throwaway HOME."""
+    try:
+        login = json.loads((home / ".claude/.credentials.json").read_bytes())
+        auth = login.get("claudeAiOauth") if isinstance(login, dict) else None
+        if isinstance(auth, dict):
+            token, expires = auth.get("accessToken"), auth.get("expiresAt")
+            if (isinstance(token, str) and token.strip() and type(expires) in (int, float)
+                    and expires > time.time() * 1000):
+                return
+    except (OSError, ValueError, RecursionError):
+        pass
+    raise SystemExit("Missing or expired Claude Code login. Run claude auth login on the host before this test.")
+
+
 def matrix(config, profiles, policy, selected=None):
     parent = config["worker_agent"]
+    if parent == "claude" or selected == "claude" or (not selected and "claude" in profiles):
+        check_claude_login(HOME)
     probe(config, profiles)
     route = RUN / "route.json"
     service = delegate.Delegations(dict(config, routing=str(route)))
@@ -194,7 +211,9 @@ def matrix(config, profiles, policy, selected=None):
             attempts = result["attempts"]
             review = next((a["report"] for a in reversed(attempts) if a["phase"] == "review"), None)
             if review:
-                print(json.dumps(dict(verdict=review["verdict"], covered=set(review["checked_paths"]) == {"code.py"},
+                checked = set(review["checked_paths"])
+                print(json.dumps(dict(verdict=review["verdict"], covered=checked == {"code.py"},
+                                      missing=int("code.py" not in checked), extra=len(checked - {"code.py"}),
                                       findings=len(review["findings"]), questions=len(review["questions"]))))
             print(json.dumps(dict(parent=parent, child=child, status=result["status"], error=result["error_kind"],
                                   seconds=round(result["updated_at"] - result["created_at"], 2),

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline CLI boundary with native transcripts; never calls a model service."""
 
+import copy
 import json
 import os
 import re
@@ -434,7 +435,14 @@ else:
     settings_path = HOME / ".claude/settings.json"
     settings = json.loads(settings_path.read_text())
     original = json.loads(Path("/runs/container_config/settings.json").read_text())
-    assert settings == original
+    expected = copy.deepcopy(original)
+    if os.environ.get("PROCWATCH_DIR"):
+        tool = "/opt/agentrun-extensions/agent-procwatch/bin/procwatch hook "
+        expected["hooks"]["PreToolUse"].append({
+            "matcher": "Bash|run_command", "hooks": [{"type": "command", "command": tool + "pretool"}],
+        })
+        expected["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": tool + "stop"}]})
+    assert settings == expected
     # Exercise the real atomic rename used by Claude's /effort settings save.
     settings["effortLevel"] = (
         "medium" if settings.get("effortLevel") != "medium" else "high"

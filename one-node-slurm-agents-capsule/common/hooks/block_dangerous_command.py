@@ -226,8 +226,16 @@ def main() -> int:
                 if (os.environ.get("PROCWATCH_GUARD") != "off" and
                         (extension / "agent_procwatch/shellscan.py").is_file()):
                     sys.path.insert(0, str(extension))
-                    from agent_procwatch.shellscan import backgrounding
-                    if backgrounding(cmd):
+                    from agent_procwatch import shellscan
+                    args = payload.get("tool_input") or {}
+                    # Inspect the very same payload as the parallel extension,
+                    # including argv and stdin that happens to look like patch text.
+                    # An older mounted extension converts argv with str().
+                    if hasattr(shellscan, "pretool_denial"):
+                        refused = shellscan.pretool_denial(args.get("command"), args.get("run_in_background"))
+                    else:
+                        refused = shellscan.backgrounding(str(args.get("command") or ""))
+                    if refused:
                         return block("Use procwatch start NAME -- COMMAND for background work, "
                                      "then finish the turn for notifications. Only if the listener is unavailable, "
                                      "use agent-delegate wait-any --timeout 300.")

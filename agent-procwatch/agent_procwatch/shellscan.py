@@ -7,12 +7,15 @@ process store.
 from __future__ import annotations
 
 import re
+import shlex
+from dataclasses import dataclass
 from pathlib import Path
 
 # Ways to leave a process running after the tool call returns. The command is read the way a shell
 # splits it (quotes, comments, operators), so an "&" inside quotes or a comment does not count,
 # `2>&1`, `&>` and `&&` are not backgrounding, and `bash -c '...'` is read inside as well.
 SHELLS = {"bash", "sh", "dash", "zsh", "ksh"}
+STDIN_PATHS = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 OPERATOR_CHARS = set(";&|()<>\n")
 NOT_BACKGROUND = ("&&", "&>>", "&>", ">&", "<&", "|&")  # and-list, redirections, pipe with stderr
 DETACHERS = {"nohup": "nohup", "setsid": "setsid", "disown": "disown"}
@@ -29,12 +32,57 @@ class Word(str):
     assignment = False
 
 
+@dataclass
+class HereDocument:
+    delimiter: Word
+    strip_tabs: bool
+    body: str = ""
+    closed: bool = False
+
+
+def here_bodies(text: str, start: int, pending: list[HereDocument]) -> int:
+    """Each << on the line consumes one body, in order, after the command newline."""
+    for doc in pending:
+        i, lines, parts = start, [], []
+        while i < len(text):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            line = text[i:end]
+            i = min(end + 1, len(text))
+            # Before matching an unquoted delimiter, the shell joins lines
+            # ending with an unescaped backslash. Preserve paired TeX slashes.
+            if not doc.delimiter.quoted and end < len(text) and (len(line) - len(line.rstrip("\\"))) % 2:
+                parts.append(line[:-1])
+                continue
+            if parts:
+                parts.append(line)
+                line = "".join(parts)
+                parts.clear()
+            if (line.lstrip("\t") if doc.strip_tabs else line) == doc.delimiter:
+                doc.body, doc.closed = "".join(lines), True
+                start = i
+                break
+            lines.append(line + "\n")
+        else:
+            # An incomplete redirect or an ambiguous << (e.g. a bit shift)
+            # must not hide subsequent commands from the background check.
+            doc.body = text[start:]
+            return len(text)
+    return start
+
+
 def shell_tokens(command: str) -> list:
-    """Words (Word) and operators (plain str runs of ;&|()<> and newlines) of a shell command."""
+    """Shell words, operators and here-documents. Never tokenize document text as outer commands."""
     tokens: list = []
+    pending = []
+    heredoc = None
+    arithmetic = 0
     i, n = 0, len(command)
     while i < n:
         c = command[i]
+        if command.startswith("\\\n", i):
+            i += 2
+            continue
         if c in " \t":
             i += 1
             continue
@@ -42,17 +90,40 @@ def shell_tokens(command: str) -> list:
             while i < n and command[i] != "\n":
                 i += 1
             continue
+        if c == "\n":
+            tokens.append(c)
+            i = here_bodies(command, i + 1, pending)
+            pending, heredoc = [], None
+            continue
+        if command.startswith("<<<", i):
+            tokens.append("<<<")
+            i += 3
+            continue
+        if not arithmetic and command.startswith("<<", i):
+            heredoc = command.startswith("<<-", i)
+            i += 3 if heredoc else 2
+            continue
         if c in OPERATOR_CHARS:
-            j = i
-            while j < n and command[j] in OPERATOR_CHARS:
+            j = i + 1
+            while (j < n and command[j] in OPERATOR_CHARS and command[j] != "\n"
+                   and not command.startswith("<<", j)):
                 j += 1
-            tokens.append(command[i:j])
+            operator = command[i:j]
+            # A shift in ((...)) / $((...)) must never consume the next
+            # lines as data, even if the shift count appears on its own.
+            if arithmetic or "((" in operator:
+                arithmetic = max(0, arithmetic + operator.count("(") - operator.count(")"))
+            tokens.append(operator)
             i = j
             continue
         text, quoted, start = [], False, i
         while i < n and command[i] not in " \t" and command[i] not in OPERATOR_CHARS:
             c = command[i]
-            if c == "\\" and i + 1 < n:
+            if command.startswith("\\\n", i):
+                i += 2
+            elif heredoc is not None and c == "$" and i + 1 < n and command[i + 1] in "'\"":
+                i += 1  # $'END' and $"END" introduce a quoted delimiter
+            elif c == "\\" and i + 1 < n:
                 text.append(command[i + 1])
                 quoted = True
                 i += 2
@@ -78,25 +149,40 @@ def shell_tokens(command: str) -> list:
         word = Word("".join(text))
         word.quoted = quoted
         word.assignment = bool(re.match(r"[A-Za-z_][A-Za-z0-9_]*=", command[start:i]))
-        tokens.append(word)
+        if heredoc is None:
+            if not quoted and word.isdecimal() and i < n and command[i] in "<>":
+                continue  # an explicit file descriptor, as in 0<<END sh
+            tokens.append(word)
+        else:
+            doc = HereDocument(word, heredoc)
+            pending.append(doc)
+            tokens.append(doc)
+            heredoc = None
     return tokens
 
 
 def simple_commands(tokens: list) -> list:
-    """[(words, operator after them, paren depth)] for each simple command."""
-    found, words, depth = [], [], 0
+    """Group redirects with their command, even for <<END cmd or cmd <<END | other."""
+    found, words, docs, depth = [], [], [], 0
+    redirect = False
     for token in tokens:
-        if isinstance(token, Word):
-            words.append(token)
+        if isinstance(token, HereDocument):
+            docs.append(token)
             continue
-        if words and token.rstrip("(") in ("<", ">", ">>", "<<", "<<<", "<>", "&>", "&>>", ">&", "<&", ">|"):
+        if isinstance(token, Word):
+            if not redirect:
+                words.append(token)
+            redirect = False
+            continue
+        redirect = token in ("<", ">", ">>", "<<<", "<>", "&>", "&>>", ">&", "<&", ">|")
+        if redirect or token in ("<(", ">("):
             depth += token.count("(")  # <(...) and >(...) open a command of their own
-            continue  # a redirection: its target is the next word, the command goes on
-        found.append((words, token, depth))
-        words = []
+            continue
+        found.append((words, token, depth, docs))
+        words, docs = [], []
         depth += token.count("(") - token.count(")")
-    if words:
-        found.append((words, "", depth))
+    if words or docs:
+        found.append((words, "", depth, docs))
     return found
 
 
@@ -147,7 +233,8 @@ def command_positions(words: list) -> set:
     positions, index = set(), 0
     while index < len(words):
         word = words[index]
-        if word.assignment:
+        if word.assignment or (not word.quoted and word in
+                               ("if", "then", "elif", "else", "while", "until", "do", "!", "{")):
             index += 1
             continue
         positions.add(index)
@@ -178,6 +265,27 @@ def command_positions(words: list) -> set:
     return positions
 
 
+def shell_source(words: list, index: int) -> tuple[str | None, bool]:
+    """Return the shell's -c program, if any, and whether stdin supplies the script."""
+    pos, stdin = index + 1, False
+    while pos < len(words):
+        option = words[pos]
+        pos += 1
+        if option == "--":
+            break
+        if option in ("--rcfile", "--init-file", "-o", "-O"):
+            pos += 1
+        elif option.startswith("--"):
+            continue
+        elif not option.startswith("-") or option == "-":
+            return None, stdin or option == "-" or option in STDIN_PATHS
+        elif "c" in option:
+            return (words[pos] if pos < len(words) else None), False
+        elif "s" in option:
+            stdin = True
+    return None, stdin or pos >= len(words) or words[pos] in STDIN_PATHS
+
+
 def detached_by(words: list, depth: int) -> str | None:
     """nohup, setsid, tmux new -d, screen -dm, or a background launch inside bash -c '...'. A quoted
     word counts only where it is run as a program: elsewhere it is an argument ("use nohup")."""
@@ -198,17 +306,11 @@ def detached_by(words: list, depth: int) -> str | None:
         if name == "screen" and {"d", "m"} <= options_letters(words, index + 1, SCREEN_ARG_OPTIONS):
             return "screen -dm"
         if name in SHELLS and depth < MAX_DEPTH:
-            for position in range(index + 1, len(words)):
-                option = words[position]
-                if option.startswith("--") and option != "--":
-                    continue  # --login, --norc ...
-                if not option.startswith("-") or option == "--":
-                    break
-                if "c" in option[1:] and position + 1 < len(words):
-                    inner = backgrounding(words[position + 1], depth + 1)
-                    if inner:
-                        return inner
-                    break
+            program, _ = shell_source(words, index)
+            if program:
+                inner = backgrounding(program, depth + 1)
+                if inner:
+                    return inner
         if name == "eval" and depth < MAX_DEPTH:
             inner = backgrounding(" ".join(words[index + 1:]), depth + 1)
             if inner:
@@ -216,12 +318,98 @@ def detached_by(words: list, depth: int) -> str | None:
     return None
 
 
+def substitutions(body: str, depth: int):
+    """Unquoted here-documents expand command substitutions, even inside literal quote marks."""
+    i = 0
+    while i < len(body):
+        if body[i] == "\\":
+            i += 2
+            continue
+        backtick = body[i] == "`"
+        if not backtick and not body.startswith("$(", i):
+            i += 1
+            continue
+        start = i = i + (1 if backtick else 2)
+        level, quote, quoted_start = 1, "", 0
+        while i < len(body):
+            c = body[i]
+            if c == "\\" and quote != "'":
+                i += 2
+                continue
+            if backtick:
+                if c == "`":
+                    break
+            elif quote:
+                if c == quote:
+                    if quote == '"' and depth < MAX_DEPTH:
+                        yield from substitutions(body[quoted_start:i], depth + 1)
+                    quote = ""
+            elif c in "'\"`":
+                quote, quoted_start = c, i + 1
+            elif c == "(":
+                level += 1
+            elif c == ")":
+                level -= 1
+                if not level:
+                    break
+            i += 1
+        inner = body[start:i]
+        if not backtick and inner.startswith("(") and inner.endswith(")") and depth < MAX_DEPTH:
+            # Arithmetic uses & as an operator. Only commands inside it can launch work.
+            yield from substitutions(inner[1:-1], depth + 1)
+        else:
+            yield inner
+        i += 1
+
+
+def reads_script(words: list, depth: int) -> bool:
+    """'bash -c cat' reads data, while 'bash -c sh' passes it on as a script."""
+    for position in command_positions(words):
+        if words[position] in ("source", ".") and any(w in STDIN_PATHS for w in words):
+            return True
+        if Path(words[position]).name in SHELLS:
+            program, stdin = shell_source(words, position)
+            if stdin or depth >= MAX_DEPTH:
+                return True
+            if program:
+                inner = simple_commands(shell_tokens(program))
+                if any(reads_script(part, depth + 1) for part, *_ in inner):
+                    return True
+    return False
+
+
+def script_input(commands: list, index: int, depth: int) -> bool:
+    """Check the redirect's own command and the rest of its pipeline."""
+    while index < len(commands):
+        words, operator, _, _ = commands[index]
+        if reads_script(words, depth):
+            return True
+        if operator not in ("|", "|&"):
+            break
+        index += 1
+        while index < len(commands) and not commands[index][0] and commands[index][1] == "\n":
+            index += 1
+    return False
+
+
 def backgrounding(command: str, depth: int = 0) -> str | None:
     """Which background launch a shell command uses, or None. procwatch's own commands are fine
     (`procwatch start t -- bash -c 'a &'`), and so are jobs started with & and waited for by a
     plain `wait` later in the same command."""
     commands = simple_commands(shell_tokens(command))
-    for index, (words, operator, level) in enumerate(commands):
+    for index, (words, operator, level, docs) in enumerate(commands):
+        if docs and depth < MAX_DEPTH:
+            script = script_input(commands, index, depth)
+            for doc in docs:
+                if not doc.delimiter.quoted:
+                    for inner in substitutions(doc.body, depth):
+                        found = backgrounding(inner, depth + 1)
+                        if found:
+                            return found
+                if script or not doc.closed:
+                    found = backgrounding(doc.body, depth + 1)
+                    if found:
+                        return found
         if is_procwatch(words):
             if backgrounds(operator):
                 return "&"
@@ -232,7 +420,7 @@ def backgrounding(command: str, depth: int = 0) -> str | None:
         if backgrounds(operator):
             # The background job ends with the command if a later `wait` at this level waits for it.
             waited = False
-            for later, _operator, later_level in commands[index + 1:]:
+            for later, _operator, later_level, _docs in commands[index + 1:]:
                 if later_level < level:
                     break
                 if later_level == level and command_word(later) == "wait":
@@ -245,5 +433,24 @@ def backgrounding(command: str, depth: int = 0) -> str | None:
 
 def only_procwatch(command: str) -> bool:
     """Every command in it is procwatch's own (run_in_background is fine for `procwatch wait`)."""
-    commands = [words for words, _operator, _depth in simple_commands(shell_tokens(command)) if words]
+    commands = [words for words, _operator, _depth, _docs in simple_commands(shell_tokens(command)) if words]
     return bool(commands) and all(is_procwatch(words) for words in commands)
+
+
+def shell_command(command) -> str:
+    """Preserve literal argv arguments and unwrap a shell's complete command string."""
+    if isinstance(command, str):
+        return command
+    if isinstance(command, list) and command and all(isinstance(word, str) for word in command):
+        if len(command) == 3 and Path(command[0]).name in SHELLS and command[1] in ("-c", "-lc"):
+            return command[2]
+        return shlex.join(command)
+    return ""
+
+
+def pretool_denial(command, run_in_background=False) -> str | None:
+    """The independent hook and the parent preflight must agree before a lease is acquired."""
+    text = shell_command(command)
+    if text and run_in_background and not only_procwatch(text):
+        return "run_in_background"
+    return backgrounding(text)

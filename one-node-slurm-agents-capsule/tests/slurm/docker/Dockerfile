@@ -52,6 +52,9 @@ COPY tests/slurm/docker /opt/cluster-test
 COPY --from=groupchat agentrun-extension.json /opt/agent-groupchat/agentrun-extension.json
 COPY --from=groupchat bin /opt/agent-groupchat/bin
 COPY --from=groupchat agent_groupchat /opt/agent-groupchat/agent_groupchat
+COPY --from=procwatch agentrun-extension.json /opt/agent-procwatch/agentrun-extension.json
+COPY --from=procwatch bin /opt/agent-procwatch/bin
+COPY --from=procwatch agent_procwatch /opt/agent-procwatch/agent_procwatch
 COPY tests/slurm/docker/slurm.conf /etc/slurm/slurm.conf
 COPY tests/slurm/docker/cgroup.conf /etc/slurm/cgroup.conf
 RUN chmod 755 /opt/cluster-test/entrypoint.sh && \

@@ -90,6 +90,75 @@ class BackgroundDetectionTest(unittest.TestCase):
         self.assertEqual(self.hook("procwatch wait x; sleep 100", run_in_background=True).returncode, 2)
         self.assertEqual(self.hook("procwatch wait x", run_in_background=True).returncode, 0)
 
+    def test_argv_is_not_the_python_representation_of_the_command(self):
+        self.assertEqual(self.hook(["/usr/bin/printf", "%s", "A & B"]).returncode, 0)
+        self.assertEqual(self.hook(["/bin/bash", "-lc", "cat <<'END'\nA & B\nEND"]).returncode, 0)
+        self.assertEqual(self.hook(["/bin/bash", "-lc", "echo \"it's running\"; sleep 5 &"]).returncode, 2)
+        self.assertEqual(self.hook(["sh", "-c", "sleep 5 &"]).returncode, 2)
+        self.assertEqual(self.hook(["/bin/bash", "-lc", "procwatch wait x"], run_in_background=True).returncode, 0)
+
+
+class HereDocumentTest(unittest.TestCase):
+    def test_data_is_never_an_outer_command(self):
+        for header, delimiter in (("TEX", "TEX"), ("'TEX'", "TEX"), ('"END TEX"', "END TEX"),
+                                  ("T'EX'", "TEX"), (r"\TEX", "TEX"), ("$'TEX'", "TEX")):
+            with self.subTest(header=header):
+                table = "cat > main.tex <<" + header + " # ignore <<OTHER\n"
+                table += "Author's notes & Value " + r"\\" + "\nnohup\ndisown\ntmux new -d\n" + delimiter
+                self.assertIsNone(backgrounding(table))
+                self.assertEqual(backgrounding(table + "\nsleep 5 &"), "&")
+        for command in (
+            "cat <<-'EOF'\n\tA & B\n\tEOF\npwd",
+            "cat <<ONE 3<<'TWO'\nA & B\nONE\nC & D\nTWO",
+            "cat <<A; cat <<B\nA & B\nA\nC & D\nB",
+            "cat <<'EOF'\n$(sleep 1 &) and `nohup x`\nEOF",
+            "cat <<EOF\n\\$(sleep 1 &) $(printf '%s' 'A & B') $((n & 1))\nEOF",
+            "cat <<EOF\n$(printf '%s' '$(sleep 1 &)')\nEOF",
+            "cat <<EOF > sh\nA & B\nEOF",
+            "python3 - <<'PY'\nmask = n & 1\nPY",
+            "bash -c 'cat <<TEX\nA & B\nTEX'",
+            "bash -c 'cat' <<'TEX'\nA & B\nTEX",
+            "bash reader.sh <<'TEX'\nA & B\nTEX",
+            "message=$(cat <<'END'\nA & B\nEND\n)\necho \"$message\"",
+            "cat <<E\\\nOF\nA & B\nEOF",
+            "cat <<EOF\nA & B\nEO\\\nF\npwd",
+            "cat <<'END'\nA & B\nEND\ncat <<< 'a & b'",
+            "sleep 1 &\ncat <<'END'\nA & B\nEND\nwait",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(backgrounding(command))
+
+    def test_launches_outside_data_are_still_denied(self):
+        for command in (
+            "cat <<END &\nA & B\nEND",
+            "cat <<-'X'\n\tA & B\n\tX\nnohup python a.py",
+            "sleep 1 &\ncat <<'END'\nwait\nEND",
+            "cat <<EOF\n$(sleep 1 &)\nEOF",
+            "cat <<EOF\n`sleep 1 &`\nEOF",
+            "cat <<EOF\n$(echo 'a ) b'; sleep 1 &)\nEOF",
+            "cat <<EOF\n$(printf '%s' \"$(sleep 1 &)\")\nEOF",
+            "cat <<EOF\n$(( $(sleep 1 &) & 1 ))\nEOF",
+            "cat <<EOF\n$(sleep 1 \\\n&)\nEOF",
+            "cat <<EOF\nA & B\nEO\\\nF\nsleep 1 &",
+            "cat <<'OPEN'\nsleep 1 &",
+            "printf '%s' $((2 << 3))\nsleep 1 &\n3",
+            "((n <<= 1))\nsleep 1 &\n=",
+            "if true; then bash <<'SH'\nsleep 1 &\nSH\nfi",
+            "bash -lc 'cat <<EOF\nA & B\nEOF\nsleep 1 &'",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNotNone(backgrounding(command))
+
+    def test_shell_input_is_a_script_even_with_a_quoted_delimiter(self):
+        for command in ("bash <<'SH'", "env A=1 bash <<'SH'", "<<'SH' sh", "/bin/sh -s <<'SH'",
+                        "cat <<'SH' | bash", "cat <<'SH' | sed -n p | sh", "source /dev/stdin <<'SH'",
+                        "bash -c 'sh' <<'SH'", "sh /dev/stdin <<'SH'", "0<<'SH' bash", ">log sh <<'SH'",
+                        "bash -s -- arg <<'SH'", "bash -o pipefail <<'SH'"):
+            with self.subTest(command=command):
+                self.assertEqual(backgrounding(command + "\nsleep 1 &\nSH"), "&")
+        self.assertEqual(backgrounding("cat <<'SH' |\nsleep 1 &\nSH\nbash"), "&")
+        self.assertIsNone(backgrounding("bash <<'SH'\nsleep 1 &\nwait\nSH"))
+
 
 if __name__ == "__main__":
     unittest.main()

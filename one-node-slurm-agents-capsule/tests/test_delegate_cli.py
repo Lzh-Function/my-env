@@ -463,6 +463,13 @@ class DelegateCLITests(unittest.TestCase):
             self.assertEqual(agent_cli.failure_kind(text), "provider_failed")
         self.assertEqual(agent_cli.failure_kind("model refused the request"), "refusal")
 
+    def test_expired_claude_session_reports_authentication_even_with_zero_refusal_counters(self):
+        record = dict(type="result", is_error=True, subagent_stats={"refused": {"budget": 0}})
+        for error in ("Failed to authenticate: OAuth session expired and could not be refreshed",
+                      "Failed to authenticate", "OAuth session expired"):
+            self.assertEqual(agent_cli.failure_kind(agent_cli.error_text(dict(record, result=error))),
+                             "authentication")
+
     def test_error_reported_with_exit_zero_fails_the_turn_and_keeps_the_session(self):
         kinds = {"codex": "rate_limit", "claude": "authentication", "antigravity": "authentication"}
         for provider in PROVIDERS:

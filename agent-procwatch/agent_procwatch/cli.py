@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 from . import store
-from .shellscan import backgrounding, only_procwatch
+from .shellscan import backgrounding, only_procwatch, pretool_denial  # noqa: F401 - keep the original CLI imports
 from .store import describe, finished, status
 
 GUIDE = Path(__file__).with_name("AGENT_GUIDE.md")
@@ -463,15 +463,15 @@ def pretool_hook() -> int:
     if antigravity:
         call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
-        command = str(args.get("CommandLine", args.get("command", ""))) if call.get("name") == "run_command" else ""
+        command = args.get("CommandLine", args.get("command", "")) if call.get("name") == "run_command" else ""
         background_flag = False
     else:
         tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-        command = str(tool_input.get("command") or "")
+        command = tool_input.get("command")
         background_flag = bool(tool_input.get("run_in_background"))
     reason = None
     if os.environ.get("PROCWATCH_GUARD", "deny") != "off" and command:
-        found = "run_in_background" if background_flag and not only_procwatch(command) else backgrounding(command)
+        found = pretool_denial(command, background_flag)
         if found:
             reason = (f"Background launches ({found}) are not allowed here: the process would run with no record of "
                       "its log, pid or exit code. Start it with `procwatch start NAME -- COMMAND` instead (wrap "

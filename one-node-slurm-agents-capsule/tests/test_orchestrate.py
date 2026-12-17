@@ -6,7 +6,9 @@ import threading
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from test_cross_review import FAKE as READER
@@ -65,6 +67,10 @@ elif 'target_id' in manifest:
                 verdict='request_changes' if problem else 'approve',
                 checked_paths=list(manifest['after']['hashes']),
                 findings=['README.md:1 fix'] if problem else [])
+    if 'scope-mismatch' in prompt and 'check again' not in prompt:
+        result['checked_paths']=['source/README.md']
+    if 'conflicting-approval' in prompt:
+        result['findings'] = ['README.md:1 unresolved']
     if 'long-review' in prompt:
         result['summary'] = '監査結果' * 30000
 else:
@@ -86,6 +92,39 @@ if mode=='manual':
     assert provider=='antigravity' and 'implementation verified' in prompt
     Path('MANUAL.ja.md').write_text('通知の重複を防止します。')
 if mode in ('write', 'write-hang'):""")
+
+
+class NativeLogin(unittest.TestCase):
+    def test_missing_or_expired_claude_login_stops_before_the_parent_probe(self):
+        import native_orchestration as native
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native, "probe") as probe, \
+                patch.object(native, "HOME", Path(tmp)):
+            path = Path(tmp) / ".claude/.credentials.json"
+            path.parent.mkdir()
+            for data in (None, b"invalid", b"[]", b"{}", b'{"claudeAiOauth":{"accessToken":"secret","expiresAt":0}}',
+                         b'{"claudeAiOauth":{"accessToken":"","expiresAt":9999999999999}}'):
+                if data is not None:
+                    path.write_bytes(data)
+                for parent, child in (("antigravity", "claude"), ("claude", "codex"), ("codex", None)):
+                    with self.assertRaisesRegex(SystemExit, "claude auth login") as error:
+                        native.matrix({"worker_agent": parent}, MODELS, {}, child)
+                    self.assertNotIn("secret", str(error.exception))
+            probe.assert_not_called()
+            probe.side_effect = RuntimeError("stop at probe")
+            with self.assertRaisesRegex(RuntimeError, "stop at probe"):
+                native.matrix({"worker_agent": "codex"}, MODELS, {}, "antigravity")
+            path.write_text('{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":9999999999999}}')
+            with self.assertRaisesRegex(RuntimeError, "stop at probe"):
+                native.matrix({"worker_agent": "antigravity"}, MODELS, {}, "claude")
+            self.assertEqual(probe.call_count, 2)
+
+    def test_authentication_failure_does_not_replay_an_unknown_write(self):
+        from orchestrate import recovery
+        for kind in ("authentication", "missing_authentication"):
+            advice = recovery(dict(status="unknown", route={"access": "write"}, error_kind=kind))
+            self.assertIn("Check live changes", advice)
+            self.assertIn("Do not resubmit automatically", advice)
+            self.assertIn("credentials", advice)
 
 
 class Team(Fixture):
@@ -696,6 +735,28 @@ class Tasks(Configured):
         self.control(key, "confirm")
         with self.assertRaises(ValueError):
             self.control(key, "recheck")
+
+    def test_approval_with_findings_cannot_be_confirmed_even_with_full_coverage(self):
+        key = self.submit("conflict", capability="implementation", task="mode=write conflicting-approval")["task_id"]
+        first = self.wait(key)
+        self.assertEqual((first["status"], first["error_kind"]), ("changes_requested", "unresolved_findings"))
+        with self.assertRaises(ValueError):
+            self.control(key, "confirm")
+
+    def test_approval_with_wrong_paths_requires_a_recheck_without_repeating_the_edit(self):
+        key = self.submit("scope", capability="implementation", task="mode=write scope-mismatch")["task_id"]
+        first = self.wait(key)
+        self.assertEqual((first["status"], first["error_kind"]), ("changes_requested", "review_coverage"))
+        status = self.s.call("task_status", dict(task_id=key))
+        self.assertEqual(status["next_action"], "recheck")
+        self.assertIn("Do not repeat the edits", status["recovery"])
+        with self.assertRaises(ValueError):
+            self.control(key, "confirm")
+        self.control(key, "recheck", "check again using workspace-relative paths")
+        second = self.wait(key)
+        self.assertEqual(second["status"], "verified")
+        self.assertEqual([a["phase"] for a in second["attempts"]], ["work", "review", "review"])
+        self.assertEqual(self.control(key, "confirm")["status"], "completed")
 
     def test_stale_and_hot_reload_auditor_only(self):
         key = self.submit("code", capability="implementation", task="mode=write")["task_id"]

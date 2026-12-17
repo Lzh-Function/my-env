@@ -333,7 +333,7 @@ class ClusterTests(unittest.TestCase):
         self.addCleanup(session.close)
         return session
 
-    def assist(self, repo, agent="codex", limit="00:03:00", extra=()):
+    def assist(self, repo, agent="codex", limit="00:03:00", extra=(), env=None):
         return self.session(
             repo,
             [
@@ -351,6 +351,7 @@ class ClusterTests(unittest.TestCase):
                 "--no-gh-broker",
                 *extra,
             ],
+            env=env,
         )
 
     def ended(self, session):
@@ -617,12 +618,15 @@ class ClusterTests(unittest.TestCase):
         for profile in ("primary", "writer"):
             policy["profiles"][profile]["model"] = "fixture-review-model"
         path.write_text(json.dumps(policy))
+        registry = Path(tempfile.mkdtemp(dir="/shared/work")) / "extensions.json"
+        registry.write_text(json.dumps({"extensions": ["/opt/agent-procwatch"]}))
+        env = dict(os.environ, AGENTRUN_EXTENSIONS_FILE=str(registry))
         for agent in AGENTS:
             with self.subTest(agent=agent):
                 repo = self.repo("orchestrator-" + agent)
                 self.options(repo, orchestrator=True)
                 # Leave the same five-minute shutdown margin as a production delegation.
-                session = self.assist(repo, agent, limit="00:10:00", extra=("--role", "orchestrator"))
+                session = self.assist(repo, agent, limit="00:10:00", extra=("--role", "orchestrator"), env=env)
                 run = session.until(("AGENT_READY:" + agent + ":").encode(), seconds=135)
                 self.assertEqual(session.finish(), 0, session.output)
                 self.ended(session)

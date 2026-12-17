@@ -70,6 +70,7 @@ procwatch prompt
 - 拒むもの：`nohup`、`setsid`、`disown`、末尾の `&`（数字のすぐ後ろの `sleep 600&` も）、`tmux new -d`・`tmux new -ds`、`screen -dm`、Claude Code の `run_in_background`（すべてが procwatch のコマンドのときだけ許します）。`bash -c`・`sh -c`・`eval` の中の `&` も見ます。procwatch 自身をバックグラウンドで動かす `procwatch start NAME -- cmd &` も拒みます。
 - 拒まないもの：`2>&1`、`&>`、`&&`、`|&`、引用符の中の `&`、後ろに単独の `wait` コマンドがある `&`（`cmd & procwatch wait x` のように `wait` の語があるだけでは免除しません）、procwatch 自身のコマンド（同じ行のほかのコマンドは見ます。`procwatch list; nohup x &` は拒みます）、`procwatch start NAME -- bash -c 'a &'`、引数に引用付きで書いた語（`echo "nohup"`、`grep 'tmux new -d' f`）。
 - 引用のない `grep nohup file` のような語は、これまでどおり拒みます。
+- `cat <<'EOF'` や `<<-` で渡す本文には、表の列区切りの `&` やコマンド例を書けます。本文にある `wait` は外側のジョブを待つ命令には数えません。区切りを引用しないときは本文中の `$(...)` などのコマンド置換も調べます。`bash <<'EOF'` や `cat <<'EOF' | sh` のようにシェルが実行する本文と、区切りの後に続くコマンドも検査します。
 - 拒むときは、`procwatch start` と `procwatch run` を案内します。
 - `PROCWATCH_GUARD=off` で無効になります。対話セッションでも入れて構いません。
 - 前面で長く走るコマンド（`python train.py` を普通に実行するなど）は、実行前には見分けられないので拒みません。そのためにエージェント向けの使い方で `procwatch run` を勧めています。

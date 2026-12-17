@@ -67,6 +67,9 @@ RECOVERY = {
 
 def recovery(task):
     """Safe, bounded advice for status and notifications. Never echo provider output."""
+    if task["status"] == "changes_requested" and task.get("error_kind") == "review_coverage":
+        return ("Review paths differ from the requested scope. Check checked_paths against the exact paths. "
+                "Use recheck on this task ID for a fresh audit of all files. Do not repeat the edits.")
     if task.get("parent_revision") and task["status"] == "blocked" and not review_available(task):
         return ("Review limit reached. Inspect the findings and report unresolved edits. "
                 "Do not start another review automatically.")
@@ -76,7 +79,10 @@ def recovery(task):
     if task["status"] == "unknown":
         if task["route"]["access"] == "read" and replan_available(task):
             return "Inspect the interrupted investigation. Once ownership is clear, use replan to repeat it explicitly."
-        return "Check live changes and ownership. Do not resubmit automatically."
+        advice = "Check live changes and ownership. Do not resubmit automatically."
+        if task.get("error_kind") in ("authentication", "missing_authentication"):
+            advice += " " + RECOVERY[task["error_kind"]]
+        return advice
     if task["status"] == "stale":
         action = stale_action(task)
         if action == "replan":
@@ -345,6 +351,8 @@ class Coordinator:
                 result["input_access"] = last["input_access"]
         details = {"queued": "resources", "review_queued": "review resources", "waiting": "dependencies"}
         action = NEXT.get(status)
+        if status == "changes_requested" and task["error_kind"] == "review_coverage":
+            action = "recheck"
         if task.get("parent_revision"):
             result["parent_revision"] = task["parent_revision"]
             if status in ("changes_requested", "unknown", "cancelled", "dependency_failed") and review_available(task):
@@ -904,6 +912,10 @@ class Coordinator:
                 self.transition(task, "verified")
             elif task["round"] >= task["limits"]["max_review_rounds"]:
                 self.transition(task, "blocked", "review_limit")
+            elif task_review.clean_verdict(report):
+                # An approval for different paths needs another audit. It provides
+                # no finding that would justify asking a writer to edit again.
+                self.transition(task, "changes_requested", "review_coverage")
             else:
                 self.transition(task, "changes_requested", "unresolved_findings")
         else:

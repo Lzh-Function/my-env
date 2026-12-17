@@ -100,6 +100,26 @@ Each parent ran the hook probe once. The driver selected the child and submitted
 
 The last run originally reported `refusal`. A separate offline test with the real Claude Code binary reproduced that classification on an HTTP 400 response containing zero-valued `subagent_stats.refused` counters. The runtime now ignores that telemetry, and the driver reports the failed phase and numeric API status if present. The original temporary output was already removed, so the cause of the live failure remains undetermined. With external networking disabled, simulated agy calls through the actual hooks and a real Claude Code child passed the edit, review and confirmation flow against a local endpoint. A synthetic error left the task unconfirmed and queued a notice. This does not count as a successful live rerun.
 
+### agy parent and Claude Code child after login renewal
+
+A later run of that single pair reported an expired Claude OAuth session. The live matrix now checks the staged Claude login before the parent probe whenever the selected pair uses Claude. A single-pair run stages only the two selected logins. A failed or interrupted writer still requires inspection of the workspace before any further edits.
+
+After login renewal, three separate disposable runs used the agy parent probe and a Claude Code child (`claude-sonnet-5-5`). The driver submitted each task and kept the same acceptance checks throughout.
+
+| Review instructions | Seconds | Outcome |
+| --- | ---: | --- |
+| Original | 15.85 | Approval with a different path set. Left unconfirmed. |
+| Request the exact workspace-relative keys from the manifest | 20.72 | Full coverage with three findings despite an approval. Left unconfirmed. |
+| Also separate supporting evidence from unresolved findings | 26.44 | Verified, full coverage, zero findings and zero questions. Confirmed and closed. |
+
+The successful run used different conversations for the edit and review. It preserved the untracked file and the index and passed the integer checks. When an otherwise clean approval has a different path set, the coordinator now recommends a fresh review of the existing edit via `recheck` if the review budget permits. It never accepts such an approval.
+
+### Here-documents and parent leases
+
+An offline test ran the parallel parent and procwatch hooks using the three CLI payload formats. With the hooks from `c9a359a`, a literal TeX column separator in a here-document triggered a procwatch denial after the parent reserved the workspace. A subsequent `pwd` was blocked. With `172bfa4`, both hooks denied that table before reservation, but a Bash command resembling a patch could still leave a reservation behind.
+
+In each isolated mount namespace, the test replaced the files in the mounted directories while retaining the session and the abandoned reservation from `c9a359a`. The same parent's Stop event cleared the reservation. Both `pwd` and writing the TeX table then succeeded. This checks new hook invocations and leaves already-running service code outside the test. The Slurm matrix exercises the registered extension with each fixture CLI, checks the table bytes, omits Post on denial and verifies that another active command keeps its reservation.
+
 ## Reproduction
 
 Run from `one-node-slurm-agents-capsule`. These checks use fixture providers. The last command starts an isolated Docker Compose cluster with real Slurm and Apptainer and requires the [Docker test prerequisites](../tests/slurm/docker/README.md).

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -31,15 +32,16 @@ def check_orchestrator(agent, hooks):
     rules = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md"}
     assert "# Interactive role: orchestrator" in (Path.home() / rules[agent]).read_text()
 
-    def hook_call(event, hook, command):
+    def hook_call(event, hook, command, *, denied=False):
         args = [str(hooks / "worker_hook.py")]
         body = dict(tool_name="Bash", tool_input=dict(command=command))
         if agent == "antigravity":
             args.extend(["--antigravity", event])
             body = dict(hookEventName=event, toolCall=dict(name="run_command", args={"CommandLine": command}))
-        result = execute([*args, str(hooks / hook)], input=json.dumps(body))
+        program = ["procwatch", "hook", "pretool"] if hook == "procwatch" else [*args, str(hooks / hook)]
+        result = execute(program, expected=2 if denied and agent != "antigravity" else 0, input=json.dumps(body))
         if agent == "antigravity" and event == "PreToolUse":
-            assert json.loads(result.stdout)["decision"] == "allow", result.stdout
+            assert json.loads(result.stdout)["decision"] == ("deny" if denied else "allow"), result.stdout
 
     command = "true agentrun-orchestrator-probe; agent-delegate policy"
     hook_call("PreToolUse", "block_dangerous_command.py", command)
@@ -53,6 +55,38 @@ def check_orchestrator(agent, hooks):
     assert policy["orchestration"]["enforcement"] == "balanced"
     assert call("plan", "matrix", "--goal", "Coordinate three readers", "--next", "Review direct edits")["status"] == "open"
     assert not call("parent")["review_due"]
+    # A sibling PreToolUse can deny a command without any Post. Both guards
+    # must agree, even when the client starts the hooks concurrently.
+    assert os.environ["PROCWATCH_DIR"] == "/runs/live/processes"
+    config = {"claude": ".claude/settings.json", "codex": ".codex/hooks.json",
+              "antigravity": ".gemini/config/hooks.json"}[agent]
+    assert "/agent-procwatch/bin/procwatch hook pretool" in (Path.home() / config).read_text()
+    parent_state = Path("/runs/orchestration/parent.json")
+    table = "Label & Score " + r"\\"
+    command = "cat > /tmp/columns.tex <<'TEX'\n" + table + "\nTEX"
+    # A Bash input resembling a patch used to produce an empty preflight
+    # command while procwatch still saw and rejected the trailing launch.
+    patch_like = "*** Begin Patch\n+example &\n*** End Patch"
+    for text, denied in ((command, False), (command + "\nsleep 5 &", True),
+                         ("echo \"it's running\"; sleep 5 &", True), (patch_like, True), ("pwd", False)):
+        arg = ["/bin/bash", "-lc", text] if agent == "codex" and text != patch_like else text
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tests = [pool.submit(hook_call, "PreToolUse", name, arg, denied=denied)
+                     for name in ("block_dangerous_command.py", "procwatch")]
+            for test in tests:
+                test.result()
+        if not denied:
+            execute(["bash", "-c", text], cwd="/workspace")
+            hook_call("PostToolUse", "record_file_changes.py", arg)
+        assert "active" not in json.loads(parent_state.read_text())
+    assert Path("/tmp/columns.tex").read_text() == table + "\n"
+    # A denial must never retire a different, still-running foreground command.
+    hook_call("PreToolUse", "block_dangerous_command.py", "pwd")
+    active = json.loads(parent_state.read_text())["active"]
+    hook_call("PreToolUse", "block_dangerous_command.py", "sleep 5 &", denied=True)
+    assert json.loads(parent_state.read_text())["active"] == active
+    hook_call("PostToolUse", "record_file_changes.py", "pwd")
+    assert "active" not in json.loads(parent_state.read_text())
     assert call("read", "code.py")["content"] == "value = 1\n"
     docs = Path("/workspace/docs/plan")
     docs.mkdir(parents=True)

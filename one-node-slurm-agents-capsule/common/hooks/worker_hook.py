@@ -83,7 +83,8 @@ def translate(payload):
     name = call.get("name", "")
     tool_input = {}
     if name in COMMAND_TOOLS:
-        tool_input["command"] = str(args.get("CommandLine", args.get("command", "")))
+        command = args.get("CommandLine", args.get("command", ""))
+        tool_input["command"] = command if isinstance(command, list) else str(command)
         if (args.get("run_in_background") or args.get("RunInBackground")
                 or args.get("IsDaemon") or args.get("IsBackground") or args.get("Blocking") is False):
             tool_input["run_in_background"] = True

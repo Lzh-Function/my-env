@@ -130,7 +130,9 @@ Include the accepted conclusion, with no secrets or unrelated conversation.
 * For needs_scope inspect the live files and use scope with all original and reported
   paths and a message explaining coverage. For any extra artifact deliberately omitted,
   record a separate reason per path in exclusions. Missing preimages remain unknown.
-* For changes_requested verify the finding, then use repair with a concrete fix.
+* For review_coverage, compare checked_paths to the requested workspace-relative paths.
+  Use recheck on the same task to review the exact scope without repeating the edits.
+  For other changes_requested verify the finding, then use repair with a concrete fix.
   If the reviewer only needs test results, run the tests yourself and use
   recheck with a short, non-sensitive account of the command and outcome.
   For stale inspect the retained report, paths and prerequisites. Use replan for

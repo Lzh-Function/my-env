@@ -5,8 +5,9 @@ services:
       context: ../../..
       dockerfile: tests/slurm/docker/Dockerfile
       additional_contexts:
-        # The group chat extension lives next to this folder in my-env.
+        # The extensions live next to the capsule in my-env.
         groupchat: ../../../../agent-groupchat
+        procwatch: ../../../../agent-procwatch
       args:
         SLURM_PACKAGE_VERSION: ${SLURM_PACKAGE_VERSION:-23.11.4-1.2ubuntu5}
         APPTAINER_VERSION: ${APPTAINER_VERSION:-1.5.3}

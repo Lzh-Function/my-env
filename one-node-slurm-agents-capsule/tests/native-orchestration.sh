@@ -28,7 +28,7 @@ run_case() {
     base=$(mktemp -d "$tmp/case.XXXXXXXX")
     mkdir -p "$base"/{runs/live,runs/artifacts,workspace,store}
     # Stage only logins through the runtime adapter. The provider homes are disposable.
-    PYTHONPATH=runtime/agentrun python3 - "$base" <<'PY'
+    PYTHONPATH=runtime/agentrun python3 - "$base" "$2" "${4:-}" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -36,7 +36,8 @@ import agent_cli
 
 base = Path(sys.argv[1])
 home = base / "home"
-for provider in agent_cli.PROVIDERS:
+providers = sorted(set(sys.argv[2:])) if sys.argv[3] else agent_cli.PROVIDERS
+for provider in providers:
     if not agent_cli.prepare_home(home, base / "sessions", provider, Path.home()):
         sys.exit("Missing login for " + provider)
 # Native histories stay within the disposable home.
@@ -47,7 +48,7 @@ policy = json.loads(Path("common/skills/delegate/routing.json").read_text())
 policy["enabled"] = True
 (base / "policy.json").write_text(json.dumps(policy))
 PY
-    mkdir -p "$base/home/.gemini/config"
+    mkdir -p "$base/home/.gemini/config" "$base/home/.gemini/antigravity-cli" "$base/home/.claude"
     cp agents/antigravity/hooks.json "$base/home/.gemini/config/"
     cp agents/antigravity/settings.json "$base/home/.gemini/antigravity-cli/"
     cp agents/claude/settings.json "$base/home/.claude/"

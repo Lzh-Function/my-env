@@ -23,9 +23,15 @@ and verifies execution before confirming. Missing execution logs alone do not bl
 review unless those logs are required deliverables. Null hashes mean absent files.
 Paths in before.uncaptured have no baseline. Review their current content only.
 For files listed in unchanged, source/ is also the baseline. No second copy is supplied.
-Return the exact target_id from manifest.json and checked_paths as original relative names.
-Report actionable findings with path and line references. Approve only full coverage with no
-unresolved issues. Mark missing evidence incomplete. Use needs_input for questions.
+Return the exact target_id from manifest.json. For checked_paths use the keys of after.hashes
+verbatim, only for files actually checked. Each key is a workspace-relative path. When you
+inspect before/<path> and source/<path>, report <path> once. Never add a snapshot directory,
+an absolute path, a line number or manifest.json to checked_paths.
+Put observations and supporting citations in summary. Reserve findings for
+unresolved defects requiring a change, with path and line references. Choose request_changes
+for defects. Mark missing evidence incomplete. Set status to needs_input for questions.
+Approve only after full coverage with no unresolved issues. For approve, both findings
+and questions must be empty arrays.
 """
 
 
@@ -68,6 +74,9 @@ def inputs(store, spec, current, files):
     return target, {"source": files, "before": old}
 
 
+def clean_verdict(report):
+    return report["verdict"] == "approve" and not report["findings"] and not report["questions"]
+
+
 def accepted(report, paths):
-    return (report["verdict"] == "approve" and set(report["checked_paths"]) == set(paths)
-            and not report["findings"] and not report["questions"])
+    return clean_verdict(report) and set(report["checked_paths"]) == set(paths)

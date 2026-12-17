@@ -118,6 +118,7 @@ def failure_kind(text):
     if any(
         p in text
         for p in ("unauthorized", "authentication", "invalid api key", "login required",
+                  "failed to authenticate", "oauth session expired",
                   "not logged in", "please log in", "please run /login", "invalid_grant",
                   "refresh_token_reused", "refresh_token_expired", "token_expired",
                   "token has expired", "refresh token has already been used",
