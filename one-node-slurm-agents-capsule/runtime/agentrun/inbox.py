@@ -29,6 +29,7 @@ import stat
 import sys
 import time
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -41,6 +42,10 @@ TEXT_LIMITS = {"group": 16000, "delegate": 8000}
 PENDING_LIMIT = 20
 MESSAGE_BYTES = 256 * 1024  # a message file larger than this is not read
 BACKGROUND = ("process", "delegate", "review")
+OUTCOMES = ("done", "success", "verified", "needs_input", "waiting_reply", "changes_requested",
+            "failed", "unknown", "timeout", "cancelled", "stale", "blocked", "needs_scope",
+            "dependency_failed", "interrupted", "guards_inactive", "startup_hang", "running",
+            "service_lost", "lost", "elsewhere")
 KINDS = ("overseer", "user", "process", "group", "delegate", "review")
 HEADINGS = {
     "overseer": "監督セッション経由のユーザーの依頼",
@@ -284,9 +289,7 @@ def receipt(message: dict) -> str:
         match = re.match(r"^Task (t-[0-9a-f]{20}) (work|review) ([a-z_]{1,24})\b", message.get("text", ""))
         if match and match[1] == message.get("delegation"):
             phase, status = match[2], match[3]
-    if status not in ("done", "success", "verified", "needs_input", "waiting_reply", "changes_requested",
-                      "failed", "unknown", "timeout", "cancelled", "stale", "blocked", "needs_scope",
-                      "dependency_failed", "interrupted", "guards_inactive", "startup_hang", "running"):
+    if status not in OUTCOMES:
         status = "更新"
     if kind == "process":
         label, name = "プロセス", message.get("process")
@@ -298,7 +301,8 @@ def receipt(message: dict) -> str:
                 status = f"{prefix} {value}"
                 break
         else:
-            status = "終了"
+            if status not in ("lost", "elsewhere"):
+                status = "終了"
     elif kind == "review":
         label, name = "相互監査", message.get("review_id")
         if not isinstance(name, str) or not re.fullmatch(r"review-[0-9a-f]{32}", name):
@@ -314,8 +318,8 @@ def receipt(message: dict) -> str:
                 status += f"（第{number}回）"
         elif message.get("capability") == "investigation":
             label = "委任調査"
-        if message.get("result_reminder") is True:
-            status += "（結果未取得）"
+    if message.get("result_reminder") is True:
+        status += "（結果未取得）"
     return f"［{label}通知 {when}］{name} {status}"
 
 
@@ -346,6 +350,8 @@ def render(messages: list[dict], delegated: bool = False) -> str:
         heading = HEADINGS[message["kind"]]
         when = stamp(message["created_at"]) if "created_at" in message else ""
         part = f"［{heading} {when}］".replace(" ］", "］") + "\n" + quote_headings(message["text"])
+        if message.get("via") == "terminal" and message["kind"] in BACKGROUND:
+            part += "\n" + receipt(message)
         if delegated and message["kind"] in FROM_USER:
             part += "\n" + DELEGATION_NOTE
         parts.append(part)
@@ -427,12 +433,27 @@ IDENT = re.compile(r"^[0-9]{8}T[0-9]{12}-[0-9a-f]{6}$")
 
 def state(live: Path, ident: str) -> dict | None:
     """The message with this id, with delivered_at/via once delivered; None when it is not there."""
-    if not isinstance(ident, str) or not IDENT.fullmatch(ident):
+    if (not isinstance(ident, str) or not IDENT.fullmatch(ident) or not safe_dir(folder(live))
+            or not safe_dir(folder(live) / "delivered")):
         return None
     for path in (folder(live) / (ident + ".json"), folder(live) / "delivered" / (ident + ".json")):
         if path.is_file() and not path.is_symlink():
-            return read(path)
+            message = read(path)
+            if message:  # a concurrent claim may have moved it to delivered/
+                return message
     return None
+
+
+def follow_up_due(live: Path, ident: str, posted: float, grace: float) -> bool:
+    """A lost notice or an old handoff warrants a reminder. Never stack messages behind a pending one."""
+    message = state(live, ident)
+    if not message:
+        return True
+    if (folder(live) / (ident + ".json")).is_file():
+        return False
+    # A consumer may have died after claiming the message but before stamping it.
+    delivered = moment(message.get("delivered_at")) or moment(posted)
+    return not 0 <= time.time() - delivered < grace
 
 
 def mark_stopped(live: Path) -> None:
@@ -501,16 +522,53 @@ def save_receipts(live: Path, groups: dict) -> bool:
     return True
 
 
+@contextmanager
+def receipt_lock(live: Path):
+    """Coordinate concurrent PostToolUse, Stop and terminal deliveries without an unbounded wait."""
+    try:
+        fd = mark_lock(live, ".receipt.lock", create=True)
+    except OSError:
+        yield False
+        return
+    try:
+        deadline = time.monotonic() + .25
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() < deadline:
+                    time.sleep(.005)
+                    continue
+                yield False
+                return
+            except OSError:
+                yield False
+                return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def track_receipts(live: Path, messages: list[dict]) -> None:
     ids = [m["id"] for m in messages if m["kind"] in BACKGROUND and IDENT.fullmatch(m.get("id", ""))]
     if ids:
-        groups = receipt_ids(live)
-        groups["pending"].extend(ids)
-        save_receipts(live, groups)
+        with receipt_lock(live) as locked:
+            if locked:
+                groups = receipt_ids(live)
+                groups["pending"].extend(ids)
+                save_receipts(live, groups)
 
 
 def check_receipts(live: Path, last: str) -> list[str]:
     """Confirm exact matches at Stop. Ask for each missing line once, then only check the next reply."""
+    if not (live / RECEIPTS).exists():
+        return []
+    with receipt_lock(live) as locked:
+        return _check_receipts(live, last) if locked else []
+
+
+def _check_receipts(live, last):
     groups = receipt_ids(live)
     if not groups["pending"] and not groups["reminded"]:
         return []
@@ -532,14 +590,18 @@ def check_receipts(live: Path, last: str) -> list[str]:
 
 def wake_lock(live: Path, create=False) -> int:
     """A run-local lock, held only by a live Claude async hook. A stale file never means 'listening'."""
+    return mark_lock(live, WAKE_LOCK, create)
+
+
+def mark_lock(live, name, create):
     flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
     if live.is_symlink():
         raise OSError("Unsafe live directory")
-    fd = os.open(live / WAKE_LOCK, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fd = os.open(live / name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         os.close(fd)
-        raise OSError("Unsafe idle watcher lock")
+        raise OSError("Unsafe notification lock")
     return fd
 
 
@@ -586,6 +648,7 @@ def waking(live: Path, paths) -> bool:
 
 
 RELAY_STATUS = ".terminal_relay_status.json"
+WATCH_STATUS = ".background_watch.json"
 RELAY_FRESH = 90
 RELAY_REASONS = {
     "ready": "the terminal relay is ready to deliver",
@@ -614,9 +677,40 @@ def relay_waiting_reason(live: Path, since: float) -> str:
     return RELAY_REASONS.get(relay_status(live, since), "")
 
 
+def watch_status(live: Path) -> dict | None:
+    """Only counters and freshness from the capsule monitor, never text from the run."""
+    mark = read_mark(live, WATCH_STATUS)
+    if not isinstance(mark, dict) or not moment(mark.get("at")):
+        return None
+    counts = {}
+    for field in ("active", "attention", "recovered", "reminders"):
+        value = mark.get(field)
+        if type(value) is not int or not 0 <= value <= 10**9:
+            return None
+        counts[field] = value
+    status = "retrying" if mark.get("retrying") else "ok"
+    if not 0 <= time.time() - mark["at"] <= RELAY_FRESH:
+        status = "stale"
+    return dict(counts, status=status, at=mark["at"])
+
+
 def idle_delivery(live: Path, agent: str) -> str | None:
     """Can a parent safely yield its turn? A Remote Control user may never touch the PTY."""
-    if os.environ.get("AGENTRUN_TERMINAL_RELAY") == "0" or len(pending(live)) >= PENDING_LIMIT:
+    paths = pending(live)
+    if os.environ.get("AGENTRUN_TERMINAL_RELAY") == "0" or len(paths) >= PENDING_LIMIT:
+        return None
+    # A live listener is a poor reason to yield again if it already missed delivery.
+    for path in paths:
+        try:
+            if time.time() - path.lstat().st_ctime > RELAY_FRESH:
+                return None
+        except OSError:
+            continue  # a hook claimed the message during the check
+    unconfirmed_at = read_mark(live, UNCONFIRMED)
+    if isinstance(unconfirmed_at, dict) and moment(unconfirmed_at.get("at")) > stopped_at(live):
+        return None
+    monitor = watch_status(live)
+    if monitor and monitor["status"] != "ok":
         return None
     if agent == "claude":
         return "claude_hook" if wake_armed(live) else None
@@ -772,6 +866,11 @@ def send_command(argv: list[str]) -> int:
                 messages = sorted(delivered(run / "live") + [m for m in map(read, pending(run / "live")) if m],
                                   key=lambda m: m.get("created_at", 0))
                 print(label)
+                monitor = watch_status(run / "live")
+                if monitor:
+                    status = {"ok": "稼働中", "retrying": "再試行中", "stale": "更新停止"}[monitor["status"]]
+                    print(f"  通知の照合 {status}（{stamp(monitor['at'])}）  実行中 {monitor['active']}件  "
+                          f"要確認 {monitor['attention']}件  復旧 {monitor['recovered']}件  再通知 {monitor['reminders']}件")
                 if any("delivered_at" not in m for m in messages):
                     print("  配達待ちの状態: " + (relay_status(run / "live") or "最近の端末記録なし"))
                 confirmed = receipt_ids(run / "live")["seen"]

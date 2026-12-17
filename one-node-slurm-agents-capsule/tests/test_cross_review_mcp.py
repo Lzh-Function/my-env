@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -22,12 +23,18 @@ import test_cross_review as fixtures
 class ServiceTests(unittest.TestCase):
     """A real review service on a socket, with fake provider processes."""
 
+    interactive = False
+
     def setUp(self):
         self.fixture = fixtures.CrossReviewTests(
             "test_idempotency_and_stale_question_rejection"
         )
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
+        if self.interactive:
+            import inbox
+            (self.fixture.run / "live").mkdir()
+            (self.fixture.run / "prompt.txt").write_text(inbox.INTERACTIVE_PROMPT)
         self.endpoint = self.fixture.root / "service.sock"
         config = self.fixture.root / "service.json"
         config.write_text(json.dumps(self.fixture.config))
@@ -48,6 +55,8 @@ class ServiceTests(unittest.TestCase):
                 self.fail("Review service failed to start")
             time.sleep(0.02)
         self.env = dict(os.environ, AGENT_REVIEW_SOCKET=str(self.endpoint))
+        if self.interactive:
+            self.env.update(AGENTRUN_DIR=str(self.fixture.run), AGENTRUN_ROLE="orchestrator")
 
     def stop_service(self):
         self.service.terminate()
@@ -88,6 +97,21 @@ class CLIReviewTests(ServiceTests):
         self.assertIn("agent-review recheck " + ident, done["next"])
 
 
+class InteractiveReviewTests(ServiceTests):
+    interactive = True
+
+    def test_interactive_run_wait_and_reply_keep_the_round_and_result(self):
+        question = self.cli("run", "--request-id", "start", "--brief", str(self.fixture.brief),
+                            "--reviewers", "codex", "--wait")
+        self.assertEqual(question["status"], "waiting_reply", question)
+        ident = question["review_id"]
+        self.assertEqual(self.cli("wait", ident)[0]["status"], "waiting_reply")
+        result = self.cli("reply", ident, "--request-id", "answer", "--wait",
+                          "--message", '{"answers":[{"question_id":"q1","answer":"subject-wise"}]}')
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["review_id"], ident)
+
+
 class CLIWaitWarningTests(unittest.TestCase):
     """The CLI run against a stubbed socket call, no service."""
 
@@ -125,6 +149,36 @@ class CLIWaitWarningTests(unittest.TestCase):
             with self.subTest(status=status):
                 self.assertEqual(client.summary({"review_id": "review-1", "status": status})["next"],
                                  "still running: agent-review wait review-1 --timeout 540 again")
+
+    def test_interactive_second_reviewer_can_wake_the_parent_first(self):
+        import parent_wait
+
+        loader = SourceFileLoader("agent_review_client", str(fixtures.RUNTIME / "agent-review"))
+        client = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(client)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        live = Path(temp.name)
+        first, second = ("review-" + c * 32 for c in "ab")
+        states = [{"review_id": key, "status": "running", "cursor": 1} for key in (first, second)]
+        for state in states:
+            parent_wait.publish(live, state["review_id"], "running")
+
+        def events(action, params):
+            self.assertEqual((action, params["wait_seconds"]), ("events", 0))
+            status = next(i["status"] for i in parent_wait.work(live) if i["id"] == params["review_id"])
+            return {"review_id": params["review_id"], "status": status}
+
+        client.call = events
+        question = threading.Timer(.1, parent_wait.publish, (live, second, "waiting_reply"))
+        question.start()
+        self.addCleanup(question.join)
+        started = time.monotonic()
+        with patch.object(parent_wait, "HEARTBEAT", 5), patch.object(parent_wait, "CHECK_SECONDS", .02):
+            results = client.await_reviews(states, live)
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual([s["status"] for s in results], ["running", "waiting_reply"])
+        self.assertIn("wait-any", client.summary(results[0])["next"])
 
 
 @unittest.skipUnless(

@@ -14,6 +14,7 @@ import inbox
 import parent_artifact
 import parent_discovery
 import parent_process
+import parent_wait
 import safe_files
 import scoped_edits
 import task_notice
@@ -34,7 +35,7 @@ from shared_workspace import (
 )
 from task_pool import TaskPool
 
-ACTIONS = {"policy", "list", "search", "process", "read", "read_artifact", "session_log", "task", "task_status", "task_wait",
+ACTIONS = {"policy", "list", "search", "process", "read", "read_artifact", "session_log", "wait_any", "task", "task_status", "task_wait",
            "task_result", "task_control"}
 LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
@@ -272,6 +273,9 @@ class Coordinator:
             self.changed.notify_all()
         if "notice_seq" in task:
             self.notices.send(task)
+        else:
+            parent_wait.publish(self.service.live, task["task_id"], status if status in LIVE else None,
+                                depends_on=task["depends_on"])
 
     def check_notices(self):
         with self.pool.lock:
@@ -327,6 +331,9 @@ class Coordinator:
         return self.tasks[key]
 
     def call(self, action, args):
+        if action == "wait_any":
+            keys(args, "timeout", action)
+            return parent_wait.wait(self.service.live, **args)
         if action == "process":
             keys(args, "name tail", action)
             require("name" in args, "Supply a procwatch process name")
@@ -360,10 +367,12 @@ class Coordinator:
             ready = hooks_ready(self.service.runs)
             return dict(policy_digest=policy.digest, enabled=policy.enabled, hooks_ready=ready,
                         idle_delivery=inbox.idle_delivery(self.service.live, self.service.config["worker_agent"]),
+                        background_watch=inbox.watch_status(self.service.live),
                         available_actions=sorted(ACTIONS),
                         report_limit_bytes=task_report.LIMIT,
-                        waiting="Do not poll status. For await_notice, yield the turn for inbox delivery. "
-                                "For task_wait, wait once on all active IDs with agent-delegate task-wait ID ...",
+                        waiting="Do independent work or use agent-delegate wait-any --timeout 300 once in the "
+                                "foreground for tasks, reviews and procwatch. No Monitor or status loops. "
+                                "For task_wait, agent-delegate task-wait ID ... also waits on specific tasks.",
                         quarantined=self.pool.quarantine,
                         hook_setup=None if ready else HOOK_SETUP,
                         investigation="Concurrent on captured files or selected subdirectories. No child commands. "

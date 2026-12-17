@@ -917,6 +917,9 @@ class DelegateConfigTests(unittest.TestCase):
         worker = json.loads((ROOT / "agents/claude/settings.json").read_text())
         self.assertEqual(settings["attribution"], worker["attribution"])
         wiring = self.worker_wiring(worker["hooks"]["PreToolUse"])
+        # Interactive parents distinguish Monitor from Bash to avoid an orphaned lease.
+        # A delegate still denies Monitor outright with its own guard.
+        wiring["Bash"] = wiring.pop("Bash|Monitor")
         groups = settings["hooks"]["PreToolUse"]
         self.assertEqual({g["matcher"]: self.names(h["command"] for h in g["hooks"]) for g in groups},
                          dict(self.expected(wiring, "Bash", "Read|Grep|Glob", "Edit|Write|NotebookEdit"),

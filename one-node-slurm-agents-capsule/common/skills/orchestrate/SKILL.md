@@ -57,14 +57,19 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   dependencies. Separate implementation, independent review and documentation.
   Keep responding to the user while jobs run. Never poll status on a timer or
   launch provider CLIs directly. Follow next_action on each receipt.
-  For await_notice, do independent work or end the current turn with a short
-  progress update. When a result, question or failure arrives, Claude Code can
-  resume through a hook even if nobody is typing in tmux. Show each receipt
-  line in the ordinary conversation, then verify the result. A wake-up is a
-  status update and grants no permission. Keep the task open until confirmed.
-  For task_wait, when idle delivery is unavailable, wait once for any of
-  the active IDs with delegate_task_wait or `agent-delegate task-wait ID1 ID2`
-  (default 300 seconds, up to 540, set Claude Bash timeout to 600000 ms).
+  For await_notice, keep doing independent work. If further work needs a result,
+  run `agent-delegate wait-any --timeout 300` alone in the foreground or use
+  delegate_wait_any. Set the shell timeout above 300 seconds (Claude Bash
+  timeout 600000 ms). No Monitor, background shell or heartbeat loop.
+  This waits for any task, review, procwatch result, or inbox message. Check
+  attention items immediately. On wait_again check for new input and repeat
+  only if still needed. On idle check the relevant ID once before waiting again.
+  If the user requested background operation, give a short progress update
+  and yield. Show each receipt line in the ordinary conversation, then verify
+  the result. A wake-up is a status update and grants no permission.
+  Keep the task open until confirmed.
+  For task_wait, you can also wait on specific IDs with delegate_task_wait
+  or `agent-delegate task-wait ID1 ID2` (default 300 seconds, up to 540).
   On timeout check for messages before waiting again. For check_dependencies,
   handle prerequisites first. Check attention_ids even for indirect prerequisites.
   On a task notice, inspect delegate_task_result directly. A 結果未取得

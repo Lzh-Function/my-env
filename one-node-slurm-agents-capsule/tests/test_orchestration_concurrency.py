@@ -565,8 +565,13 @@ class ParentConcurrency(Configured):
         log = "/runs/live/processes/cell64.log"
         (proc / "cell64.json").write_text(json.dumps({"name": "cell64", "log": log, "exit_code": 1}))
         (proc / "cell64.log").write_text("異常終了\n")
+        import inbox
+        (self.runs / "prompt.txt").write_text(inbox.INTERACTIVE_PROMPT)
+        paths = self.root / "delegate-paths.json"
+        paths.write_text(json.dumps({"runs": str(self.runs)}))
         params = StdioServerParameters(command=sys.executable, args=[str(fixtures.RUNTIME / "delegate_mcp.py")],
                                        env={"AGENTRUN_ROLE": "orchestrator",
+                                            "AGENTRUN_DELEGATE_PATHS": str(paths),
                                             "AGENTRUN_DELEGATE_RUNTIME": str(self.socket_dir)})
         waiting = threading.Event()
         catalog, release = threading.Event(), threading.Event()
@@ -588,7 +593,7 @@ class ParentConcurrency(Configured):
                         ClientSession(reader, writer) as session):
                 await session.initialize()
                 names = {tool.name for tool in (await session.list_tools()).tools}
-                self.assertTrue({"delegate_list", "delegate_search", "delegate_process"} <= names)
+                self.assertTrue({"delegate_list", "delegate_search", "delegate_process", "delegate_wait_any"} <= names)
 
                 async def call(action, **args):
                     reply = await session.call_tool(f"delegate_{action}", args)
@@ -611,6 +616,7 @@ class ParentConcurrency(Configured):
                     key = job["task_id"]
                     # The same MCP session must still process tools during a long wait.
                     pending = asyncio.create_task(call("task_wait", task_ids=[key], timeout=10))
+                    changes = asyncio.create_task(call("wait_any", timeout=10))
                     self.assertTrue(await asyncio.to_thread(waiting.wait, 5))
                     chapter = "docs/benchmark-plan-tex/methods.tex"
                     entries = await call("list", path="docs", recursive=True)
@@ -621,10 +627,17 @@ class ParentConcurrency(Configured):
                     self.assertEqual(result["exit_code"], 1)
                     self.assertEqual(result, await call("read_artifact", path=log))
                     self.assertFalse(pending.done(), "MCP blocked parent calls until task_wait timed out")
+                    self.assertFalse(changes.done(), "Cross-service wait returned during an active task")
+                    inbox.put(self.runs / "live", "process", "cell64 ended", process="cell64", exit_code=1)
+                    self.assertTrue((await changes)["inbox_pending"])
+                    self.assertFalse(pending.done())
+                    inbox.take(self.runs / "live", "hook-midturn")
                 waited = await pending
                 self.assertFalse(waited["timed_out"])
                 self.assertEqual(waited["attention_ids"], [key])
+                self.assertEqual((await call("wait_any"))["attention"][0]["id"], key)
                 self.assertEqual((await call("task_result", task_id=key))["status"], "verified")
+                self.assertFalse((await call("wait_any"))["attention"])
                 confirmed = await call("task_control", task_id=key, operation="confirm", message="Checked inputs")
                 self.assertEqual(confirmed["status"], "completed")
 

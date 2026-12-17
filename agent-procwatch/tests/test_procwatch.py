@@ -6,9 +6,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "bin/procwatch"
+sys.path.insert(0, str(ROOT))
 
 
 class ProcwatchTest(unittest.TestCase):
@@ -54,6 +56,22 @@ class ProcwatchTest(unittest.TestCase):
         self.assertEqual((record["exit_code"], record["seen"]), (3, True))
         self.assertIn("終了（exit 3）", self.cli("list"))
         self.assertIn("実行中のプロセスはありません", self.cli("list", "--running"))
+
+    def test_interactive_parent_gets_a_finite_default_without_stopping_the_job(self):
+        from agent_procwatch import cli
+
+        record = {"name": "train", "pid": os.getpid(), "started_epoch": 1000}
+        self.state.mkdir()
+        path = self.state / "train.json"
+        path.write_text(json.dumps(record))
+        with patch.dict(os.environ, PROCWATCH_DIR=str(self.state), AGENTRUN_ROLE="worker",
+                        PROCWATCH_NOTIFY_INBOX=str(self.root / "inbox")), \
+                patch.object(cli.time, "monotonic", side_effect=[100., 400.]), patch.object(cli, "out") as out:
+            self.assertEqual(cli.wait(["train"], None), 124)
+            self.assertIn("wait-any", out.call_args.args[0])
+        self.assertEqual(self.record("train"), record)
+        for value in ("inf", "nan"):
+            self.cli("wait", "train", "--timeout", value, expected=2)
 
     def test_a_running_name_is_refused_and_a_finished_one_is_kept_aside(self):
         self.cli("start", "job", "--", "sleep", "30")
@@ -151,21 +169,30 @@ class ProcwatchTest(unittest.TestCase):
                 time.sleep(0.2)
             return [json.loads(p.read_text()) for p in sorted(inbox.glob("*.json"))] if inbox.is_dir() else []
 
-        self.cli("start", "train", "--", "bash", "-c", "exit 3", PROCWATCH_NOTIFY_INBOX=str(inbox))
+        guidance = self.cli("start", "train", "--", "bash", "-c", "exit 3",
+                            PROCWATCH_NOTIFY_INBOX=str(inbox), AGENTRUN_ROLE="orchestrator")
+        self.assertIn("agent-delegate process train", guidance)
+        self.assertIn("agent-delegate wait-any --timeout 300", guidance)
         [message] = notices(1)
         self.assertEqual((message["kind"], message["from"], message["process"]), ("process", "procwatch", "train"))
         self.assertEqual(message["exit_code"], 3)
+        self.assertEqual(message["started_epoch"], self.record("train")["started_epoch"])
+        self.assertEqual(message["id"], self.record("train")["notification_id"])
+        self.assertLessEqual(message["started_epoch"], message["ended_epoch"])
         self.assertLessEqual(message["ended_epoch"], message["created_at"])
         self.assertIn("プロセス train が終了しました（exit 3）。ログ: ", message["text"])
         self.assertTrue(message["id"].endswith(".json") is False and len(message["id"]) > 20)
         # Seen in the foreground (`run`) or by `wait`: nothing to announce.
         self.cli("run", "--name", "quick", "--", "true", PROCWATCH_NOTIFY_INBOX=str(inbox))
-        self.cli("start", "waited", "--", "sleep", "0.5", PROCWATCH_NOTIFY_INBOX=str(inbox))
+        guidance = self.cli("start", "waited", "--", "sleep", "0.5", PROCWATCH_NOTIFY_INBOX=str(inbox),
+                            AGENTRUN_ROLE="worker")
+        self.assertIn("procwatch status waited", guidance)
+        self.assertIn("agent-delegate wait-any", guidance)
         self.cli("wait", "waited")
         time.sleep(4)
         self.assertEqual(len(notices(1, timeout=0)), 1)
         # Without the setting (outside agentrun, or a batch run) nothing is written.
-        self.cli("start", "plain", "--", "true")
+        self.assertIn("procwatch wait plain", self.cli("start", "plain", "--", "true"))
         time.sleep(4)
         self.assertEqual(len(notices(1, timeout=0)), 1)
 

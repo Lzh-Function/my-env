@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 
 import inbox
+import parent_wait
 import safe_files
 from agent_cli import (DEFAULT_REVIEWER, EFFORT_NAME, IDENT, MODEL_NAME, PROVIDERS, ProviderError, Reviewer,
                        cleanup_recorded_processes)
@@ -367,6 +368,7 @@ class Reviews:
         if self.interactive:
             ident = state["review_id"]
             self.notices.pop(ident, None)
+            parent_wait.publish(self.run / "live", ident, None if kind == "cancelled" else state["status"])
             if kind in ("question", "review_result", "failed", "timeout"):
                 self.notices[ident] = time.monotonic() + NOTICE_GRACE
         return value
@@ -405,7 +407,7 @@ class Reviews:
                 state = self.get(params["review_id"])
                 if action == "status":
                     result = self.public(state)
-                    self.notices.pop(state["review_id"], None)
+                    self.observed(state)
                     return result
                 cursor = int(params.get("after", 0))
                 deadline = time.monotonic() + min(
@@ -424,7 +426,7 @@ class Reviews:
                     self.public(state),
                     events=[r for r in records if r["sequence"] > cursor],
                 )
-                self.notices.pop(state["review_id"], None)
+                self.observed(state)
                 return result
             if action not in ("run", "reply", "recheck", "retry", "cancel", "extend"):
                 raise ValueError("Unknown review operation")
@@ -834,6 +836,12 @@ class Reviews:
         self.jobs[state["review_id"]] = (job, cancelled)
         job.start()
 
+    def observed(self, state):
+        ident = state["review_id"]
+        self.notices.pop(ident, None)
+        if self.interactive and state["status"] in TERMINAL | {"waiting_reply"}:
+            parent_wait.publish(self.run / "live", ident, None)
+
     def tick(self):
         with self.lock:
             for ident, due in list(self.notices.items()):
@@ -842,12 +850,13 @@ class Reviews:
                 status = self.rounds[ident]["status"]
                 # Only service-generated fields. The reviewer message stays in the review.
                 try:
-                    inbox.put(self.run / "live", "review",
-                              f"Review {ident} {status}. Check agent-review status {ident}.",
-                              review_id=ident, outcome=status)
+                    message = inbox.put(self.run / "live", "review",
+                                        f"Review {ident} {status}. Check agent-review status {ident}.",
+                                        review_id=ident, outcome=status)
                 except (inbox.InboxError, OSError):
                     self.notices[ident] = time.monotonic() + 10  # e.g. a full inbox
                 else:
+                    parent_wait.publish(self.run / "live", ident, status, message["id"])
                     self.notices.pop(ident)
             for state in self.rounds.values():
                 if (

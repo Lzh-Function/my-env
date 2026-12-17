@@ -1850,7 +1850,7 @@ render_codex_requirements_toml() {
                     $g.entries[] |
                     "[[hooks." + $e + ".hooks]]\ntype = \"command\"\ncommand = " +
                     (($prefix + "worker_hook.py " + $prefix + .script) | @json) +
-                    "\ntimeout = 30\n\n"
+                    (if $e == "Interrupt" then "\ntimeout = 3\n\n" else "\ntimeout = 30\n\n" end)
                 )
             )
         ' "$manifest"
@@ -2128,6 +2128,8 @@ command_validate() {
         runtime/agentrun/run_settings.py \
         runtime/agentrun/common_util.py \
         runtime/agentrun/inbox.py \
+        runtime/agentrun/parent_wait.py \
+        runtime/agentrun/background_watch.py \
         runtime/agentrun/overseer_shared.py \
         runtime/agentrun/review_inputs.py \
         runtime/agentrun/history.py \

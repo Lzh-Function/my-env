@@ -506,6 +506,7 @@ class EndToEnd(Fixture):
         self.assertEqual(list((self.runs / "delegations").glob("d-*")), [])
 
     def test_batch_runs_get_no_inbox_notice(self):
+        import parent_wait
         for interactive in (True, False):
             with self.subTest(interactive=interactive):
                 shutil.rmtree(self.runs / "live/inbox", ignore_errors=True)
@@ -522,6 +523,9 @@ class EndToEnd(Fixture):
                 self.assertIn(ident, text)
                 self.assertIn('"made-by-codex.txt"', text)
                 self.assertNotIn("SECRET-TEXT", text)  # never the delegate's own words
+                self.assertEqual(parent_wait.wait(service.live, 1)["attention"][0]["id"], ident)
+                service.call("result", {"id": ident})
+                self.assertFalse(parent_wait.wait(service.live, 1)["attention"])
 
     def test_overseer_sessions_are_refused(self):
         (self.runs / "overseer.json").write_text("{}")
@@ -1644,14 +1648,18 @@ class TurnChecks(Fixture):
             with self.subTest(interactive=interactive):
                 service = self.service(interactive=interactive)
                 ident = self.start(service, "codex", "mode=hang")
-                self.assertIn("agent-delegate wait " + ident, service.call("status", {"id": ident})["next"])
+                first = service.call("status", {"id": ident})
                 with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"), patch.object(delegate.inbox, "wake_armed", return_value=True):
-                    step = service.call("status", {"id": ident})["next"]
+                    second = service.call("status", {"id": ident})
+                step = second["next"]
                 if interactive:
-                    self.assertTrue(step.startswith("still running: tell the user the ID " + ident
-                                                    + " and end your turn"), step)
-                    self.assertNotIn("agent-delegate wait", step)
+                    self.assertIsNone(first["idle_delivery"])
+                    self.assertEqual(second["idle_delivery"], "claude_hook")
+                    self.assertEqual(first["next"], step)
+                    self.assertIn("agent-delegate wait-any --timeout 300", step)
+                    self.assertIn("agent-delegate result " + ident, step)
                 else:
+                    self.assertEqual(first["next"], step)
                     self.assertEqual(step, "wait: agent-delegate wait " + ident + " --timeout 540 (exit code 124: "
                                            "still running)")
                 service.call("cancel", {"id": ident})

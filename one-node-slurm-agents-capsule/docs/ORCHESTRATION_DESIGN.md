@@ -90,12 +90,15 @@ delegate_process(name, tail?)
 delegate_task(task, capability, paths?, depends_on?, acceptance?, request_id?, size?, parallel?, effort?)
   -> {task_id, status, resolved_profile, next_action}
 delegate_task_status(task_id?, plan_id?, wait_seconds?)
+delegate_wait_any(timeout?)
 delegate_task_wait(task_ids, timeout?)
 delegate_task_result(task_id)
 delegate_task_control(task_id, operation, message?, request_id?, ...)
 ```
 
-Read-only tasks accept explicitly selected subdirectories. The service expands eligible paths once, with a hard budget of 256 files and 16 MiB. It records the exact inputs and skipped entry counts. Explicitly supplying a directory on replan selects it again. Writers and their mandatory reviews retain exact file scopes of up to 64 files and 2 MiB. Searches are paged and literal. Process inspection reads only this run's matching procwatch records and default logs, without following configured paths or marking notifications seen.
+Read-only tasks accept explicitly selected subdirectories. The service expands eligible paths once, with a hard budget of 256 files and 16 MiB. It records the exact inputs and skipped entry counts. Explicitly supplying a directory on replan selects it again. Writers and their mandatory reviews retain exact file scopes of up to 64 files and 2 MiB. Searches are paged and literal. Process inspection reads only this run's matching procwatch records and default logs, without following configured paths or changing procwatch's own seen flag. A successful terminal read records the exact process generation separately to retire its reminder.
+
+Interactive parents can use `delegate_wait_any` or a standalone `agent-delegate wait-any --timeout 300` across orchestration tasks, legacy delegations, cross-reviews, procwatch and the inbox. This wait reads run-local state without the service socket or a workspace lease. It returns on a change needing attention or after 1–540 seconds. A Stop hook checks unfinished work and unread results even when a notice was claimed. The capsule separately reconciles missing process notices and prompts once for results still unread after delivery. Neither path accepts a result or restarts a job. See [session messages](SESSION_MESSAGES_DESIGN.md).
 
 The default invocation is task + capability. The runtime resolves route, mode, provider, model, effort, reviewer and defaults, creates stable IDs, and records the policy revision. Reuse existing request_id machinery; if the client omits an id, create one server-side and return it. Do not promise deduplication across lost responses without a stable client request key; include one for retryable transport calls. A repeated request key with a different payload is rejected. Maintain legacy delegate_start and CLI flags; do not break existing callers.
 

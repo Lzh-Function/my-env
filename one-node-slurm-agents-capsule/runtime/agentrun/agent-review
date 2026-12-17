@@ -67,7 +67,8 @@ def summary(state):
         short["question"] = {"message_id": question.get("message_id"),
                              "questions": (question.get("payload") or {}).get("questions")}
     if state.get("status") in NEXT:
-        short["next"] = NEXT[state["status"]].replace("REVIEW_ID", state.get("review_id", "REVIEW_ID"))
+        ident = state.get("review_id", "REVIEW_ID")
+        short["next"] = state.get("next") or NEXT[state["status"]].replace("REVIEW_ID", ident)
     return short
 
 
@@ -81,8 +82,43 @@ def follow(state, deadline=math.inf, ident=None):
     return state
 
 
-def wait_for(ident, deadline):
-    return follow(call("status", {"review_id": ident}), deadline, ident)
+def interactive_live():
+    if os.environ.get("AGENTRUN_ROLE") in ("worker", "orchestrator"):
+        import inbox
+        run = Path(os.environ.get("AGENTRUN_DIR", "/runs"))
+        if not (run / "overseer.json").exists() and inbox.interactive(run):
+            return run / "live"
+    return None
+
+
+def await_reviews(states, live):
+    """Use one shared deadline for all the requested reviews. Preserve synchronous batch operation."""
+    deadline = math.inf
+    refresh = False
+    if live is not None:
+        import parent_wait
+        # A question in the second review must not wait for the first reviewer to finish.
+        # An older service may not have published any indicators. Fall back to a bounded follow.
+        deadline = time.monotonic() + parent_wait.HEARTBEAT
+        tracked = {item["id"] for item in parent_wait.work(live)}
+        if any(state["status"] not in ("prepared", "running") for state in states):
+            deadline = 0
+        elif all(state["review_id"] in tracked for state in states):
+            parent_wait.wait(live, parent_wait.HEARTBEAT)
+            refresh = True
+    results = []
+    for state in states:
+        if refresh:
+            result = call("events", {"review_id": state["review_id"], "after": state["cursor"], "wait_seconds": 0})
+        else:
+            result = follow(state, deadline)
+        # Only the start response carries the in_place delegation warning.
+        if "warning" in state:
+            result["warning"] = state["warning"]
+        if live is not None and result["status"] in ("prepared", "running"):
+            result["next"] = "Still running. Handle any new updates, then use agent-delegate wait-any --timeout 300."
+        results.append(result)
+    return results
 
 
 def main():
@@ -94,7 +130,7 @@ def main():
     models.add_argument("--refresh", action="store_true", help="Ignore the 10-minute cache")
     waiting = sub.add_parser("wait", help="Wait until reviews ask a question or end; print a short summary")
     waiting.add_argument("review_ids", nargs="+")
-    waiting.add_argument("--timeout", type=float, default=1800, help="Seconds to wait at most (default 1800)")
+    waiting.add_argument("--timeout", type=float, help="Seconds to wait at most (default 300 interactive, 1800 batch)")
     for action in ("run", "reply", "recheck", "retry", "status", "events", "cancel", "extend"):
         p = sub.add_parser(action)
         if action != "run":
@@ -155,9 +191,17 @@ def main():
             ],
         )
     if action == "wait":
-        deadline = time.monotonic() + params["timeout"]
-        print(json.dumps([summary(wait_for(ident, deadline)) for ident in params["review_ids"]],
-                         ensure_ascii=False, indent=2))
+        timeout = params["timeout"]
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+            parser.error("--timeout must be finite and nonnegative")
+        ids = params["review_ids"]
+        live = interactive_live() if timeout is None else None
+        if live is not None:
+            states = await_reviews([call("status", {"review_id": ident}) for ident in ids], live)
+        else:
+            deadline = time.monotonic() + (1800 if timeout is None else timeout)
+            states = [follow(call("status", {"review_id": ident}), deadline, ident) for ident in ids]
+        print(json.dumps([summary(s) for s in states], ensure_ascii=False, indent=2))
         return
     wait = params.pop("wait", False)
     if action in ("run", "models") and params.get("reviewers") is not None:
@@ -177,19 +221,11 @@ def main():
             params[key] = json.loads(text)
     result = call(action, {k: v for k, v in params.items() if v is not None})
 
-    def await_result(state):
-        if not wait:
-            return state
-        followed = follow(state)
-        # Only the start response carries the in_place delegation warning; keep it.
-        if "warning" in state:
-            followed["warning"] = state["warning"]
-        return followed
-
-    if "reviews" in result:
-        result = {"reviews": [await_result(item) for item in result["reviews"]]}
-    else:
-        result = await_result(result)
+    if wait:
+        if "reviews" in result:
+            result["reviews"] = await_reviews(result["reviews"], interactive_live())
+        else:
+            result, = await_reviews([result], interactive_live())
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

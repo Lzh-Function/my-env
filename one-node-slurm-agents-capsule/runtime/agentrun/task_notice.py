@@ -4,6 +4,7 @@ import json
 import time
 
 import inbox
+import parent_wait
 import safe_files
 
 CHECK_INTERVAL = 10
@@ -28,6 +29,7 @@ class Notices:
         mark = {"sequence": task["notice_seq"], "run_id": self.service.run_id,
                 "status": status, "message_id": message_id, "at": time.time()}
         self.records[key] = mark
+        parent_wait.publish(self.service.live, key, None if status == "retrieved" else task["status"], message_id)
         try:
             safe_files.write(self.path(key), json.dumps(mark), self.service.store)
         except (OSError, safe_files.UnsafePath):
@@ -45,6 +47,8 @@ class Notices:
         if (isinstance(mark, dict) and mark.get("sequence") == task["notice_seq"]
                 and mark.get("status") in ("posted", "reminded", "retrieved")):
             self.records[key] = mark
+            parent_wait.publish(self.service.live, key, None if mark["status"] == "retrieved" else task["status"],
+                                mark.get("message_id") if mark.get("run_id") == self.service.run_id else None)
             if mark["status"] != "posted":
                 return
         self.waiting.add(key)
@@ -71,6 +75,8 @@ class Notices:
                                review_round=task["round"], result_reminder=reminder)
         except (inbox.InboxError, OSError):
             # Preserve any original ID while a reminder cannot fit. Retry when space is available.
+            if not reminder:
+                parent_wait.publish(self.service.live, key, status)
             self.waiting.add(key)
             return
         self.record(task, "reminded" if reminder else "posted", notice["id"])
@@ -97,15 +103,6 @@ class Notices:
             if not mark:
                 self.send(task)  # initial enqueue failed or the service stopped before enqueue
                 continue
-            message = None
-            if mark.get("run_id") == self.service.run_id:
-                message = inbox.state(self.service.live, mark.get("message_id"))
-            if message:
-                # A consumer can exit after rename and before stamping delivered_at.
-                pending = inbox.folder(self.service.live) / (mark["message_id"] + ".json")
-                if "delivered_at" not in message and pending.is_file():
-                    continue
-                delivered = inbox.moment(message.get("delivered_at")) or inbox.moment(mark.get("at"))
-                if 0 <= time.time() - delivered < RESULT_GRACE:
-                    continue
-            self.send(task, reminder=True)
+            if (mark.get("run_id") != self.service.run_id or
+                    inbox.follow_up_due(self.service.live, mark.get("message_id"), mark.get("at"), RESULT_GRACE)):
+                self.send(task, reminder=True)

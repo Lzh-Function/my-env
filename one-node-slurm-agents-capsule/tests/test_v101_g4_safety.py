@@ -255,7 +255,8 @@ class ManifestTests(unittest.TestCase):
             toml += f"[[hooks.{g['event']}]]\n" + (f'matcher = "{g["matcher"]}"\n' if g.get("matcher") else "") + "\n"
             for e in g["entries"]:
                 toml += (f"[[hooks.{g['event']}.hooks]]\ntype = \"command\"\n"
-                         f"command = {json.dumps(prefix + 'worker_hook.py ' + prefix + e['script'])}\ntimeout = 30\n\n")
+                         f"command = {json.dumps(prefix + 'worker_hook.py ' + prefix + e['script'])}\n"
+                         f"timeout = {3 if g['event'] == 'Interrupt' else 30}\n\n")
         self.assertEqual((ROOT / "agents/codex/requirements.toml").read_text(), toml)
         agy = json.loads((ROOT / "agents/antigravity/hooks.manifest.json").read_text())
         rendered = {}

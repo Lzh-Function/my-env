@@ -725,7 +725,7 @@ class SupportedAgentTests(unittest.TestCase):
                     and any(tool == name for name in group["matcher"].split("|"))
                     for entry in group["entries"]]
         claude = json.loads((ROOT / "agents/claude/hooks.manifest.json").read_text())
-        bash = [entry["script"] for group in claude["hooks"] if group["matcher"] == "Bash"
+        bash = [entry["script"] for group in claude["hooks"] if group["matcher"] == "Bash|Monitor"
                 and group["event"] == "PreToolUse" for entry in group["entries"]]
         self.assertEqual(scripts("PreToolUse", "run_command"), bash)
         for tool in ("read_file", "write_file", "edit_file"):

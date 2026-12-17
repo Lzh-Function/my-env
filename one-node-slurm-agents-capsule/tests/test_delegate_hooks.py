@@ -1270,7 +1270,7 @@ class WorkerHookTests(Base):
         spec.loader.exec_module(module)
         for agent, matcher in (("claude", "Bash"), ("codex", "Bash"), ("antigravity", "run_command")):
             manifest = json.loads((ROOT / f"agents/{agent}/hooks.manifest.json").read_text())
-            guards = {e["script"] for g in manifest["hooks"] if g["event"] == "PreToolUse" and g["matcher"] == matcher
+            guards = {e["script"] for g in manifest["hooks"] if g["event"] == "PreToolUse" and matcher in g["matcher"].split("|")
                       for e in g["entries"]}
             self.assertEqual(module.DELEGATE_HOOKS, guards | {"delegate_guard.py"}, agent)
             # Not a worker hook: every manifest lists it as ignored, none registers it.

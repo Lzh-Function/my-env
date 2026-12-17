@@ -2,7 +2,7 @@
   "hooks": [
     {
       "event": "PreToolUse",
-      "matcher": "Bash",
+      "matcher": "Bash|Monitor",
       "entries": [
         {"script": "block_dangerous_command.py"},
         {"script": "check_login_node.py"},
@@ -37,6 +37,13 @@
     {
       "event": "PostToolUse",
       "matcher": "Edit|Write|NotebookEdit|Read|Grep|Glob",
+      "entries": [
+        {"script": "record_file_changes.py"}
+      ]
+    },
+    {
+      "event": "PermissionDenied",
+      "matcher": "Bash|Edit|Write|NotebookEdit|Read|Grep|Glob",
       "entries": [
         {"script": "record_file_changes.py"}
       ]

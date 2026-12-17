@@ -650,8 +650,7 @@ class Messages:
         if not text:
             self.log("届ける本文がありませんでした: " + ", ".join(str(m.get("id")) for m in messages))
             return
-        if self.agent == "claude":
-            self.inbox.track_receipts(self.live, messages)
+        self.inbox.track_receipts(self.live, messages)
         self.write((PASTE_START + text + PASTE_END).encode("utf-8"))
         self.typed_ids = [str(m.get("id")) for m in messages]
         self.enter_at = time.monotonic() + SUBMIT_DELAY

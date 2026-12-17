@@ -79,7 +79,22 @@ def check_orchestrator(agent, hooks):
                 folder.mkdir(exist_ok=True)
                 log = folder / "cell64.log"
                 log.write_text("failed\n")
-                log.with_suffix(".json").write_text(json.dumps({"name": "cell64", "exit_code": 1, "log": str(log)}))
+                log.with_suffix(".json").write_text(json.dumps({"name": "cell64", "exit_code": 1, "log": str(log),
+                                                               "started_epoch": time.time() - 60,
+                                                               "ended_epoch": time.time() - 30}))
+                command = "agent-delegate wait-any --timeout 5"
+                hook_call("PreToolUse", "block_dangerous_command.py", command)
+                state = call("wait-any", "--timeout", "5")
+                assert any(entry["id"] == key for entry in state["active"]), state
+                assert any(entry["id"] == "cell64" and entry["exit_code"] == 1 for entry in state["attention"]), state
+                assert "active" not in json.loads(Path("/runs/orchestration/parent.json").read_text())
+                hook_call("PostToolUse", "record_file_changes.py", command)
+                # No primary notice was written. The launcher must recover it without a user turn.
+                deadline = time.monotonic() + 15
+                while not any(json.loads(f.read_text()).get("process") == "cell64"
+                              for f in Path("/runs/live/inbox").glob("[0-9]*.json")):
+                    assert time.monotonic() < deadline, "Missed procwatch recovery in the capsule"
+                    time.sleep(.1)
                 assert call("process", "cell64")["exit_code"] == 1
                 assert call("read-artifact", str(log))["content"] == "failed\n"
             finally:

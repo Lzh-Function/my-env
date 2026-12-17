@@ -1,4 +1,4 @@
-"""Parent-only view of this run's procwatch records. Never execute procwatch or mark a job seen."""
+"""Parent-only view of this run's procwatch records. Never execute procwatch or change its records."""
 import json
 import os
 import re
@@ -8,6 +8,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import inbox
 import parent_artifact
 import safe_files
 from review_snapshot import private, read_file
@@ -61,6 +62,23 @@ def _record(run, name):
     return record
 
 
+def generation(record):
+    """An acknowledgement follows this specific execution, never the next use of its name."""
+    return [inbox.moment(record.get("started_epoch")), inbox.moment(record.get("ended_epoch")),
+            record.get("exit_code"), record.get("signal")]
+
+
+def inspected(run, record, status):
+    # Keep the extension's own seen flag and primary notification semantics intact.
+    # Only a successful read of a terminal state suppresses our recovery reminder.
+    if status == "running" or not inbox.moment(record.get("started_epoch")):
+        return
+    try:
+        safe_files.write(run / "live/.process-checked" / record["name"], json.dumps(generation(record)), run)
+    except (OSError, ValueError):
+        pass
+
+
 def _chunks(run, filename):
     """Pin the default log. Stop at the initial EOF even when output is streaming."""
     parent = safe_files.open_dir(run, ("live", "processes"))
@@ -94,6 +112,7 @@ def _inspect(run, name, *, status_only=False, **page):
         "signal": record.get("signal"), "default_log": default, "parent_only": True,
     }
     if status_only:
+        inspected(run, record, result["status"])
         return result
     require(default, "Only the default procwatch log is available. Use process with tail=0 for status only.")
     try:
@@ -105,6 +124,7 @@ def _inspect(run, name, *, status_only=False, **page):
     current = _record(run, name)
     require(all(current.get(key) == record.get(key) for key in ("started_epoch", "log")),
             "Process changed during read. Check its current status.")
+    inspected(run, record, result["status"])
     return result
 
 

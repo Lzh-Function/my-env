@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -45,6 +46,18 @@ def out(text: str = "") -> None:
 # start and the detached supervisor
 # ---------------------------------------------------------------------------
 
+def interactive_parent() -> bool:
+    return (os.environ.get("AGENTRUN_ROLE") in ("orchestrator", "worker")
+            and bool(os.environ.get("PROCWATCH_NOTIFY_INBOX")))
+
+
+def next_step(name: str) -> str:
+    if interactive_parent():
+        check = "agent-delegate process" if os.environ["AGENTRUN_ROLE"] == "orchestrator" else "procwatch status"
+        return f"確認は {check} {name} ／ 待つ場合は agent-delegate wait-any --timeout 300 を単独で前面実行"
+    return f"確認は procwatch status {name} ／ 待つ場合は procwatch wait {name} --timeout 540"
+
+
 def start(name: str, command: list[str], log: str | None) -> int:
     record = launch(name, command, log)
     if record.get("error"):
@@ -53,7 +66,7 @@ def start(name: str, command: list[str], log: str | None) -> int:
         return 1
     out(f"開始しました: {name}（pid {record['pid']}）")
     out(f"ログ: {record['log']}")
-    out(f"確認: procwatch status {name} ／ 待つ: procwatch wait {name} --timeout 540")
+    out(next_step(name))
     return 0
 
 
@@ -149,7 +162,7 @@ def run(name: str | None, command: list[str], log: str | None, detach_after: flo
         if time.time() >= deadline:
             out()
             out(f"procwatch: {detach_after:g} 秒たってもまだ実行中なので、止めずに記録に引き継ぎました: {name}")
-            out(f"procwatch: 待つ: procwatch wait {name} --timeout 540 ／ 状態: procwatch status {name} ／ ログ: {record['log']}")
+            out(f"procwatch: {next_step(name)} ／ ログ: {record['log']}")
             return TIMEOUT_EXIT
         time.sleep(0.5)
 
@@ -195,8 +208,7 @@ def supervise(name: str) -> int:
                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as error:
             log.write(f"procwatch: 起動できませんでした: {error}\n".encode())
-            ended = store.update(name, exit_code=127, error=str(error), ended_at=store.now_text(), ended_epoch=time.time())
-            notify(ended)
+            finish(name, exit_code=127, error=str(error))
             return 0
         store.update(name, pid=child.pid, pgid=child.pid, pid_ticks=store.start_ticks(child.pid))
         while True:
@@ -205,26 +217,35 @@ def supervise(name: str) -> int:
                 break
             except InterruptedError:
                 continue
-    ended = {"ended_at": store.now_text(), "ended_epoch": time.time()}
-    notify(store.update(name, **({"signal": -code} if code < 0 else {"exit_code": code}), **ended))
+    finish(name, **({"signal": -code} if code < 0 else {"exit_code": code}))
     return 0
 
 
 NOTIFY_GRACE = 3.0  # `procwatch run` marks a result seen within half a second, `procwatch wait` within two
 
 
-def notify(ended: dict) -> None:
-    """Tell the agent's session that a process ended (PROCWATCH_NOTIFY_INBOX: an agentrun run's inbox).
+def finish(name: str, **outcome) -> None:
+    """Record the exit, then tell the agent's session (PROCWATCH_NOTIFY_INBOX: an agentrun run's inbox).
 
     Skipped when the agent already saw the result (`run` in the foreground, `wait`, `status`). The
     message is one JSON file, written as agentrun's runtime/agentrun/inbox.py expects; agentrun hands
     it to the agent through a hook or the idle session's relay.
     """
+    # Reserve the ID in the exit record, before any delivery attempt. The session can check this
+    # exact message even if a hook immediately moves it, without searching every past notification.
+    stamp = time.time()
     box = os.environ.get("PROCWATCH_NOTIFY_INBOX")
-    if not box:
+    ident = None
+    if box:
+        try:
+            ident = (time.strftime("%Y%m%dT%H%M%S", time.localtime(stamp)) + f"{int(stamp % 1 * 1e6):06d}-"
+                     + os.urandom(3).hex())
+        except OSError:
+            pass  # still record the exit, the parent can recover a missing notice
+    ended = store.update(name, **outcome, ended_at=store.now_text(), ended_epoch=stamp, notification_id=ident)
+    if not ident:
         return
     time.sleep(NOTIFY_GRACE)
-    name = ended["name"]
     record = store.read(name)
     if (not record or record.get("seen") or record.get("started_epoch") != ended.get("started_epoch")
             or record.get("ended_epoch") != ended.get("ended_epoch")):
@@ -243,9 +264,8 @@ def notify(ended: dict) -> None:
             return
         directory.mkdir(exist_ok=True)
         now = time.time()
-        ident = time.strftime("%Y%m%dT%H%M%S", time.localtime(now)) + f"{int(now % 1 * 1e6):06d}-" + os.urandom(3).hex()
         message = {"id": ident, "kind": "process", "text": text, "created_at": now, "from": "procwatch", "process": name}
-        message.update({key: record[key] for key in ("exit_code", "signal", "ended_epoch") if key in record})
+        message.update({key: record[key] for key in ("exit_code", "signal", "started_epoch", "ended_epoch") if key in record})
         temporary = directory / f".tmp-{os.getpid()}-{ident}.json"
         temporary.write_text(json.dumps(message, ensure_ascii=False), encoding="utf-8")
         temporary.replace(directory / f"{ident}.json")
@@ -317,20 +337,24 @@ def wait(names: list[str], timeout: float | None) -> int:
         if not targets:
             out("実行中のプロセスはありません。")
             return 0
-    deadline = None if timeout is None else time.time() + timeout
+    if timeout is None and interactive_parent():
+        timeout = 300
+    deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         current = [(store.read(name) or {"name": name}) for name in targets]
         states = [status(r) for r in current]
         if all(finished(s) or s == "elsewhere" for s in states):
             break
-        if deadline is not None and time.time() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             for record, state in zip(current, states):
                 out(describe(record, state))
                 if finished(state):
                     mark_seen(record, state)
-            out(f"待ち時間（{timeout:g} 秒）が過ぎました。まだ実行中のものがあります。続けて待つなら、同じ wait をもう一度実行してください。")
+            again = ("ほかの結果も一緒に待つには agent-delegate wait-any --timeout 300 を単独で前面実行してください。"
+                     if interactive_parent() else "続けて待つなら、同じ wait をもう一度実行してください。")
+            out(f"待ち時間（{timeout:g} 秒）が過ぎました。まだ実行中のものがあります。" + again)
             return TIMEOUT_EXIT
-        time.sleep(2 if deadline is None else max(0.05, min(2, deadline - time.time())))
+        time.sleep(2 if deadline is None else max(0.05, min(2, deadline - time.monotonic())))
     for record, state in zip(current, states):
         out(describe(record, state))
         last = store.tail(record.get("log"), 15)
@@ -520,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-n", "--lines", type=int, default=40)
     p = sub.add_parser("wait", help="終わるまで待つ（名前を省くと、実行中のすべて）")
     p.add_argument("names", nargs="*")
-    p.add_argument("--timeout", type=float, help="最長の待ち時間（秒）。過ぎたら終了コード 124")
+    p.add_argument("--timeout", type=float, help="最長の待ち時間（秒）。agentrun の対話中の親は既定300秒。過ぎたら終了コード 124")
     p = sub.add_parser("stop", help="止める（プロセスグループにシグナルを送る）")
     p.add_argument("name")
     p.add_argument("--signal", default="TERM")
@@ -538,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
     if options.action == "start":
         return start(options.name, command, options.log)
     if options.action == "run":
-        if options.detach_after <= 0:
+        if not math.isfinite(options.detach_after) or options.detach_after <= 0:
             parser.error("--detach-after は 0 より大きくしてください")
         return run(options.name, command, options.log, options.detach_after)
     if options.action == "list":
@@ -548,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     if options.action == "tail":
         return show_tail(options.name, options.lines)
     if options.action == "wait":
-        if options.timeout is not None and options.timeout < 0:
+        if options.timeout is not None and (not math.isfinite(options.timeout) or options.timeout < 0):
             parser.error("--timeout は 0 以上です")
         return wait(options.names, options.timeout)
     if options.action == "stop":

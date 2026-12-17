@@ -37,6 +37,18 @@ def supported(module, run):
     return bool(version and tuple(map(int, version.groups())) >= (2, 1, 287))
 
 
+def updates(module, live):
+    """A previous wake for one unclaimed update must not hide a later arrival."""
+    paths = module.pending(live)
+    if not paths:
+        return []
+    mark = module.read_mark(live, module.WAKE_REQUEST)
+    covered = (mark.get("ids") if isinstance(mark, dict) and module.moment(mark.get("at")) else None)
+    ids = [p.stem for p in paths if module.IDENT.fullmatch(p.stem)
+           and (module.read(p) or {}).get("kind") in module.BACKGROUND][:module.PENDING_LIMIT]
+    return [] if isinstance(covered, list) and all(ident in covered for ident in ids) else ids
+
+
 def wait(module, live, deadline):
     box = module.folder(live)
     if not module.safe_dir(box):
@@ -48,14 +60,11 @@ def wait(module, live, deadline):
         # Register before checking, including a message that arrived during startup. The ordinary
         # Stop hook has first refusal, and a burst of completions needs only one model turn.
         while time.monotonic() < deadline and os.getppid() == parent:
-            paths = module.pending(live)
-            if paths and not module.wake_requested(live, paths) and any(
-                    (module.read(p) or {}).get("kind") in module.BACKGROUND for p in paths):
+            if updates(module, live):
                 time.sleep(0.35)
-                ids = [p.stem for p in module.pending(live) if module.IDENT.fullmatch(p.stem)
-                       and (module.read(p) or {}).get("kind") in module.BACKGROUND]
+                ids = updates(module, live)
                 if ids:
-                    module.write_json(live / module.WAKE_REQUEST, {"at": time.time(), "ids": ids[:module.PENDING_LIMIT]})
+                    module.write_json(live / module.WAKE_REQUEST, {"at": time.time(), "ids": ids})
                     return True
             if fd is None:
                 time.sleep(1)
@@ -90,7 +99,7 @@ def main():
         os.close(lock)
     # Exit 2 is a system reminder. Never insert text or commands from a writable inbox here.
     # Leave the actual messages pending for an ordinary hook, or the guarded terminal fallback.
-    probe = "true agentrun-orchestrator-probe" if role == "orchestrator" else "true agentrun-inbox"
+    probe = "agent-delegate wait-any --timeout 1" if role == "orchestrator" else "true agentrun-inbox"
     print("agentrun has a background update. Check the attached hook context. Only if missing, run "
           + probe + " alone in Bash once for delivery. Show the receipt once in a normal visible reply "
           "and continue the pending work.", file=sys.stderr)

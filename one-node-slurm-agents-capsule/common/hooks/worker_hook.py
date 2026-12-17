@@ -83,6 +83,9 @@ def translate(payload):
     tool_input = {}
     if name in COMMAND_TOOLS:
         tool_input["command"] = str(args.get("CommandLine", args.get("command", "")))
+        if (args.get("run_in_background") or args.get("RunInBackground")
+                or args.get("IsDaemon") or args.get("IsBackground") or args.get("Blocking") is False):
+            tool_input["run_in_background"] = True
         if isinstance(args.get("Cwd"), str) and args["Cwd"]:
             tool_input["cwd"] = args["Cwd"]  # the directory this command runs in (delegate_guard reads it)
     path = next((args[key] for key in PATH_KEYS if isinstance(args.get(key), str)), "")

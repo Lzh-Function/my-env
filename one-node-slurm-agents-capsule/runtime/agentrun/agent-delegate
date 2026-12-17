@@ -9,6 +9,7 @@ ends. See `agent-delegate COMMAND --help`.
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import socket
@@ -213,7 +214,20 @@ def ensure_service():
         return
     private_runtime()
     with open(RUNTIME / "start.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        # A suspended first caller must not hang every later tool request.
+        # Only the holder may launch a service. Never remove a contested lock.
+        deadline = time.monotonic() + START_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    if answers():
+                        return
+                    raise Unavailable("委任サービスの起動待ちが時間切れになりました。新しいサービスは起動していません。"
+                                      "delegations/service.log を確認してください。") from None
+                time.sleep(.1)
         if answers():
             return
         if service_running():
@@ -279,6 +293,16 @@ def previous_service_read(action, params):
 
 def call(action, params, timeout=None):
     """One request to the service (started first when needed); ValueError carries its error."""
+    if action == "wait_any":
+        # A stalled or dead delegation service is itself a reason to wake up.
+        # Do the usual caller checks, but never wait on its socket or start it here.
+        import inbox
+        import parent_wait
+        run = Path(paths()["runs"])
+        if (service_environment().get("AGENTRUN_ROLE") not in ("worker", "orchestrator")
+                or (run / "overseer.json").exists() or not inbox.interactive(run)):
+            raise Unavailable("wait-any requires an interactive parent session")
+        return parent_wait.wait(run / "live", **params)
     ensure_service()
     try:
         result = exchange(action, params, timeout or TIMEOUTS.get(action, 60))
@@ -345,6 +369,8 @@ def main():
     log.add_argument("--progress", action="store_true", help="Mark a mid-turn entry")
     sub.add_parser("mcp", help="Expose the same operations over stdio MCP")
     sub.add_parser("policy", help="Show the orchestrator's current delegation policy")
+    any_work = sub.add_parser("wait-any", help="Interactive parent. Wait without a lease for any task, review or process")
+    any_work.add_argument("--timeout", type=int, help="Seconds to wait (default 300, maximum 540)")
     listing = sub.add_parser("list", help="Parent only. List eligible workspace files and directories")
     listing.add_argument("--recursive", action="store_true", help="List files below the directory")
     search = sub.add_parser("search", help="Parent only. Find literal text in eligible UTF-8 workspace files")
@@ -353,7 +379,7 @@ def main():
         command.add_argument("path", nargs="?", default=".", help="Relative workspace path")
         command.add_argument("--offset", type=int, help="Continue at the returned next_offset")
         command.add_argument("--limit", type=int, help="Maximum entries for this page")
-    process = sub.add_parser("process", help="Parent only. Inspect procwatch without acknowledging a notice")
+    process = sub.add_parser("process", help="Parent only. Inspect procwatch without changing the process record")
     process.add_argument("name")
     process.add_argument("--tail", type=int, metavar="CHARS", help="Last 1-32768 characters (default 4096), 0 for status only")
     read = sub.add_parser("read", help="Read one relative UTF-8 workspace file while investigations run")
@@ -471,6 +497,8 @@ def main():
         os.execvp("uv", ["uv", "run", "--no-project", "--python", "/usr/bin/python3", "--with", "mcp==1.26.0",
                          "python", str(HERE / "delegate_mcp.py")])
     if action == "wait":
+        if not math.isfinite(options["timeout"]) or options["timeout"] < 0:
+            raise ValueError("--timeout must be finite and nonnegative")
         if options["after"] is not None and not options["follow"]:
             raise ValueError("--after は --follow と一緒に指定してください")
         if options["follow"]:

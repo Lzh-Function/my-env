@@ -74,6 +74,7 @@ from pathlib import Path, PurePosixPath
 import delegate_config
 import delegate_tree
 import inbox
+import parent_wait
 import safe_files
 from agent_cli import (
     CLAUDE_PROJECT,
@@ -718,6 +719,8 @@ class Delegations:
         state.update(fields, status=status, error=error)
         self.event(state, status, **({"error": error} if error else {}))
         self.persist(state)
+        if self.interactive:
+            parent_wait.publish(self.live, state["id"], None if status in ("discarded", "applied", "cancelled") else status)
 
     def keep_patch(self, ident):
         """Copy result.patch (which can be large) to the store, as keep() copies the small files, without
@@ -1077,6 +1080,8 @@ class Delegations:
                 return earlier
             state = self.get(params)
             number, report, problem = self.last_report(state)
+            if self.interactive and state["status"] not in ACTIVE:
+                parent_wait.publish(self.live, state["id"], None)
             turns = state["turns"]
             copy = self.artifacts / state["id"]
             in_place = state.get("workspace") == "in_place"
@@ -1175,9 +1180,9 @@ class Delegations:
         result["review_id"] = (reviews[-1]["review_id"] if reviews and state.get("reviewed_patch")
                                == state.get("patch_sha256") else None)
         result["review_error"] = state.get("review_error")
-        can_yield = self.interactive and state["status"] in ACTIVE and bool(
-            inbox.idle_delivery(self.live, self.config["worker_agent"]))
-        result["next"] = self.next_step(state, can_yield)
+        result["next"] = self.next_step(state, self.interactive)
+        if self.interactive and state["status"] in ACTIVE:
+            result["idle_delivery"] = inbox.idle_delivery(self.live, self.config["worker_agent"])
         if verbose:
             result["progress"] = self.progress(state)
         return result
@@ -1231,9 +1236,9 @@ class Delegations:
     def plain_step(state, interactive=False):
         ident, status = state["id"], state["status"]
         if status in ACTIVE and interactive:
-            # The inbox notice says when the turn ends; a blocking wait would hold the user's terminal.
-            return ("still running: tell the user the ID " + ident + " and end your turn; a notice arrives in your "
-                    "inbox when the turn ends")
+            return ("Tell the user the ID " + ident + ". Continue independent work or wait for any update with "
+                    "agent-delegate wait-any --timeout 300 in the foreground. If asked to leave work in the "
+                    "background, yield the turn. Check agent-delegate result " + ident + " on completion.")
         if status in ACTIVE:
             return "wait: agent-delegate wait " + ident + " --timeout 540 (exit code 124: still running)"
         if status in APPLICABLE and state.get("workspace") == "in_place":
@@ -1712,6 +1717,8 @@ class Delegations:
             self.spawn(state, kind, message, retry)
         except BaseException:
             state.update(before)
+            if self.interactive:
+                parent_wait.publish(self.live, state["id"], None if kind == "start" else before["status"])
             try:
                 self.persist(state)
             except Exception as again:  # noqa: BLE001 -- best effort; the state in memory is restored
@@ -2585,8 +2592,12 @@ class Delegations:
             message = inbox.put(self.live, "delegate", text, delegation=state["id"], outcome=state["status"])
         except (inbox.InboxError, OSError) as error:
             log("cannot put the notice for " + state["id"] + " in the inbox: " + str(error))
+            if state["status"] not in ACTIVE:
+                parent_wait.publish(self.live, state["id"], state["status"])
             return
         with self.lock:
+            if state["status"] not in ACTIVE:
+                parent_wait.publish(self.live, state["id"], state["status"], message["id"])
             self.watched[message["id"]] = (state, fallback, text)
             if self.watcher is None:
                 self.watcher = threading.Thread(target=self.watch_notices, daemon=True, name="delegation-notices")
@@ -2642,6 +2653,9 @@ class Delegations:
         log("the inbox set aside notice " + ident + " of " + state["id"] + " (its reader predates the delegate "
             "kind); put it again as process message " + message["id"])
         with self.lock:
+            current = inbox.read_mark(self.live, parent_wait.WORK + "/" + state["id"])
+            if isinstance(current, dict) and current.get("message_id") == ident:
+                parent_wait.publish(self.live, state["id"], state["status"], message["id"])
             self.event(state, "notice_fallback", notice=ident, message=message["id"])
 
     def stalled(self, state, since, notify=True):

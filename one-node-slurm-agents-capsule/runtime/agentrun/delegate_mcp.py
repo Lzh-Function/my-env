@@ -92,8 +92,17 @@ def delegate_task(task: str, capability: str, paths: list[str] | None = None, ac
 
 @parent_tool
 def delegate_task_status(task_id: str | None = None, plan_id: str | None = None, wait_seconds: float = 0) -> dict:
-    """Inspect progress on demand. Do not poll. Follow next_action for inbox notices or delegate_task_wait."""
+    """Inspect progress on demand. Do not poll. Use delegate_wait_any for any updates or delegate_task_wait for selected tasks."""
     return client.call("task_status", present({}, **locals()))
+
+
+@parent_tool
+def delegate_wait_any(timeout: int = 300) -> dict:
+    """Interactive parent. Wait once for any delegation, review, procwatch job or incoming message.
+    No workspace lease, no acknowledgement. Inspect attention items with the corresponding result tool.
+    On wait_again continue waiting only as needed. For short MCP deadlines use agent-delegate wait-any
+    --timeout 300 as a standalone foreground command with a longer tool timeout."""
+    return client.call("wait_any", {"timeout": timeout})
 
 
 @parent_tool
@@ -183,7 +192,8 @@ def delegate_start(
     """Start a delegation: by default the agent works in a private copy of the repository (a snapshot of /workspace
     now, uncommitted changes included) and never touches /workspace. Its changes come back as a runtime-computed
     patch that you review and apply with delegate_apply. Do not poll in a loop: in an interactive session a
-    notice arrives in your inbox when it ends; in a batch run wait with `agent-delegate wait ID --timeout 540`
+    notice arrives in your inbox when it ends. Use delegate_wait_any when waiting for results.
+    In a batch run wait with `agent-delegate wait ID --timeout 540`
     in the shell (exit 124: still running)."""
     params = present({"request_id": request_id, "agent": agent, "wait_seconds": wait_seconds}, task=task,
                      task_file=task_file, title=title, collect=collect, model=model, effort=effort,

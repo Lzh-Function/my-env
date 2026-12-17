@@ -102,6 +102,22 @@ class ClaudeWakeTests(unittest.TestCase):
         self.assertEqual(again.wait(timeout=10), 2)
         self.assertIn("second signal 15", self.hook("UserPromptSubmit")["systemMessage"])
 
+    def test_a_missed_wake_does_not_swallow_the_next_job(self):
+        first = self.listener()
+        old = inbox.put(self.live, "process", "first", process="old", exit_code=0)
+        self.assertEqual(first.wait(timeout=10), 2)
+        second = self.listener("Stop")  # last wake never reached the parent
+        time.sleep(.5)
+        self.assertIsNone(second.poll())
+        new = inbox.put(self.live, "process", "other", process="cell64", exit_code=1)
+        self.assertEqual(second.wait(timeout=10), 2)
+        mark = inbox.read_mark(self.live, inbox.WAKE_REQUEST)
+        self.assertCountEqual(mark["ids"], [old["id"], new["id"]])
+        result = self.hook("UserPromptSubmit")["systemMessage"]
+        self.assertIn("old exit 0", result)
+        self.assertIn("cell64 exit 1", result)
+        self.assertFalse(inbox.pending(self.live))
+
     def test_ordinary_prompt_and_post_tool_can_deliver_before_idle(self):
         for event, script, via in (("UserPromptSubmit", "session_log.py", "hook-prompt"),
                                    ("PostToolUse", "update_run_status.py", "hook-midturn"),

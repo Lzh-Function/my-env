@@ -18,7 +18,10 @@ HOOK_SETUP = (f"Run `{PROBE}` alone in the parent shell tool, then check delegat
               "If hooks_ready is still false, check PreToolUse and PostToolUse before retrying.")
 READS = {"Read", "Grep", "Glob", "read_file", "view_file", "view_file_outline", "view_code_item",
          "view_content_chunk", "list_dir", "find_by_name", "grep_search"}
-CONTROL = re.compile(r"""agent-delegate (?:policy|list|search|process|read(?:-artifact)?|session-log|task(?:-status|-wait|-result|-control)?)"""
+WAIT_HINT = ("Use agent-delegate wait-any --timeout 300 as one foreground command. "
+             "It waits for any delegation, review or procwatch change without locking the workspace. "
+             "Do not start a heartbeat loop.")
+CONTROL = re.compile(r"""agent-delegate (?:policy|list|search|process|wait-any|read(?:-artifact)?|session-log|task(?:-status|-wait|-result|-control)?)"""
                      r"""(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'|"[^"\n$`\\]*"))*""")
 
 
@@ -100,21 +103,36 @@ def session_key(payload):
     return hashlib.sha256(str(payload.get("session_id", "")).encode()).hexdigest()
 
 
+def turn_key(payload):
+    if payload.get("turn_id"):
+        return hashlib.sha256(str(payload["turn_id"]).encode()).hexdigest()
+    return None
+
+
+def clear_active(state):
+    for key in ("active", "active_session", "active_turn"):
+        state.pop(key, None)
+
+
 def end_parent_turn(payload, run):
     """A terminal event can close abandoned foreground calls from this parent only."""
     if not payload.get("session_id") or payload.get("agent_id") or not (run / "orchestration").is_dir():
         return
     session = session_key(payload)
+    turn = turn_key(payload)
+    interrupted = payload.get("hook_event_name") == "Interrupt"
+    if interrupted and not turn:
+        return
     readers = list((run / "orchestration").glob("reader-" + session + "-*"))
-    if readers:
+    if readers and not interrupted:  # Codex Interrupt applies to Bash/apply_patch only.
         with gate(run, False, wait=2):
             for marker in readers:
                 marker.unlink(missing_ok=True)
     if parent_state(run).get("active_session") == session:
         with gate(run, True, wait=2) as state:
-            if state.get("active_session") == session:
-                state.pop("active", None)
-                state.pop("active_session")
+            if (state.get("active_session") == session
+                    and (state.get("active_turn") == turn or (not interrupted and not state.get("active_turn")))):
+                clear_active(state)
                 safe_files.write(run / "orchestration/parent.json", json.dumps(state), run)
 
 
@@ -123,6 +141,12 @@ def parent_hook(payload, before, run=None):
     name = payload.get("tool_name")
     args = payload.get("tool_input") or {}
     command = args.get("command", "").strip()
+    # Claude also matches shell monitors against Bash, but never emits their
+    # corresponding Bash PostToolUse. Match Monitor explicitly in PreToolUse.
+    if name == "Monitor":
+        if not command or re.fullmatch(r"agent-delegate wait-any(?: --timeout [0-9]+)?", command):
+            return  # WebSocket or a bounded run-local wait
+        raise ValueError("Monitor shell commands cannot hold a workspace lease. " + WAIT_HINT)
     # Only plain control invocations, never pipelines, redirects, expansions or multiple commands.
     if name == "Bash" and CONTROL.fullmatch(command):
         # Let the first policy query prove the shell hook pair too. Subsequent control calls
@@ -130,7 +154,7 @@ def parent_hook(payload, before, run=None):
         if command != "agent-delegate policy" or hooks_ready(run):
             return
     if name == "Bash" and args.get("run_in_background"):
-        raise ValueError("Parent background work cannot hold a workspace lease")
+        raise ValueError("Parent background work cannot hold a workspace lease. " + WAIT_HINT)
     token = hashlib.sha256(json.dumps([name, args, payload.get("tool_use_id")],
                                       sort_keys=True).encode()).hexdigest()
     session = session_key(payload)
@@ -151,7 +175,7 @@ def parent_hook(payload, before, run=None):
                 marker.unlink(missing_ok=True)
         return
     probe = name == "Bash" and command == PROBE
-    failed = payload.get("hook_event_name") == "PostToolUseFailure"
+    failed = payload.get("hook_event_name") in ("PostToolUseFailure", "PermissionDenied")
     first_pair = False
     # Absorb the brief acquisition of a snapshot instead of making the model
     # handle a spurious failure on its first command after dispatch.
@@ -162,12 +186,15 @@ def parent_hook(payload, before, run=None):
             if any(root.glob("reader-*")):
                 raise WorkspaceBusy("Workspace busy. Wait for the parent read to complete.")
             if state.get("active"):
-                raise ValueError("Previous parent command has no matching PostToolUse. Check before resuming.")
+                raise ValueError("Previous parent command has no matching PostToolUse. "
+                                 "Finish the current foreground call or end this turn for cleanup. " + WAIT_HINT)
             state["active"] = token
             state["active_session"] = session
-        elif state.get("active") == token and state.get("active_session", session) == session:
-            state.pop("active")
-            state.pop("active_session", None)
+            if turn_key(payload):
+                state["active_turn"] = turn_key(payload)
+        elif (state.get("active") == token and state.get("active_session", session) == session
+              and (not state.get("active_turn") or state["active_turn"] == turn_key(payload))):
+            clear_active(state)
             # Any real, matched foreground shell invocation demonstrates both hooks, even
             # if the parent combined the probe with another command. Never infer this at startup.
             if name == "Bash" and command and not failed:

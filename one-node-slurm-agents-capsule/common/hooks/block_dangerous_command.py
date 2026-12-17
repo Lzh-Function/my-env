@@ -24,6 +24,7 @@ import os
 import posixpath
 import re
 import sys
+from pathlib import Path
 
 sys.dont_write_bytecode = True  # no __pycache__ beside the hooks (the folder is shared, often read-only)
 from shell_words import COMMAND_START, commands, name, unclosed, words
@@ -166,6 +167,16 @@ def _destroys(argv: list[str]) -> bool:
     return any(_protected_target(t) for t in targets)
 
 
+def unbounded_wait(cmd, checked, argvs):
+    """Catch literal foreground heartbeat loops before a parent shell reserves the workspace."""
+    if "done" not in checked or not re.search(
+            r"(?:while\s+(?:true|:)|until\s+false)\s*(?:;|\n)\s*do\b|for\s*\(\(\s*;\s*;\s*\)\)", cmd):
+        return False
+    programs = {name(argv[0]) for argv in argvs}
+    return ("sleep" in programs and not programs.intersection({"break", "exit", "return"})
+            and not any(name(word) == "timeout" for word in checked))
+
+
 def main() -> int:
     raw = sys.stdin.read()
     try:
@@ -201,7 +212,7 @@ def main() -> int:
         try:
             # A denied tool may never emit a Post event. Providers can run
             # sibling guards in parallel, so check them here before reserving.
-            if payload.get("tool_name") == "Bash":
+            if payload.get("tool_name") in ("Bash", "Monitor"):
                 import check_login_node
                 import check_pip_forbidden
                 import check_sbatch_forbidden
@@ -209,8 +220,20 @@ def main() -> int:
                 for guard in (check_login_node, check_pip_forbidden, check_sbatch_forbidden, git_branch_guard):
                     if guard.check(raw):
                         return 2
+                # A parallel procwatch PreToolUse denial also has no matching Post.
+                # Use the same parser, only from the managed read-only extension.
+                extension = Path("/opt/agentrun-extensions/agent-procwatch")
+                if (os.environ.get("PROCWATCH_GUARD") != "off" and
+                        (extension / "agent_procwatch/shellscan.py").is_file()):
+                    sys.path.insert(0, str(extension))
+                    from agent_procwatch.shellscan import backgrounding
+                    if backgrounding(cmd):
+                        return block("Use procwatch start NAME -- COMMAND for background work, "
+                                     "and agent-delegate wait-any --timeout 300 for notifications.")
             sys.path.insert(0, "/opt/agentrun")
-            from shared_lease import parent_hook
+            from shared_lease import WAIT_HINT, parent_hook
+            if payload.get("tool_name") == "Bash" and unbounded_wait(cmd, checked, argvs):
+                return block("An unbounded sleep loop would keep the parent workspace busy. " + WAIT_HINT)
             parent_hook(payload, True)
         except Exception as error:
             return block("Shared workspace unavailable: " + str(error))

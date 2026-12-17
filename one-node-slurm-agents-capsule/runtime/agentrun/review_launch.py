@@ -14,6 +14,7 @@ import time
 import tomllib
 from pathlib import Path
 
+import background_watch
 from review import Reviews
 from review_snapshot import atomic_json, git, text
 from agent_cli import PROVIDERS, has_credentials
@@ -294,6 +295,7 @@ def main():
             start_new_session=True,
         )
     worker = None
+    notifications = None
     interrupted = [None]
 
     def interrupted_handler(signum, _frame):
@@ -318,6 +320,7 @@ def main():
                 raise RuntimeError(f"Review service failed to start; see {service_log}")
             time.sleep(0.05)
         worker = subprocess.Popen(command, env=env)
+        notifications = background_watch.start(run)
         while worker.poll() is None:
             if interrupted[0] is not None:
                 try:
@@ -327,6 +330,8 @@ def main():
             time.sleep(0.05)
         return worker.returncode if worker.returncode >= 0 else 128 - worker.returncode
     finally:
+        if notifications is not None:
+            notifications.stopping.set()
         started = time.monotonic()
         if worker is not None:
             # The host side waits for this marker to tell "container is closing" from "agent still running".

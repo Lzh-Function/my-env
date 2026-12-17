@@ -13,7 +13,7 @@ mechanical: the agent is told nothing unless INTERVAL minutes have passed since 
 log's last line and the start of the turn; then it is asked once for a progress line and keeps
 working. Short turns end (and write their line) first, so they never see it.
 
-Messages: these points and Claude's UserPromptSubmit deliver items from the run's inbox (runtime/agentrun/inbox.py,
+Messages: these points and UserPromptSubmit (Claude and Codex) deliver items from the run's inbox (runtime/agentrun/inbox.py,
 docs/SESSION_MESSAGES_DESIGN.md): added context at a prompt or mid-turn, a continuation at Stop. Each
 stop also records its time for the terminal relay, which types messages only after the agent stopped.
 A message from the user delivered while a delegation runs (or within a minute after) carries a note
@@ -23,8 +23,8 @@ Delegated work (agent-delegate): in a batch run nobody is there to bring the age
 delegation finishes, so while one of /runs/delegations/*/state.json is still queued, installing or
 running, every stop is blocked (stop_hook_active included) with the command that waits for it. An
 Antigravity stop on an error, a cancel or a limit (stop_failed, set by worker_hook.py) is not held:
-held, agy would fail again at once, in a loop. An interactive session stops as usual; the service
-puts a notice in its inbox when the work ends.
+held, agy would fail again at once, in a loop. Interactive parents check live work at Stop, including
+exits without a notice. They get a bounded wait instruction at most once per change or heartbeat.
 
 StopFailure (Claude Code, a turn that ended on an API error such as a usage limit or a failed
 login): no line is asked for. The error and the stop are recorded, so that a group chat's moderator
@@ -33,6 +33,7 @@ stops waiting for a reply at once instead of after its turn timeout.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -59,19 +60,22 @@ UNFINISHED = ("queued", "installing", "running")
 STATE_BYTES = 1024 * 1024  # a state.json larger than this is not read
 
 
-def inbox():
-    """runtime/agentrun/inbox.py: next to the hooks in the repository, or /opt/agentrun in the capsule."""
+def runtime(name):
+    """Managed runtime next to the hooks in the repository, or /opt/agentrun in the capsule."""
     for folder in (Path(__file__).resolve().parents[2] / "runtime/agentrun", Path("/opt/agentrun")):
-        if (folder / "inbox.py").is_file():
+        if (folder / (name + ".py")).is_file():
             sys.path.insert(0, str(folder))
             try:
-                import inbox as module
+                return importlib.import_module(name)
             except ImportError:
                 return None
             finally:
                 sys.path.remove(str(folder))
-            return module
     return None
+
+
+def inbox():
+    return runtime("inbox")
 
 
 def messages(via: str, receipts: list) -> str | None:
@@ -89,8 +93,7 @@ def messages(via: str, receipts: list) -> str | None:
     background = [m for m in taken if m["kind"] in module.BACKGROUND]
     if background:
         receipts.extend(module.receipt(m) for m in background)
-        if os.environ.get("CLAUDE_PROJECT_DIR"):
-            module.track_receipts(RUN / "live", background)
+        module.track_receipts(RUN / "live", background)
     return module.render(taken, delegated=delegated)
 
 
@@ -197,8 +200,10 @@ def stop(payload: dict, receipts: list) -> str | None:
     module = inbox()
     if module is not None:
         module.mark_stopped(RUN / "live")
+    if payload.get("stop_failed"):
+        return None  # Leave the message for a healthy turn after a cancellation, limit or error.
     missed = (module.check_receipts(RUN / "live", str(payload.get("last_assistant_message") or ""))
-              if module and os.environ.get("CLAUDE_PROJECT_DIR") else [])
+              if module else [])
     note = messages("hook-stop", receipts)
     if note:
         note = ("Messages for this session arrived while you were working. Handle each now as the shared "
@@ -208,8 +213,13 @@ def stop(payload: dict, receipts: list) -> str | None:
     elif missed:
         note = visible_notice(missed)
     # Before log_line, which lets the agent stop once a Stop hook has held it (stop_hook_active).
-    held = None if payload.get("stop_failed") else delegations_running(module)
-    reason = log_line(payload, reporting=bool(receipts or missed))
+    held = delegations_running(module)
+    if (not note and not held and module and os.environ.get("AGENTRUN_ROLE") in ("worker", "orchestrator")
+            and not (RUN / "overseer.json").exists() and module.interactive(RUN)):
+        waiting = runtime("parent_wait")
+        if waiting is not None:
+            held = waiting.stop_instruction(RUN / "live")
+    reason = log_line(payload, reporting=bool(receipts or missed or held))
     return "\n\n".join(part for part in (note, held, reason) if part) or None
 
 
@@ -248,8 +258,10 @@ def unfinished_delegations() -> list[str]:
 def delegations_running(module) -> str | None:
     """In a batch run, the instruction to wait for the delegations still running; None otherwise.
     Without inbox.py (which tells batch from interactive) the stop is not held."""
+    if module is None or module.interactive(RUN):
+        return None
     running = unfinished_delegations()
-    if not running or module is None or module.interactive(RUN):
+    if not running:
         return None
     ids = ", ".join(running)
     first = running[0]
@@ -338,10 +350,16 @@ def main() -> int:
     if not isinstance(payload, dict) or payload.get("agent_id"):
         return 0
     event = payload.get("hook_event_name") or "Stop"
-    if event in ("Stop", "StopFailure") and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+    if event in ("Stop", "StopFailure", "Interrupt") and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
         sys.path.insert(0, "/opt/agentrun")
         from shared_lease import end_parent_turn
-        end_parent_turn(payload, RUN)
+        try:
+            end_parent_turn(payload, RUN)
+        except (OSError, ValueError) as error:
+            # Leave uncertain ownership intact. Never drop delivery or a failure mark over it.
+            print("Parent workspace cleanup deferred. " + str(error), file=sys.stderr)
+    if event == "Interrupt":
+        return 0  # Never consume queued messages or continue an interrupted turn.
     if event == "StopFailure":
         failed(payload)
         return 0  # its output is ignored, and the turn is over: nothing to ask for

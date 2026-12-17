@@ -293,6 +293,7 @@ class CrossReviewTests(unittest.TestCase):
         self.addCleanup(self.reviews.close)
 
     def test_unseen_review_question_and_result_notify_only_the_interactive_parent(self):
+        import parent_wait
         live = self.run / "live"
         live.mkdir()
         self.assertFalse(self.reviews.interactive)
@@ -316,11 +317,15 @@ class CrossReviewTests(unittest.TestCase):
             self.assertIn("agent-review status " + ident, notice["text"])
             self.assertNotIn("q1", notice["text"])
             self.assertNotIn("subject-wise", notice["text"])
+            self.assertEqual(parent_wait.wait(live, 1)["attention"],
+                             [{"kind": "review", "id": ident, "status": status}])
 
         unseen("waiting_reply")
         self.answer(ident)
         self.reviews.tick()
         unseen("success")
+        self.reviews.call("status", {"review_id": ident})
+        self.assertEqual(parent_wait.wait(live)["next_action"], "idle")
 
     def test_read_review_does_not_notify_again(self):
         self.reviews.interactive = True

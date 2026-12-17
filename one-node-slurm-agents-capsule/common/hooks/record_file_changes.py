@@ -186,7 +186,7 @@ def main() -> int:
         payload = json.load(sys.stdin)
     except ValueError:
         payload = {}
-    if isinstance(payload, dict) and (payload.get("hook_event_name") == "PostToolUseFailure"
+    if isinstance(payload, dict) and (payload.get("hook_event_name") in ("PostToolUseFailure", "PermissionDenied")
             or payload.get("tool_name") in ("Read", "Glob", "Grep", "read_file", "view_file", "view_file_outline",
                                             "view_code_item", "view_content_chunk", "list_dir", "find_by_name",
                                             "grep_search")):

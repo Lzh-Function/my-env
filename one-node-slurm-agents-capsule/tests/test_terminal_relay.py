@@ -48,7 +48,7 @@ def draw(status=""):
     lines = buf.split("\n")
     first = lines[0] if buf else "\x1b[2mTry something\x1b[22m"
     rest = "".join("\r\n  " + line for line in lines[1:])
-    glyph = "›" if os.environ.get("FAKE_AGENT") == "codex" else "❯"
+    glyph = {"codex": "›", "antigravity": ">"}.get(os.environ.get("FAKE_AGENT"), "❯")
     out("\x1b[2J\x1b[Hfake cli\r\n" + status + "\r\n" + "─" * 40 + "\r\n" + glyph + " " + first + rest
         + "\r\n" + "─" * 40 + "\r\n")
 
@@ -292,7 +292,7 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(len(session.submitted()), 1)
 
     def test_identical_redraws_do_not_hold_idle_delivery(self):
-        for agent in ("claude", "codex"):
+        for agent in ("claude", "codex", "antigravity"):
             with self.subTest(agent=agent), tempfile.TemporaryDirectory() as temp:
                 session = Session(temp, agent=agent, env={"FAKE_REDRAW": "1"})
                 try:
@@ -333,10 +333,17 @@ class RelayTests(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - started, 3.5)
 
     def test_untouched_terminal_does_not_wait_for_a_nonexistent_keystroke(self):
-        session = self.session(env={"AGENTRUN_INBOX_QUIET": "600"})
-        inbox.put(session.live, "process", "finished with no console input")
-        self.assert_delivered(session, "finished with no console input", "［プロセス終了の通知 ")
-        self.assertEqual(len(session.submitted()), 1)
+        for agent in ("claude", "codex", "antigravity"):
+            with self.subTest(agent=agent):
+                session = self.session(agent=agent, env={"AGENTRUN_INBOX_QUIET": "600"})
+                item = inbox.put(session.live, "process", "finished with no console input", process="sweep", exit_code=3)
+                line = inbox.receipt(item)
+                self.assert_delivered(session, "finished with no console input\n" + line, "［プロセス終了の通知 ")
+                self.assertEqual(len(session.submitted()), 1)
+                self.assertEqual(inbox.receipt_ids(session.live)["pending"], [item["id"]])
+                self.assertFalse(inbox.check_receipts(session.live, line))
+                self.assertEqual(inbox.receipt_ids(session.live)["seen"], [item["id"]])
+                session.close()
 
     def test_without_a_known_input_box_nothing_is_typed(self):
         session = self.session(agent=None)
