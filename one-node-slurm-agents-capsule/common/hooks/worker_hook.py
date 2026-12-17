@@ -12,6 +12,7 @@ else: the recorders and the session log write the worker's /runs/live, which is 
 A Codex worker's managed hooks (/etc/codex/requirements.toml) also apply to a Codex delegate.
 """
 
+import hashlib
 import json
 import os
 import runpy
@@ -91,6 +92,17 @@ def translate(payload):
     path = next((args[key] for key in PATH_KEYS if isinstance(args.get(key), str)), "")
     if path:
         tool_input["file_path"] = path
+    if name in ("edit_file", "write_file", "write_to_file", "replace_file_content",
+                "multi_replace_file_content", "sed_file", "notebook_edit"):
+        # Pass sizes, never the edited content, to the cooperative parent guard.
+        chunks = args.get("ReplacementChunks")
+        sections = [args] + ([entry for entry in chunks if isinstance(entry, dict)] if isinstance(chunks, list) else [])
+        texts = [section[key] for section in sections
+                 for key in ("Content", "CodeContent", "ReplacementContent", "TargetContent", "OldString",
+                             "NewString", "old_string", "new_string", "content")
+                 if isinstance(section.get(key), str)]
+        tool_input["edit_chars"] = sum(map(len, texts))
+        tool_input["edit_lines"] = sum(t.count("\n") + int(bool(t) and not t.endswith("\n")) for t in texts)
     translated = {
         "tool_name": "Bash" if name in COMMAND_TOOLS else name,
         "tool_input": tool_input,
@@ -102,6 +114,17 @@ def translate(payload):
     }
     if call.get("id"):
         translated["tool_use_id"] = call["id"]
+    if payload.get("rootConversationId") and payload.get("rootConversationId") != payload.get("conversationId"):
+        translated["agent_id"] = payload.get("conversationId") or "nested"
+    if payload.get("hookEventName") == "PreInvocation":
+        for key in ("initialNumSteps", "invocationNum"):
+            if type(payload.get(key)) is int:
+                translated[key] = payload[key]
+        prompt = payload.get("lastUserInput")
+        if isinstance(prompt, str) and prompt:
+            translated["prompt_key"] = hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()
+            translated["injected"] = prompt.lstrip().startswith(("［プロセス終了の通知", "［相互監査の通知",
+                                                                 "［委任した作業の終了の通知"))
     if payload.get("hookEventName") == "Stop":
         # Claude Code and Codex hand Stop hooks the reply; agy only says where its log is.
         translated["last_assistant_message"] = last_reply(payload.get("transcriptPath"))

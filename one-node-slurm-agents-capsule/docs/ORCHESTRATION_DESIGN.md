@@ -82,12 +82,15 @@ An external mutation, failed guard, interrupted write, or ambiguous evidence tra
 Primary MCP calls
 
 ```text
+delegate_plan(plan_id?, goal?, decisions?, acceptance?, next_steps?, close?, abandon?, reopen?, all?, offset?, if_revision?)
+delegate_parent(reason?, exclusions?)
 delegate_list(path?, recursive?, offset?, limit?)
 delegate_search(query, path?, offset?, limit?)
 delegate_read(path, offset?, sha256?)
 delegate_read_artifact(path, offset?, tail?, sha256?)
 delegate_process(name, tail?)
-delegate_task(task, capability, paths?, depends_on?, acceptance?, request_id?, size?, parallel?, effort?)
+delegate_task(task, capability, paths?, acceptance?, plan_id?, depends_on?, required?, size?, language?,
+              request_id?, override?, reason?, policy_digest?, parallel?, effort?, parent_review?, exclusions?)
   -> {task_id, status, resolved_profile, next_action}
 delegate_task_status(task_id?, plan_id?, wait_seconds?)
 delegate_wait_any(timeout?)
@@ -98,7 +101,9 @@ delegate_task_control(task_id, operation, message?, request_id?, ...)
 
 Read-only tasks accept explicitly selected subdirectories. The service expands eligible paths once, with a hard budget of 256 files and 16 MiB. It records the exact inputs and skipped entry counts. Explicitly supplying a directory on replan selects it again. Writers and their mandatory reviews retain exact file scopes of up to 64 files and 2 MiB. Searches are paged and literal. Process inspection reads only this run's matching procwatch records and default logs, without following configured paths or changing procwatch's own seen flag. A successful terminal read records the exact process generation separately to retire its reminder.
 
-Interactive parents can use `delegate_wait_any` or a standalone `agent-delegate wait-any --timeout 300` across orchestration tasks, legacy delegations, cross-reviews, procwatch and the inbox. This wait reads run-local state without the service socket or a workspace lease. It returns on a change needing attention or after 1–540 seconds. A Stop hook checks unfinished work and unread results even when a notice was claimed. The capsule separately reconciles missing process notices and prompts once for results still unread after delivery. Neither path accepts a result or restarts a job. See [session messages](SESSION_MESSAGES_DESIGN.md).
+With a healthy watcher and listener, `await_notice` lets the parent finish the turn. Stop rechecks liveness, pending results and unconfirmed decisions. A run-local watcher reconciles delivery and receipt IDs. There is no five-minute call to the parent model during passive waiting. A verified listener can still fail later. If every route disappears, notifications remain available to a future hook and the operator can check `agentrun send --status`.
+
+Only on degraded delivery, interactive parents can use `delegate_wait_any` or a standalone `agent-delegate wait-any --timeout 300` across orchestration tasks, legacy delegations, cross-reviews, procwatch and the inbox. This wait reads run-local state without the service socket or a workspace lease. It returns on a change needing attention or after 1–540 seconds. A Stop hook checks unfinished work and unread results even when a notice was claimed. The capsule separately reconciles missing process notices and prompts once for results still unread after delivery. Neither path accepts a result or restarts a job. See [session messages](SESSION_MESSAGES_DESIGN.md).
 
 The default invocation is task + capability. The runtime resolves route, mode, provider, model, effort, reviewer and defaults, creates stable IDs, and records the policy revision. Reuse existing request_id machinery; if the client omits an id, create one server-side and return it. Do not promise deduplication across lost responses without a stable client request key; include one for retryable transport calls. A repeated request key with a different payload is rejected. Maintain legacy delegate_start and CLI flags; do not break existing callers.
 
@@ -114,7 +119,17 @@ Legacy cross-review maintains its own conversation and patch contract. Orchestra
 
 For a request with coding and Japanese documentation: parent clarifies intent and chooses interface; engineer implements/tests; reviewer checks stable results; writer receives verified interface and prepares documentation; parent checks integrated results. Dependencies are on completed/verified tasks, not simply CLI exit. A downstream task may not consume a stale or uncertain prerequisite without explicit decision.
 
+### Direct parent edits
+
+The optional `orchestration` block adjusts role reminders, small-edit exceptions, independent review and the degree of enforcement. The default balanced setting lets the first substantial change complete, then asks the parent to delegate further substantial work or supply a request-scoped reason. Reads, tests, small corrections and session logging stay available. The strict setting checks the projected scope before the first significant edit. Advisory mode only prompts. These checks are cooperative. The runtime observes recognizable tool metadata and never scans the repository to infer changes from arbitrary code.
+
+The parent work record in `orchestration/parent-work.json` preserves an outstanding review across user requests and same-session restarts. Direct exceptions expire. A `parent_review` task is an independent read-only audit of current files with no invented baseline. The parent checks tests and confirms the result. Approval requires a clean structured verdict, exact file coverage and unchanged evidence. The parent record clears only after all current tracked files are covered by fresh approved groups or documented exclusions. A later edit changes the revision and invalidates prior coverage. Approval is separate from delivery, result retrieval and a user request to pause.
+
 ## 7. State and hooks
+
+A durable plan stores parent-authored goals, short decisions, acceptance criteria and next steps in `orchestration/plans.json`. Task state and dependencies come from the coordinator. Archived plans never trigger execution. On resume the first plan or policy call reconciles interrupted work. The small hook index contains only validated IDs, counts and times. No note, command or result body becomes a hook instruction.
+
+The role reminder uses [Claude Code SessionStart](https://code.claude.com/docs/en/hooks#sessionstart) and [Codex SessionStart](https://learn.chatgpt.com/docs/hooks#sessionstart) for startup, resume and compaction. For [Antigravity PreInvocation](https://antigravity.google/docs/hooks/), the adapter compares a digest of the user input and the invocation and step counts. A decreasing count is a heuristic. Further reminders occur on user requests, routing changes and result notifications. A repeated invocation alone does not append another role reminder.
 
 Persist task graph and event records under existing run/session storage. Minimum fields: task_id, parent_run_id, capability, resolved provider/model/effort, policy digest, dependencies, scope, lease identity, delegation/review IDs, status, attempt, timestamps, evidence/report paths, error kind and next action. Store no auth secrets or redundant full source copies. Atomic state updates; event records carry monotonic sequence IDs. Model-visible status and host status share the same source. Reuse existing history integration.
 

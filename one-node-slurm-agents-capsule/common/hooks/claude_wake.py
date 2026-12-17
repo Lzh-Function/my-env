@@ -41,12 +41,22 @@ def updates(module, live):
     """A previous wake for one unclaimed update must not hide a later arrival."""
     paths = module.pending(live)
     if not paths:
-        return []
+        return None
     mark = module.read_mark(live, module.WAKE_REQUEST)
     covered = (mark.get("ids") if isinstance(mark, dict) and module.moment(mark.get("at")) else None)
+    # procwatch can post independently of the ordinary queue bound. Check the
+    # newest slice so a full inbox of older requests cannot mask another exit.
     ids = [p.stem for p in paths if module.IDENT.fullmatch(p.stem)
-           and (module.read(p) or {}).get("kind") in module.BACKGROUND][:module.PENDING_LIMIT]
-    return [] if isinstance(covered, list) and all(ident in covered for ident in ids) else ids
+           and (module.read(p) or {}).get("kind") in module.BACKGROUND][-module.PENDING_LIMIT:]
+    if not ids:
+        return None
+    retry = isinstance(covered, list) and all(ident in covered for ident in ids)
+    # Prefer the guarded relay after a missed native wake. If unavailable
+    # and another listener is running, request one last native wake.
+    if retry and (mark.get("retry") or 0 <= time.time() - mark["at"] < module.WAKE_GRACE
+                  or module.terminal_available(live)):
+        return None
+    return {"at": time.time(), "ids": ids, "retry": retry}
 
 
 def wait(module, live, deadline):
@@ -56,15 +66,22 @@ def wait(module, live, deadline):
     box.mkdir(exist_ok=True)
     parent = os.getppid()
     fd = watch_directory(box)
+    reported = None
     try:
         # Register before checking, including a message that arrived during startup. The ordinary
         # Stop hook has first refusal, and a burst of completions needs only one model turn.
         while time.monotonic() < deadline and os.getppid() == parent:
+            if reported is None or time.monotonic() - reported >= 30:
+                try:
+                    module.write_json(live / module.WAKE_STATUS, time.time())
+                except OSError:
+                    pass  # do not advertise a route without its heartbeat
+                reported = time.monotonic()
             if updates(module, live):
                 time.sleep(0.35)
-                ids = updates(module, live)
-                if ids:
-                    module.write_json(live / module.WAKE_REQUEST, {"at": time.time(), "ids": ids})
+                mark = updates(module, live)
+                if mark:
+                    module.write_json(live / module.WAKE_REQUEST, mark)
                     return True
             if fd is None:
                 time.sleep(1)

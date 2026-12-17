@@ -1,4 +1,4 @@
-"""A bounded, run-local wait for interactive parents, independent of any service socket or PTY.
+"""Prefer a verified event listener. Keep a bounded run-local fallback for interactive parents.
 
 Services publish small indicators alongside the inbox. Each indicator has one writer under the
 service's existing lock. The parent can see a result even if its notice was lost or already claimed.
@@ -59,6 +59,15 @@ def publish(live, ident, status, message_id=None, *, depends_on=()):
         pass
 
 
+def retrieved(live, ident):
+    """Close the current service-owned mark only after a successful read of its final result."""
+    if kind(ident):
+        mark = inbox.read_mark(live, WORK + "/" + ident)
+        if isinstance(mark, dict):
+            inbox.result_read(live, mark.get("message_id"))
+        publish(live, ident, None)
+
+
 def entries(live, folder):
     try:
         fd = safe_files.open_dir(live, (folder,))
@@ -91,7 +100,7 @@ def work(live):
                "depends_on": dependencies, "message_id": mark.get("message_id"), "service_alive": alive}
 
 
-def processes(live, settled=None):
+def processes(live, settled=None, *, note_seen=False):
     # Only the parent's default record directory. No paths from a record, log reads, or nested jobs.
     files = entries(live, "processes")
     if settled:
@@ -119,6 +128,8 @@ def processes(live, settled=None):
                     status != "running" and inbox.read_mark(live, ".process-checked/" + name) == generation):
                 if settled is not None:
                     settled[filename] = signature
+                    if note_seen:
+                        inbox.process_read(live, record, status)
                 continue
             ended = inbox.moment(record.get("ended_epoch"))
             yield {"kind": "process", "id": name, "status": status, "active": status == "running",
@@ -130,9 +141,9 @@ def processes(live, settled=None):
             continue
 
 
-def snapshot(live, settled=None):
+def snapshot(live, settled=None, *, note_seen=False):
     active, ready, dependencies = [], [], []
-    for item in (*work(live), *processes(live, settled)):
+    for item in (*work(live), *processes(live, settled, note_seen=note_seen)):
         if item["status"] == "waiting":
             dependencies.append(item)
         elif item["active"]:
@@ -167,20 +178,28 @@ def wait(live, timeout=HEARTBEAT):
         if ready or pending or not active or (initial is not None and initial != current):
             action = "inspect" if ready or pending else ("changed" if active else "idle")
         elif remaining <= 0:
-            action = "wait_again"
+            # The route may have recovered while this explicit foreground wait was running.
+            # Avoid another model round trip every five minutes on a healthy idle connection.
+            action = "await_notice" if inbox.event_delivery(live) else "wait_again"
         else:
             initial = current
             time.sleep(min(remaining, CHECK_SECONDS))
             continue
         return {"active": public(active), "attention": public(ready), "inbox_pending": pending,
-                "timed_out": action == "wait_again", "next_action": action}
+                "timed_out": action in ("wait_again", "await_notice"), "next_action": action}
 
 
-def stop_instruction(live):
-    """One continuation per change. An ignored instruction must never cause a tight Stop loop."""
+def stop_action(live):
+    """Return a continuation or the job count for a silent handoff to a live listener.
+
+    Never park on a stale route, nor while an unobserved result needs attention.
+    The fallback is a response to a Stop event, never a timer that starts a new turn.
+    """
     active, ready = snapshot(live)
     if not active and not ready:
-        return None
+        return None, 0
+    if active and not ready and inbox.event_delivery(live):
+        return None, len(active)
     items = ready or active
     fingerprint = hashlib.sha256(json.dumps([(i["kind"], i["id"], i["status"], i["at"])
                                               for i in items]).encode()).hexdigest()
@@ -188,20 +207,22 @@ def stop_instruction(live):
     now = time.time()
     if (isinstance(last, dict) and last.get("key") == fingerprint
             and 0 <= now - inbox.moment(last.get("at")) < HEARTBEAT):
-        return None
+        return None, 0
     try:
         inbox.write_json(live / REQUEST, {"key": fingerprint, "at": now})
     except OSError:
-        return None
+        return None, 0
     ids = ", ".join(f"{i['kind']} {i['id']} ({i['status']})" for i in items[:20])
     if ready:
         return ("Background work needs attention. " + ids + ". Check these results now with agent-delegate "
                 "task-result (task), agent-delegate result (delegate), agent-review status (review), "
                 "or procwatch status (process, use agent-delegate process in orchestrator mode). "
                 "For waiting check dependency status. For service_lost inspect state before any retry. "
-                "Never resubmit or approve from a notification. Report the outcome and continue the user's work.")
-    return ("Background work is still running. " + ids + ". Continue independent work. If waiting for results, "
+                "Never resubmit or approve from a notification. Report the outcome and continue the user's work."), 0
+    return ("Automatic delivery is not confirmed. Background work is still running. " + ids
+            + ". Continue independent work. If waiting for results, "
             "run `agent-delegate wait-any --timeout 300` alone in the foreground "
             "with a tool timeout above 300 seconds. This wakes on any change without a workspace lease. "
-            "On wait_again check for new input and repeat only while needed. Do not use Monitor, sleep loops "
-            "or status polling. If the user wanted the work left in the background or asked to stop, end the turn.")
+            "On await_notice end the turn. On wait_again check for input and repeat only if needed. "
+            "No Monitor, sleep loops or status polling. If asked to leave work in the background or stop, "
+            "end the turn."), 0

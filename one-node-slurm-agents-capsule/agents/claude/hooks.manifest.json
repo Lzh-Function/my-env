@@ -59,6 +59,7 @@
       "event": "SessionStart",
       "matcher": "",
       "entries": [
+        {"script": "session_log.py"},
         {"script": "claude_wake.py", "asyncRewake": true, "timeout": 604800}
       ]
     },

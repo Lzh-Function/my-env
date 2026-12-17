@@ -23,8 +23,8 @@ Delegated work (agent-delegate): in a batch run nobody is there to bring the age
 delegation finishes, so while one of /runs/delegations/*/state.json is still queued, installing or
 running, every stop is blocked (stop_hook_active included) with the command that waits for it. An
 Antigravity stop on an error, a cancel or a limit (stop_failed, set by worker_hook.py) is not held:
-held, agy would fail again at once, in a loop. Interactive parents check live work at Stop, including
-exits without a notice. They get a bounded wait instruction at most once per change or heartbeat.
+held, agy would fail again at once, in a loop. Interactive parents hand off to a verified listener.
+They only get bounded wait instructions if that route is unavailable.
 
 StopFailure (Claude Code, a turn that ended on an API error such as a usage limit or a failed
 login): no line is asked for. The error and the stop are recorded, so that a group chat's moderator
@@ -76,6 +76,27 @@ def runtime(name):
 
 def inbox():
     return runtime("inbox")
+
+
+def role_context(payload, *, received=False, finishing=False, parked=False):
+    if os.environ.get("AGENTRUN_ROLE") != "orchestrator":
+        return None
+    context = runtime("parent_context")
+    if context:
+        try:
+            if finishing:
+                return context.before_finish(RUN, payload, parked=parked)
+            return context.reminder(RUN, payload, received=received)
+        except (OSError, ValueError, RecursionError):
+            # Never swallow a claimed notification or hold Stop over damaged metadata.
+            if not finishing and payload.get("hook_event_name") in ("SessionStart", "UserPromptSubmit"):
+                return "Orchestrator state unavailable. Inspect agent-delegate policy and plan before resuming."
+    return None
+
+
+def activity(module, event):
+    if module and os.environ.get("AGENTRUN_ROLE") in ("worker", "orchestrator"):
+        module.parent_activity(RUN / "live", event)
 
 
 def messages(via: str, receipts: list) -> str | None:
@@ -154,6 +175,12 @@ def midturn(payload: dict, receipts: list) -> str | None:
     """Added context for the agent during a turn: waiting messages, then the progress-line request."""
     if payload.get("agent_id"):
         return None  # a Claude Code subagent: messages are for the main agent
+    if payload.get("hook_event_name") == "PostToolUse" and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+        # A Codex MCP call may be the first tool after a patch with no PostToolUse.
+        lease = runtime("shared_lease")
+        if lease:
+            lease.recover_rejected_patch(payload, RUN)
+    activity(inbox(), payload.get("hook_event_name"))
     prompt = payload.get("hook_event_name") == "UserPromptSubmit"
     note = messages("hook-prompt" if prompt else "hook-midturn", receipts)
     if note:
@@ -161,14 +188,8 @@ def midturn(payload: dict, receipts: list) -> str | None:
                 "rules say for its heading. For the two user-message headings, first show the source and "
                 "quote the full body in a normal user-visible reply before handling the request, then continue.\n\n"
                 + visible_notice(receipts) + note)
-    if prompt:
-        return note
-    reason = progress(payload)
-    guidance = None
-    if payload.get("hook_event_name") == "PreInvocation" and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
-        sys.path.insert(0, "/opt/agentrun")
-        from shared_lease import context
-        guidance = context(RUN)
+    reason = None if prompt else progress(payload)
+    guidance = role_context(payload, received=bool(receipts))
     return "\n\n".join(part for part in (note, reason, guidance) if part) or None
 
 
@@ -202,6 +223,7 @@ def stop(payload: dict, receipts: list) -> str | None:
         module.mark_stopped(RUN / "live")
     if payload.get("stop_failed"):
         return None  # Leave the message for a healthy turn after a cancellation, limit or error.
+    activity(module, "Stop")
     missed = (module.check_receipts(RUN / "live", str(payload.get("last_assistant_message") or ""))
               if module else [])
     note = messages("hook-stop", receipts)
@@ -213,14 +235,19 @@ def stop(payload: dict, receipts: list) -> str | None:
     elif missed:
         note = visible_notice(missed)
     # Before log_line, which lets the agent stop once a Stop hook has held it (stop_hook_active).
-    held = delegations_running(module)
+    held, parked = delegations_running(module), 0
     if (not note and not held and module and os.environ.get("AGENTRUN_ROLE") in ("worker", "orchestrator")
             and not (RUN / "overseer.json").exists() and module.interactive(RUN)):
         waiting = runtime("parent_wait")
         if waiting is not None:
-            held = waiting.stop_instruction(RUN / "live")
-    reason = log_line(payload, reporting=bool(receipts or missed or held))
-    return "\n\n".join(part for part in (note, held, reason) if part) or None
+            held, parked = waiting.stop_action(RUN / "live")
+        if not held:
+            held = role_context(payload, finishing=True, parked=bool(parked))
+            if held:
+                parked = 0
+    guidance = role_context(payload, received=True) if receipts else None
+    reason = log_line(payload, reporting=bool(receipts or missed or held), parked=parked)
+    return "\n\n".join(part for part in (note, guidance, held, reason) if part) or None
 
 
 def delegation_status(folder: Path) -> str | None:
@@ -308,7 +335,7 @@ def log_command(progress=False):
             "Do not redirect, wait, check status or retry for this log.")
 
 
-def log_line(payload: dict, reporting=False) -> str | None:
+def log_line(payload: dict, reporting=False, parked=0) -> str | None:
     clock = read_clock()
     if clock.get("idle") is not True:
         write_clock({**clock, "idle": True})  # the next tool call starts a new turn's clock
@@ -331,6 +358,15 @@ def log_line(payload: dict, reporting=False) -> str | None:
         return None  # the reply to the start prompt: nothing was done yet
     except FileNotFoundError:
         pass
+    if parked:
+        # A healthy listener owns the wake-up. A request for a one-line log at this
+        # point would start another inference, occasionally another wait loop.
+        try:
+            runtime("safe_files").append(LOG, f"- {local_now()} 通知待機中（実行中 {parked} 件）\n",
+                                         RUN, single_link=True)
+        except (OSError, ValueError):
+            pass
+        return None
     # Told to end with no text, models still confirm the write or repeat their answer (a
     # final message seems required); a fixed one-character final message is what they follow.
     if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
@@ -350,6 +386,13 @@ def main() -> int:
     if not isinstance(payload, dict) or payload.get("agent_id"):
         return 0
     event = payload.get("hook_event_name") or "Stop"
+    if event == "SessionStart":
+        # Includes compact/resume on Claude and Codex. Never claim mail until the
+        # parent is processing a prompt or a real turn.
+        reason = role_context(payload)
+        if reason:
+            emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": reason}}, [])
+        return 0
     if event in ("Stop", "StopFailure", "Interrupt") and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
         sys.path.insert(0, "/opt/agentrun")
         from shared_lease import end_parent_turn
@@ -372,6 +415,10 @@ def main() -> int:
     reason = stop(payload, receipts)
     if reason:
         emit({"decision": "block", "reason": reason}, receipts)
+    elif os.environ.get("AGENTRUN_ROLE") == "orchestrator" and payload.get("agent") == "antigravity":
+        context = runtime("parent_context")
+        if context:
+            context.end_invocations(RUN)
     return 0
 
 

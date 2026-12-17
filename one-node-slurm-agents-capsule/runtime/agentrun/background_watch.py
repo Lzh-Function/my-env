@@ -1,11 +1,14 @@
 """Reconcile interactive parent notifications inside the capsule, outside both CLI and services."""
 
+import json
+import os
 import threading
 import time
 
 import inbox
 import parent_process
 import parent_wait
+import safe_files
 import task_notice
 
 INTERVAL = 5
@@ -30,9 +33,9 @@ def process_notices(live):
     return result
 
 
-def send(live, item, reminder):
+def send(live, item, reminder, notice_of=None):
     name, status = item["id"], item["status"]
-    fields = {"outcome": status, "result_reminder": reminder}
+    fields = {"outcome": status, "result_reminder": reminder, "notice_of": notice_of}
     if item["kind"] == "process":
         fields.update({k: item[k] for k in ("started_epoch", "ended_epoch", "exit_code", "signal")})
         how = {"lost": "終了記録がなく、プロセスを確認できません",
@@ -65,7 +68,8 @@ class Watch:
 
     def report(self, active, attention, retrying):
         counters = {"active": active, "attention": attention, "recovered": self.recovered,
-                    "reminders": self.reminders, "retrying": retrying}
+                    "reminders": self.reminders, "retrying": retrying,
+                    "disabled": os.environ.get("AGENTRUN_TERMINAL_RELAY") == "0"}
         if self.last_report == counters and time.monotonic() - self.reported_at < 30:
             return
         try:
@@ -74,8 +78,45 @@ class Watch:
             return
         self.last_report, self.reported_at = counters, time.monotonic()
 
+    def remember(self, key, message):
+        """Keep one recovery/reminder per generation, including after restarting the watcher."""
+        mark = {"generation": key, "id": message["id"], "at": message["created_at"],
+                "reminded": message["result_reminder"]}
+        try:
+            safe_files.write(self.live / ".recovery" / (key[0] + "-" + key[1]), json.dumps(mark), self.live)
+        except (OSError, ValueError):
+            pass
+        self.posted[key] = (mark["id"], mark["at"], mark["reminded"])
+
+    def restore(self, key):
+        mark = inbox.read_mark(self.live, ".recovery/" + key[0] + "-" + key[1])
+        if (isinstance(mark, dict) and mark.get("generation") == list(key)
+                and isinstance(mark.get("id"), str) and inbox.IDENT.fullmatch(mark["id"])
+                and inbox.moment(mark.get("at"))):
+            self.posted[key] = (mark["id"], mark["at"], mark.get("reminded") is True)
+
+    def retire(self, key):
+        """Reconcile a recovered process notice even when its supervisor gave us no ID."""
+        source, name, status, at, started, code, sig = key
+        ident = self.posted.pop(key)[0]
+        if source == "process":
+            try:
+                record = parent_process._record(self.live.parent, name)
+                generation = parent_process.generation(record)
+                if (generation[0] == started and (generation[1] or started) == at
+                        and generation[2:] == [code, sig]
+                        and parent_process._status(record) == status
+                        and (record.get("seen") is True
+                             or inbox.read_mark(self.live, ".process-checked/" + name) == generation)):
+                    inbox.result_read(self.live, ident)
+                    return
+            except (OSError, ValueError, RecursionError, OverflowError):
+                pass
+        # Clearing or supplanting a marker alone never establishes a read or a decision.
+        inbox.result_read(self.live, ident, retired=True)
+
     def check(self):
-        active, ready = parent_wait.snapshot(self.live, self.settled)
+        active, ready = parent_wait.snapshot(self.live, self.settled, note_seen=True)
         retrying = False
         known = None
         keep = set()
@@ -85,11 +126,14 @@ class Watch:
             if (status == "waiting" or (source == "task" and item["service_alive"])
                     or (source == "review" and item["service_alive"] and not item["message_id"])):
                 continue
-            key = source, name, status, item["at"], item.get("started_epoch")
+            key = (source, name, status, item["at"], item.get("started_epoch"),
+                   item.get("exit_code"), item.get("signal"))
             keep.add(key)
             age = time.time() - item["at"]
             if status != "service_lost" and 0 <= age < GRACE:
                 continue
+            if key not in self.posted:
+                self.restore(key)
             if key not in self.posted:
                 if source == "process":
                     # No race with the primary sender when its grace period runs long.
@@ -112,14 +156,15 @@ class Watch:
                         self.posted[key] = (message["id"], message.get("created_at"),
                                             bool(message.get("result_reminder")))
                 elif item.get("message_id"):
-                    self.posted[key] = (item["message_id"], item["at"], False)
+                    message = inbox.state(self.live, item["message_id"])
+                    self.posted[key] = (item["message_id"], item["at"], bool((message or {}).get("result_reminder")))
             posted = self.posted.get(key)
             if posted:
                 ident, at, reminded = posted
                 if reminded or not inbox.follow_up_due(self.live, ident, at, task_notice.RESULT_GRACE):
                     continue
             try:
-                message = send(self.live, item, bool(posted))
+                message = send(self.live, item, bool(posted), posted[0] if posted else None)
             except (OSError, inbox.InboxError):
                 retrying = True
                 continue  # a full or temporarily unavailable inbox is retried on the next tick
@@ -127,17 +172,21 @@ class Watch:
                 self.reminders += 1
             else:
                 self.recovered += 1
-            self.posted[key] = (message["id"], message["created_at"], bool(posted))
-        self.posted = {k: v for k, v in self.posted.items() if k in keep}
+            self.remember(key, message)
+        for key in self.posted.keys() - keep:
+            self.retire(key)
         self.report(len(active), len(ready), retrying)
 
     def run(self):
-        while not self.stopping.is_set():
-            try:
-                self.check()
-            except Exception:  # noqa: BLE001 - one unreadable update must not stop future recovery
-                self.report(0, 0, True)
-            self.stopping.wait(INTERVAL)
+        with inbox.listener(self.live, inbox.WATCH_LOCK) as registered:
+            if not registered and inbox.listening(self.live, inbox.WATCH_LOCK):
+                return  # another watcher is already handling this run
+            while not self.stopping.is_set():
+                try:
+                    self.check()
+                except Exception:  # noqa: BLE001 - one unreadable update must not stop future recovery
+                    self.report(0, 0, True)
+                self.stopping.wait(INTERVAL)
 
 
 def start(run):

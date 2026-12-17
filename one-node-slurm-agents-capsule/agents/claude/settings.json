@@ -176,6 +176,10 @@
         "hooks": [
           {
             "type": "command",
+            "command": "~/.claude/hooks/session_log.py"
+          },
+          {
+            "type": "command",
             "command": "~/.claude/hooks/claude_wake.py",
             "asyncRewake": true,
             "timeout": 604800

@@ -8,6 +8,9 @@ import os
 import re
 import sys
 
+sys.dont_write_bytecode = True
+from shell_words import guard_command
+
 COMPUTE_RE = re.compile(
     r"(^|[|;&\s])\s*"
     r"(python[0-9.]*|python3\.[0-9]+|ipython"
@@ -23,13 +26,7 @@ VERSION_RE = re.compile(r"\s+(-V|--version|--help|-h)\s*$")
 
 
 def check(raw: str) -> int:
-    try:
-        payload = json.loads(raw)
-        cmd = payload.get("tool_input", {}).get("command", "")
-    except json.JSONDecodeError:
-        cmd = raw
-
-    cmd = cmd.strip()
+    cmd = guard_command(raw, unwrap_shell=True, default="").strip()
     if not cmd:
         return 0
 

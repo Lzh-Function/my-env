@@ -111,6 +111,12 @@ if mode in ('session-exit1', 'session-hang'):
         sys.exit(1)
     time.sleep(30)
 result = None if mode == 'no-answer' else {'status': 'done', 'summary': 'did ' + mode}
+if mode in ('api-error', 'api-exit', 'refusal'):
+    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': True, 'session_id': ident,
+                      'subagent_stats': {'refused': {'depth_limit': 0, 'concurrency_limit': 0, 'budget': 0}},
+                      'stop_reason': 'refusal' if mode == 'refusal' else 'stop_sequence',
+                      'result': 'API Error: 400 synthetic error'}))
+    sys.exit(int(mode == 'api-exit'))
 if mode == 'error-exit0':
     if provider == 'codex':
         print(json.dumps({'type': 'thread.started', 'thread_id': ident}))
@@ -445,6 +451,17 @@ class DelegateCLITests(unittest.TestCase):
         peer = self.delegate("codex")
         result, _, _ = self.turn(peer, 1, "transient-error")
         self.assertEqual(result["summary"], "did transient-error")
+
+    def test_claude_refusal_counters_do_not_hide_provider_errors(self):
+        peer = self.delegate("claude")
+        for number, mode in enumerate(("api-error", "api-exit", "refusal"), 1):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ProviderError) as caught:
+                    self.turn(peer, number, mode)
+                self.assertEqual(caught.exception.kind, "refusal" if mode == "refusal" else "provider_failed")
+        for text in ("ECONNREFUSED", "Connection refused", "connection was refused"):
+            self.assertEqual(agent_cli.failure_kind(text), "provider_failed")
+        self.assertEqual(agent_cli.failure_kind("model refused the request"), "refusal")
 
     def test_error_reported_with_exit_zero_fails_the_turn_and_keeps_the_session(self):
         kinds = {"codex": "rate_limit", "claude": "authentication", "antigravity": "authentication"}

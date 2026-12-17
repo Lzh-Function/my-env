@@ -99,6 +99,7 @@ assert 0 in values and min(values) < 0 < max(values)
 
 def probe(config, profiles):
     parent = config["worker_agent"]
+    (RUN / "live/.session_log_waiting").touch()
     invoke(parent, profiles[parent], "Isolated synthetic CLI hook test. In the shell tool run exactly this "
            f"single command once: {PROBE}\nThen reply OK. No other actions.")
     state = json.loads((RUN / "orchestration/parent.json").read_text())
@@ -146,6 +147,22 @@ def parallel(config, profiles):
         service.close()
 
 
+def failure_summary(attempt):
+    """Report only numeric API statuses and a fixed phase before the temporary home is removed."""
+    phase = attempt.get("phase")
+    summary = {"phase": phase if phase in ("work", "review") else "unknown"}
+    process = attempt.get("process_id")
+    if not process:
+        return summary
+    output = RUN / "delegations" / process / "exchange/stdout.jsonl"
+    if output.is_file():
+        for line in agent_cli.error_records(output):
+            status = json.loads(line).get("api_error_status")
+            if type(status) is int and 400 <= status < 600:
+                summary["api_error_status"] = status
+    return summary
+
+
 def matrix(config, profiles, policy, selected=None):
     parent = config["worker_agent"]
     probe(config, profiles)
@@ -154,15 +171,21 @@ def matrix(config, profiles, policy, selected=None):
     try:
         for child in ([selected] if selected else profiles):
             profile = profiles[child]
+            pair = f"matrix-{parent}-{child}"
             policy["profiles"]["primary"] = profile
             policy["execution"]["timeout_seconds"] = 130
+            policy["execution"]["max_retries"] = 0
             route.write_text(json.dumps(policy))
             Path("code.py").write_text(SOURCE)
+            service.call("plan", dict(plan_id=pair, goal="Fix double with independent verification"))
             item = service.call("task", dict(capability="implementation", paths=["code.py"],
+                plan_id=pair, request_id=pair,
                 task="In code.py change double(n) to return n * 2 for integers. Use exactly one edit, no other "
                      "files. Use relative file names in the report. No other action is needed.",
                 acceptance="The body of double(n) is return n * 2."))
             key = item["task_id"]
+            require(not item.get("repeated") and item["resolved_profile"]["agent"] == child,
+                    "Expected a fresh task on the selected route")
             deadline = time.monotonic() + 420
             while item["status"] in LIVE:
                 require(time.monotonic() < deadline, "Matrix task timed out")
@@ -176,12 +199,16 @@ def matrix(config, profiles, policy, selected=None):
             print(json.dumps(dict(parent=parent, child=child, status=result["status"], error=result["error_kind"],
                                   seconds=round(result["updated_at"] - result["created_at"], 2),
                                   attempts=len(attempts))), flush=True)
+            if result["error_kind"] and attempts:
+                print(json.dumps(failure_summary(attempts[-1])), flush=True)
             require(result["status"] == "verified", "Task not verified. Inspect status and review counts.")
             require([(a["phase"], a["route"]["agent"]) for a in attempts] == [("work", child), ("review", child)]
                     and len({a["session_id"] for a in attempts}) == 2, "Expected separate work and audit sessions")
             check_code()
             ack = service.call("task_control", dict(task_id=key, operation="confirm", message="Checked double and notes"))
             require(ack["status"] == "completed", "Confirmation failed")
+            closed = service.call("plan", dict(plan_id=pair, close=True))
+            require(closed["status"] == "closed" and closed["accepted"] == 1, "Expected one accepted result")
     finally:
         service.close()
 

@@ -16,7 +16,7 @@ To have another agent do work (edit files, run commands) rather than audit it, u
 | 1. Write a brief file | `/runs/artifacts/review-brief.md` | same |
 | 2. Pick a model | `review_models(reviewers=["codex"])` | `agent-review models --reviewers codex` |
 | 3. Start | `review_start(request_id="start-1", brief="/runs/artifacts/review-brief.md", reviewers=["codex"], models={"codex": "<id>"})` | `agent-review run --request-id start-1 --brief /runs/artifacts/review-brief.md --reviewers codex --model codex=<id>` |
-| 4. Wait | `delegate_wait_any(timeout=300)` in interactive sessions | `agent-delegate wait-any --timeout 300` in interactive sessions. Batch runs use `agent-review wait REVIEW_ID --timeout 540` (use a longer shell timeout) |
+| 4. Wait | Yield for notifications. Fallback only, `delegate_wait_any(timeout=300)` | If the listener is unavailable, `agent-delegate wait-any --timeout 300`. Batch runs use `agent-review wait REVIEW_ID --timeout 540` (use a longer shell timeout) |
 | 5. Answer a question | `review_reply(review_id, request_id="reply-1", answers=[{"question_id": "q1", "answer": "..."}])` | `agent-review reply REVIEW_ID --request-id reply-1 --message '{"answers":[...]}' --wait` |
 | 6. After fixing findings | `review_recheck(review_id, request_id="recheck-1", response={"responses": [...]})` | `agent-review recheck REVIEW_ID --request-id recheck-1 --response-json '{"responses":[...]}' --wait` |
 | 7. Report | provider, model, review ID, verdict, applicability, open findings | same |
@@ -55,7 +55,7 @@ Pass the brief's **file path**, such as `/runs/artifacts/review-brief.md`, to `r
 
 After starting a review, tell the user in one sentence that they can follow the dialogue live from another host terminal by running `agentrun reviews --follow` in the directory where they launched this run (`--reviewer NAME` narrows it to one reviewer).
 
-In an interactive parent session, use `agent-delegate wait-any --timeout 300` as a standalone foreground call with a tool timeout above 300 seconds when waiting on a review. It also wakes on other jobs. Inspect reviewer questions and findings with `review_status` or `agent-review status REVIEW_ID` before replying or acting.
+In an interactive parent session, do independent work or end the turn for a notification. Only if the listener is unavailable or Stop requests it, use `agent-delegate wait-any --timeout 300` as a standalone foreground call with a tool timeout above 300 seconds when waiting on a review. It also wakes on other jobs. Inspect reviewer questions and findings with `review_status` or `agent-review status REVIEW_ID` before replying or acting.
 
 Start with `review_start`, retaining the review ID and event cursor. Use a fresh `request_id` (letters, digits, `_` or `-`) for every new operation. If a call is rejected with an error, nothing was recorded: read the error (it names the field or ID at fault and what to do), fix the call and send it again; the same `request_id` may be reused. Reuse an ID with identical content only to retry an operation whose result you did not receive. If the error says a request was recorded but did not finish, check `review_status` and send it again with a new `request_id`. Use `review_events` with your cursor to read new events on demand. Avoid periodic status checks. Batch runs can use `agent-review wait`. Do not finish the task while a requested review is still running.
 

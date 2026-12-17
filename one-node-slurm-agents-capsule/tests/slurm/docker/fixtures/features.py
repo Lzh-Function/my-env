@@ -50,6 +50,9 @@ def check_orchestrator(agent, hooks):
 
     policy = call("policy")
     assert policy["hooks_ready"] and policy["enabled"], policy
+    assert policy["orchestration"]["enforcement"] == "balanced"
+    assert call("plan", "matrix", "--goal", "Coordinate three readers", "--next", "Review direct edits")["status"] == "open"
+    assert not call("parent")["review_due"]
     assert call("read", "code.py")["content"] == "value = 1\n"
     docs = Path("/workspace/docs/plan")
     docs.mkdir(parents=True)
@@ -73,6 +76,7 @@ def check_orchestrator(agent, hooks):
                 execute(["bash", "-c", command], cwd="/workspace")
                 hook_call("PostToolUse", "record_file_changes.py", command)
                 assert call("read", "parent-marker.txt")["content"] == "checked"
+                assert call("plan", "matrix")["active_tasks"] == 1
                 assert [p["path"] for p in call("list", "docs/plan")["entries"]] == ["docs/plan/chapter.tex"]
                 assert call("search", "chapter", "docs/plan")["matches"][0]["line"] == 1
                 folder = Path("/runs/live/processes")
@@ -110,6 +114,24 @@ def check_orchestrator(agent, hooks):
         assert item["attempts"][0]["report"]["summary"] == peer + " read code.py"
         call("task-control", key, "confirm", "--message", "Checked code.py")
     assert call("task-status", "--plan-id", "matrix")["completed"]
+    # The real capsule's hook and service must share the same durable store.
+    command = "cat > /workspace/direct.txt <<'EOF'\n" + "x" * 4150 + "\nEOF"
+    hook_call("PreToolUse", "block_dangerous_command.py", command)
+    execute(["bash", "-c", command], cwd="/workspace")
+    hook_call("PostToolUse", "record_file_changes.py", command)
+    state = call("parent")
+    assert state["review_due"] and state["paths"] == ["direct.txt"], state
+    audit = call("task", "--capability", "code_review", "--parent-review", "--path", "direct.txt",
+                 "--task", "Check direct edits", "--plan-id", "matrix", "--override", agent,
+                 "--reason", "Independent reviewer in a new session")
+    key = audit["task_id"]
+    call("task-wait", key, "--timeout", "20")
+    result = call("task-result", key)
+    assert result["phase"] == "review" and result["status"] == "verified", result
+    assert call("parent")["review_due"]
+    call("task-control", key, "confirm", "--message", "Read independent audit and checked content")
+    assert not call("parent")["review_due"]
+    assert call("plan", "matrix", "--close")["status"] == "closed"
     if agent == "codex":
         keys = []
         for name in ("one.txt", "two.txt"):

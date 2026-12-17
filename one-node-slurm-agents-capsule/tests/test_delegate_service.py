@@ -1644,19 +1644,25 @@ class TurnChecks(Fixture):
         self.assertEqual((watch.tool_calls, watch.last_tool), (2, "file_change"))
 
     def test_next_for_a_running_delegation_fits_the_session(self):
+        import background_watch
+        import inbox
         for interactive in (True, False):
             with self.subTest(interactive=interactive):
                 service = self.service(interactive=interactive)
                 ident = self.start(service, "codex", "mode=hang")
                 first = service.call("status", {"id": ident})
-                with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"), patch.object(delegate.inbox, "wake_armed", return_value=True):
+                with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"), \
+                        inbox.listener(service.live, inbox.WATCH_LOCK), inbox.listener(service.live, inbox.WAKE_LOCK):
+                    background_watch.Watch(service.live).check()
+                    inbox.write_json(service.live / inbox.WAKE_STATUS, time.time())
                     second = service.call("status", {"id": ident})
                 step = second["next"]
                 if interactive:
                     self.assertIsNone(first["idle_delivery"])
                     self.assertEqual(second["idle_delivery"], "claude_hook")
-                    self.assertEqual(first["next"], step)
-                    self.assertIn("agent-delegate wait-any --timeout 300", step)
+                    self.assertIn("agent-delegate wait-any --timeout 300", first["next"])
+                    self.assertIn("finish the turn", step)
+                    self.assertNotIn("wait-any", step)
                     self.assertIn("agent-delegate result " + ident, step)
                 else:
                     self.assertEqual(first["next"], step)
@@ -2972,13 +2978,13 @@ class AutoReview(Fixture):
             self.assertNotIn(text, brief)
         result = service.call("result", {"id": ident})
         self.assertEqual(result["reviews"], [{"turn": 1, "agent": "antigravity", "review_id": review}])
-        self.assertTrue(state["next"].startswith("cross-review " + review + " (antigravity) reviews this patch: "
-                                                 "wait for it with agent-review wait " + review + " --timeout 540 "
-                                                 "(repeat while its status is prepared or running)"), state["next"])
+        self.assertTrue(state["next"].startswith("cross-review " + review + " (antigravity) reviews this patch."),
+                        state["next"])
+        self.assertIn("end the turn for a notification", state["next"])
         self.assertIn("相互監査: " + review, Path(result["result_md"]).read_text())
         notice = self.notices()[-1]
         self.assertIn("antigravity が " + review + " でこのパッチを監査しています", json.dumps(notice, ensure_ascii=False))
-        self.assertIn("agent-review wait " + review + " --timeout 540 で結果を待ち", notice["text"])
+        self.assertIn("agent-review status " + review + " で結果を確認", notice["text"])
         started = [e for e in self.events(ident) if e["kind"] == "review_started"]
         self.assertEqual([(e["turn"], e["review_id"], e["agent"]) for e in started], [(1, review, "antigravity")])
         # A turn that leaves the patch as it was gets no second review; one that changes it gets its own.

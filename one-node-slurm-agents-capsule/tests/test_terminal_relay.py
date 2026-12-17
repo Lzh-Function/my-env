@@ -336,6 +336,7 @@ class RelayTests(unittest.TestCase):
         for agent in ("claude", "codex", "antigravity"):
             with self.subTest(agent=agent):
                 session = self.session(agent=agent, env={"AGENTRUN_INBOX_QUIET": "600"})
+                session.wait(lambda live=session.live: inbox.listening(live, inbox.RELAY_LOCK), "missing listener lock")
                 item = inbox.put(session.live, "process", "finished with no console input", process="sweep", exit_code=3)
                 line = inbox.receipt(item)
                 self.assert_delivered(session, "finished with no console input\n" + line, "［プロセス終了の通知 ")
@@ -344,6 +345,7 @@ class RelayTests(unittest.TestCase):
                 self.assertFalse(inbox.check_receipts(session.live, line))
                 self.assertEqual(inbox.receipt_ids(session.live)["seen"], [item["id"]])
                 session.close()
+                self.assertFalse(inbox.listening(session.live, inbox.RELAY_LOCK))
 
     def test_without_a_known_input_box_nothing_is_typed(self):
         session = self.session(agent=None)
@@ -517,9 +519,43 @@ class MirrorTests(unittest.TestCase):
         self.update(mirror, self.box(""))
         self.assertTrue(mirror.input_empty("claude"))
 
+    def test_full_repaint_recovers_an_unattended_terminal_without_trusting_partial_or_draft_input(self):
+        mirror = self.mirror(self.box(""))
+        mirror.push(b"x" * (relay.SCREEN_BACKLOG + 1))
+        mirror.push(b"\x1b[H")
+        self.assertFalse(mirror.current())
+        self.update(mirror, self.box("draft"))
+        self.assertFalse(mirror.input_empty("claude"))
+        self.update(mirror, self.box(""))
+        self.assertTrue(mirror.input_empty("claude"))
+
 
 class MessagesTests(unittest.TestCase):
     """Keys typed while a message is being pasted wait for its Enter."""
+
+    def test_stale_terminal_cannot_submit_a_partial_paste_or_claim_later_arrivals(self):
+        with tempfile.TemporaryDirectory() as temp:
+            live = Path(temp) / "live"
+            live.mkdir()
+            written = []
+            messages = relay.Messages(Path(temp), "codex", written.append)
+            messages.inbox = inbox
+            messages.typed_ids = ["20261203T010203000000-abcdef"]
+            messages.enter_at = time.monotonic() - 1
+            messages.disconnect()
+            inbox.put(live, "process", "waiting", process="job")
+            messages.tick()
+            self.assertEqual(written, [])
+            self.assertEqual(inbox.unconfirmed(live), messages.typed_ids)
+            self.assertEqual(inbox.relay_status(live), "disabled")
+            self.assertEqual(len(inbox.pending(live)), 1)
+
+    def test_a_known_draft_is_not_a_healthy_listener_during_keyboard_quiet(self):
+        with tempfile.TemporaryDirectory() as temp:
+            messages = relay.Messages(Path(temp), "antigravity", lambda _: None)
+            messages.keys.feed(b"draft")
+            messages.quiet = 60
+            self.assertEqual(messages.waiting_reason(time.monotonic()), "input_pending")
 
     def test_native_wake_has_priority_then_falls_back_without_overwriting_a_draft(self):
         with tempfile.TemporaryDirectory() as temp:

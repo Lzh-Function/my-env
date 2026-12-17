@@ -30,6 +30,7 @@ import termios
 import threading
 import time
 import tty
+from contextlib import ExitStack
 from pathlib import Path
 
 SHUTDOWN_GRACE = 12
@@ -351,8 +352,9 @@ class Mirror:
     def __init__(self, rows, columns):
         if str(HERE / "vendor") not in sys.path:
             sys.path.insert(0, str(HERE / "vendor"))
-        import pyte
         from collections import namedtuple
+
+        import pyte
 
         defaults = pyte.screens.Char._field_defaults
         size = len(pyte.screens.Char._fields)
@@ -402,7 +404,15 @@ class Mirror:
     def push(self, data):
         with self.lock:
             if self.lost:
-                return
+                # An unattended terminal may get a full repaint without a resize.
+                # Ignore partial redraws and verify the new box before any delivery.
+                reset = data.rfind(b"\x1b[2J\x1b[H")
+                if self.backlog > 0 or reset < 0:
+                    return
+                self.screen.reset()
+                self.stream = type(self.stream)(self.screen)
+                data = data[reset:]
+                self.lost = False
             self.settled.clear()
             if self.backlog + len(data) > SCREEN_BACKLOG:
                 self.lost = True  # resized later, the CLI redraws and the copy is rebuilt
@@ -563,6 +573,15 @@ class Messages:
             self.enter_at = None
             self.write(b"\r")
 
+    def disconnect(self):
+        """The CLI closed its PTY. Do not claim more mail or retry a partially written Enter."""
+        if self.enter_at is not None or self.verify_at is not None:
+            self.enter_at = self.verify_at = None
+            if self.typed_ids and not self.inbox.acknowledged(self.live, self.typed_ids):
+                self.inbox.mark_unconfirmed(self.live, self.typed_ids)
+        self.enabled = False
+        self.report("disabled", ())
+
     def log(self, text):
         try:
             with open(self.live / "terminal_relay.log", "a", encoding="utf-8") as stream:
@@ -611,8 +630,8 @@ class Messages:
         now = time.monotonic()
         if self.enter_at is not None:
             if now >= self.enter_at:
-                self.write(b"\r")
                 self.enter_at = None
+                self.write(b"\r")
                 self.last_inject = time.time()
                 self.keys.count = 0
                 held, self.held = bytes(self.held), bytearray()
@@ -623,7 +642,7 @@ class Messages:
             return
         if self.verify_at is not None and now >= self.verify_at:
             self.verify_at = None
-            if not self.mirror.input_empty(self.agent):
+            if not self.mirror.input_empty(self.agent) and not self.inbox.acknowledged(self.live, self.typed_ids):
                 self.log("伝言を入力欄に書いて Enter を送りましたが、入力欄が空になったことを確かめられません")
                 # Whoever waits for a reply (a group chat's moderator) can tell the person to look.
                 self.inbox.mark_unconfirmed(self.live, self.typed_ids)
@@ -633,7 +652,7 @@ class Messages:
         self.keys.flush_stale()
         pending = self.inbox.pending(self.live)
         if not pending:
-            if self.agent in PROMPTS and now - self.status_at >= 30:
+            if self.agent in PROMPTS:
                 self.report(self.waiting_reason(now), ())
             return
         if self.agent == "claude" and self.inbox.waking(self.live, pending):
@@ -670,24 +689,22 @@ class Messages:
 
     def waiting_reason(self, now):
         keys = self.keys
+        if keys.paste or keys.partial or keys.decoder.getstate()[0] or keys.count not in (0, None):
+            return "input_pending"
         if keys.last_key is not None and now - keys.last_key < self.quiet:
             return "keyboard_active"
-        if keys.paste or keys.partial or keys.decoder.getstate()[0]:
-            return "input_pending"
         if not self.mirror.current():
             return "screen_unavailable"
         self.last_output = max(self.last_output, self.mirror.last_change)
         sent = max(keys.last_enter, self.last_inject)
-        if self.inbox.stopped_at(self.live) <= sent:
-            # The agent has not finished a turn since the last Enter: it works, or that Enter
-            # started no turn. Only a long still screen tells the second apart. Before the first
-            # turn (no Stop hook, no Enter yet) the same applies: a session just started and left
-            # waiting for input gets messages once its screen has been still that long.
-            if time.time() - sent < self.idle_after_enter or now - self.last_output < self.idle_after_enter:
-                return "turn_pending"
+        # Before the first turn, or if the last Enter has no matching Stop, wait
+        # for a long still screen (e.g. an Enter that only dismissed a menu).
+        if (self.inbox.stopped_at(self.live) <= sent and
+                (time.time() - sent < self.idle_after_enter or now - self.last_output < self.idle_after_enter)):
+            return "turn_pending"
         if now - self.last_output < self.output_quiet:
             return "output_active"
-        if keys.count not in (0, None) or not self.mirror.input_empty(self.agent):
+        if not self.mirror.input_empty(self.agent):
             return "input_pending"
         # Arrows, completion and Esc make the count unknown, not permanently nonempty. Only a
         # quiet keyboard and a settled, recognizable empty box can establish it again.
@@ -764,6 +781,7 @@ def relay(command):
 
     run_dir = Path(os.environ.get("AGENTRUN_DIR") or "/runs")
     messages = Messages(run_dir, detect_agent(run_dir, command), to_cli)
+    listeners = ExitStack()
     try:
         try:
             # A shell between this process and the CLI leads the new session, so the CLI can still
@@ -782,6 +800,7 @@ def relay(command):
         if messages.enabled and messages.agent in PROMPTS:
             # Let the orchestrator distinguish a listening terminal from a hook-only run
             # before the first message is queued. disable() replaces this mark on error.
+            listeners.enter_context(messages.inbox.listener(messages.live, messages.inbox.RELAY_LOCK))
             messages.report("turn_pending", ())
         tty.setraw(0, termios.TCSANOW)
         os.set_blocking(master, False)
@@ -851,6 +870,8 @@ def relay(command):
                         messages.shown(data)
                     elif data == b"":
                         reading.remove(master)  # every holder of the CLI's PTY has closed it
+                        messages.disconnect()
+                        listeners.close()
                 if can_write:
                     try:
                         written = os.write(master, outgoing)
@@ -859,10 +880,13 @@ def relay(command):
                         pass
                     except OSError:
                         outgoing.clear()
+                        messages.disconnect()
+                        listeners.close()
                 if not ready and not can_write:
                     break
             messages.tick()
     finally:
+        listeners.close()
         if messages.mirror is not None:
             messages.mirror.stop()
         try:

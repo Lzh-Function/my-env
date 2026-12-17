@@ -1081,7 +1081,7 @@ class Delegations:
             state = self.get(params)
             number, report, problem = self.last_report(state)
             if self.interactive and state["status"] not in ACTIVE:
-                parent_wait.publish(self.live, state["id"], None)
+                parent_wait.retrieved(self.live, state["id"])
             turns = state["turns"]
             copy = self.artifacts / state["id"]
             in_place = state.get("workspace") == "in_place"
@@ -1183,6 +1183,9 @@ class Delegations:
         result["next"] = self.next_step(state, self.interactive)
         if self.interactive and state["status"] in ACTIVE:
             result["idle_delivery"] = inbox.idle_delivery(self.live, self.config["worker_agent"])
+            if result["idle_delivery"]:
+                result["next"] = ("Continue independent work or finish the turn. A listener will wake you. "
+                                  "On notification check agent-delegate result " + state["id"] + ".")
         if verbose:
             result["progress"] = self.progress(state)
         return result
@@ -1203,7 +1206,7 @@ class Delegations:
 
     @classmethod
     def next_step(cls, state, interactive=False):
-        step = cls.review_step(state) + cls.plain_step(state, interactive)
+        step = cls.review_step(state, interactive) + cls.plain_step(state, interactive)
         alerts = len(state.get("integrity_alerts") or [])
         if state["status"] in ACTIVE or state["status"] in CLOSED or not (alerts or state.get("config_tampered")):
             return step
@@ -1216,7 +1219,7 @@ class Delegations:
                 + warning + ". Do not apply or build on it without checking them. Then " + step)
 
     @staticmethod
-    def review_step(state):
+    def review_step(state, interactive=False):
         """What next_step says first about the automatic cross-review of the current patch, or ""."""
         if state["status"] not in APPLICABLE or not state.get("review_agent") \
                 or not state.get("patch_sha256") or not state.get("changed_files"):
@@ -1224,6 +1227,10 @@ class Delegations:
         reviews = state.get("reviews") or []
         if reviews and state.get("reviewed_patch") == state["patch_sha256"]:
             review = reviews[-1]
+            if interactive:
+                return ("cross-review " + review["review_id"] + " (" + review["agent"] + ") reviews this patch. "
+                        "Do independent work or end the turn for a notification. Follow Stop fallback guidance. "
+                        "Check its findings with agent-review status before deciding. Then ")
             return ("cross-review " + review["review_id"] + " (" + review["agent"] + ") reviews this patch: wait for "
                     "it with agent-review wait " + review["review_id"] + " --timeout 540 (repeat while its status is "
                     "prepared or running) and weigh its findings before you decide; then ")
@@ -1236,7 +1243,7 @@ class Delegations:
     def plain_step(state, interactive=False):
         ident, status = state["id"], state["status"]
         if status in ACTIVE and interactive:
-            return ("Tell the user the ID " + ident + ". Continue independent work or wait for any update with "
+            return ("Tell the user the ID " + ident + ". Continue independent work. If waiting without a listener, use "
                     "agent-delegate wait-any --timeout 300 in the foreground. If asked to leave work in the "
                     "background, yield the turn. Check agent-delegate result " + ident + " on completion.")
         if status in ACTIVE:
@@ -2561,8 +2568,8 @@ class Delegations:
         reviews = state.get("reviews") or []
         if reviews and reviews[-1]["turn"] == number:
             text += ("\n相互監査: " + reviews[-1]["agent"] + " が " + reviews[-1]["review_id"] + " でこのパッチを監査して"
-                     "います。agent-review wait " + reviews[-1]["review_id"] + " --timeout 540 で結果を待ち（status が "
-                     "prepared か running の間はくり返す）、指摘を読んでから決めてください。")
+                     "います。独立作業がなければ応答を終えて通知を待ち、agent-review status " + reviews[-1]["review_id"]
+                     + " で結果を確認してから決めてください。通知が使えないときは終了フックの案内に従ってください。")
         elif (state.get("review_error") or {}).get("turn") == number and number is not None:
             text += ("\n自動の相互監査を始められませんでした。理由は agent-delegate result " + state["id"]
                      + " の review_error にあります。")

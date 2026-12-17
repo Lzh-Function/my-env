@@ -75,6 +75,31 @@ The local stdio test holds a real MCP wait open while the same connection handle
 
 The offline benchmark again found zero bytes in `work/` and `objects/` for shared execution across three trials. Captured tasks still write the selected inputs to a temporary directory. The tests check that the directory is removed and that identical review preimages are stored once. These checks use synthetic data and do not measure live model quality or site-specific HPC behavior.
 
+## Event delivery and parent recovery
+
+On 2026-12-17, real Claude Code and Codex terminals ran against local HTTP fixtures in tmux. A procwatch process ran longer than five minutes with its primary notification disabled. Without any new keyboard input, neither terminal made an extra model request during the first 301 seconds. The local watcher recovered the exit event in both cases. These are single observations on the test machine.
+
+| Parent | Process exit code | First delivery after exit | Route |
+| --- | ---: | ---: | --- |
+| Claude Code | 1 | 6.39 s | Native hook |
+| Codex | 7 | 6.35 s | Terminal relay |
+
+The test with simulated terminal screens and real processes covered all three parents, including agy. It observed zero additional turns at 305 seconds and one initial delivery per job after exit. The Claude listener termination test exercised the fallback to the terminal. The tests did not inspect a Remote Control client. A hook handoff, a line in the parent's reply, result retrieval and explicit confirmation are recorded separately. Closed CLIs, unsent drafts and permission prompts can still delay delivery.
+
+The local Slurm and Apptainer matrix used fixture providers. Each parent checked the plan while a reader was active, confirmed three readers, made a substantial direct edit and requested an independent review. Fetching the review left the obligation open until explicit confirmation. Other offline cases cover role reminders, stale approvals, overlapping reviews, interrupted commands, plan recovery and the degraded foreground wait. In three new shared-workspace benchmark runs the median size in both delegation directories measured above remained zero.
+
+### Live provider checks on 2026-12-17
+
+Each parent ran the hook probe once. The driver selected the child and submitted a one-file integer fix in a disposable repository, with no automatic retries. Successful pairs passed the code, index and unrelated-file checks, used separate child conversations for work and review, confirmed the result and closed the plan.
+
+| Parent | Child | Seconds to final task state | Result |
+| --- | --- | ---: | --- |
+| Claude Code | Codex | 44.44 | Verified, full review coverage and zero findings |
+| Codex | agy | 79.98 | Verified, full review coverage and zero findings |
+| agy | Claude Code | 1.53 | Work attempt ended in `unknown`. No review or confirmation |
+
+The last run originally reported `refusal`. A separate offline test with the real Claude Code binary reproduced that classification on an HTTP 400 response containing zero-valued `subagent_stats.refused` counters. The runtime now ignores that telemetry, and the driver reports the failed phase and numeric API status if present. The original temporary output was already removed, so the cause of the live failure remains undetermined. With external networking disabled, simulated agy calls through the actual hooks and a real Claude Code child passed the edit, review and confirmation flow against a local endpoint. A synthetic error left the task unconfirmed and queued a notice. This does not count as a successful live rerun.
+
 ## Reproduction
 
 Run from `one-node-slurm-agents-capsule`. These checks use fixture providers. The last command starts an isolated Docker Compose cluster with real Slurm and Apptainer and requires the [Docker test prerequisites](../tests/slurm/docker/README.md).

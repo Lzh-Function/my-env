@@ -19,6 +19,36 @@ agentrun assist --agent claude --role orchestrator
 
 `check` と `explain` はモデルを呼びません。実際の提供状況は子の起動時に確認します。既定の設定では実装と監査は `primary`、日本語文書は `writer`、相談や軽微な修正は親です。判断基準は `classification`、担当は `profiles`、適用順は `rules` を編集します。上から最初に全条件が一致した行を採用します。監査だけ変更するときは新しい profile を作り、`review` 行だけ書き換えます。
 
+### 親が担当する範囲を調整する
+
+`ROUTING.json` の `orchestration` は対話中の Orchestrator 用の設定です。ブロック全体を省略した場合も次の初期値を使います。
+
+```json
+{
+  "orchestration": {
+    "enforcement": "balanced",
+    "role_reminder": true,
+    "require_review": true,
+    "allow_parent_small_edits": true
+  }
+}
+```
+
+| 設定 | 動作 |
+|---|---|
+| `enforcement: "advisory"` | 委任を提案します。作業量を理由に親の編集を止めません。 |
+| `enforcement: "balanced"` | 通常の確認や小さな編集を許可します。まとまった編集を検知したら、次の大きな編集の前に、委任するか直接作業の理由を記録するよう促します。 |
+| `enforcement: "strict"` | 最初の大きな編集や、累積の基準を超える編集から委任または理由を求めます。 |
+| `role_reminder` | 起動や再開、次の依頼、コンテキスト圧縮を検知したとき、通知の受信や設定変更時に親の役割と未処理件数を短く伝えます。 |
+| `require_review` | 親が直接行ったまとまった編集に独立レビューを求めます。委任タスクの自動監査は各ルールの `review_capability` で決まります。 |
+| `allow_parent_small_edits` | `false` で実装・文書の `size: "small"` に対する親担当の例外を外します。通常の委任先を設定しておきます。 |
+
+読み取りやテスト、ログの確認に回数制限はありません。4種類以上の対象を12回以上調べたら、残りの調査の分担を一度提案します。親が担当するように設定した作業や、通常のビルド・テストのコマンドを止める仕組みではありません。共有ファイルの同時書き込み防止や秘密情報の保護は引き続き有効です。
+
+既定では、3ファイル、合計4,096文字、合計80行のいずれか、または6回以上かつ合計512文字または24行以上の編集が、分担を促す目安です。その後、複数ファイル、512文字以上、12行以上のいずれかに該当する編集は理由の記録を求めます。明示的に親で続ける場合、親は `agent-delegate parent --reason '結合テストで見つかった不整合をその場で直す'` を実行できます。理由に機密情報を含めないでください。次のユーザー依頼や再開時にこの例外は失効し、未確認のレビューは残ります。
+
+判定には CLI の編集ツール、パッチ、認識できる単純なシェル操作の情報を使います。作業ツリー全体の走査や複製はしません。任意のスクリプト内部の変更までは検出できないので、最終的な差分とテスト結果は親が確認します。監査の要否を単にモデルの記憶に任せず、未処理なら終了時にも一度確認を促します。利用者が一時停止を求めたときや、監査を続けられないときには、未確認のまま終了できます。
+
 ### effort の自動選択
 
 親が依頼の難しさと影響範囲を見て `size` を決め、ランタイムが profile の `by_size` を使って子の設定を選びます。親自身の effort は変わりません。毎回の指定は不要です。
@@ -41,7 +71,7 @@ agentrun assist --agent claude --role orchestrator
 
 ホストで `git pull --ff-only` を実行したら、対象の対話セッションで親に `agent-delegate policy` を単独で実行してもらいます。今回の変更に SIF の作り直しや全セッションの停止は不要です。
 
-- `available_actions` に `list`、`search`、`process` があれば新しい委任サービスが使えます。MCP の一覧にまだ出ていない操作も CLI で実行できます。
+- `available_actions` に `plan` と `parent` があれば、計画の保存と親のレビュー管理が使えます。MCP の一覧にまだ出ていない操作も CLI で実行できます。
 - `legacy_parent_actions` が出た場合は以前のサービスが動いています。更新後の CLI で `agent-delegate list`、`agent-delegate search`、`agent-delegate process cell64` を単独で実行できます。調査中の通常シェルやディレクトリの一括指定は旧版の制約が残ります。`list` で調べたファイル名を個別に指定してください。
 - 新しい委任動作に切り替えるには、委任や procwatch の実験が終わり、必要なログと結果を確認してから、そのセッションだけ終了し、ホストで `agentrun resume RUN_ID` を実行します。同じ親 CLI なら会話とタスク記録を引き継ぎます。再開後の `/runs` は別の run です。以前のプロセス記録やログは元の run に残ります。
 
@@ -54,6 +84,8 @@ agentrun assist --agent claude --role orchestrator
 | MCP | セッション内の CLI | 用途 |
 |---|---|---|
 | `delegate_policy` | `agent-delegate policy` | 現行の判断基準とフックの準備状態 |
+| `delegate_plan` | `agent-delegate plan` または `agent-delegate plan PLAN` | 進行中の計画、目的、残作業、依存関係を確認 |
+| `delegate_parent` | `agent-delegate parent` | 親が直接編集した対象、レビューの要否、進行中の監査を確認 |
 | `delegate_list` | `agent-delegate list docs/benchmark-plan-tex --recursive` | 作業先のファイルをサイズ付きで列挙 |
 | `delegate_search` | `agent-delegate search '評価対象' docs/benchmark-plan-tex` | ファイル名、行番号、該当箇所を取得 |
 | `delegate_read` | `agent-delegate read src/notify.py` | 調査中に親が作業先のテキストを読む |
@@ -61,7 +93,7 @@ agentrun assist --agent claude --role orchestrator
 | `delegate_process` | `agent-delegate process cell64` | procwatch の状態、終了コード、既定ログの末尾を取得 |
 | `delegate_task` | `agent-delegate task --capability investigation --task '通知経路の調査' --path src/notify.py` | タスクの受付 |
 | `delegate_task_status` | `agent-delegate task-status --plan-id PLAN` | 進捗と待機理由 |
-| `delegate_wait_any` | `agent-delegate wait-any --timeout 300` | 委任・監査・procwatch のいずれかの結果や新着メッセージを待つ |
+| `delegate_wait_any` | `agent-delegate wait-any --timeout 300` | 自動復帰が使えないときに委任・監査・procwatch・新着をまとめて待つ |
 | `delegate_task_wait` | `agent-delegate task-wait ID1 ID2 --timeout 300` | 端末通知が使えないとき、いずれかの結果や質問をまとめて待つ |
 | `delegate_task_result` | `agent-delegate task-result ID` | 報告、質問、監査、試行履歴 |
 | `delegate_task_result` | `agent-delegate task-result ID --report-attempt 1 --offset 0` | 1回目の報告の全文を先頭から分割取得 |
@@ -70,13 +102,48 @@ agentrun assist --agent claude --role orchestrator
 
 同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。起動前に失敗して再試行するときも、未使用の前提ファイルが変わっていれば `stale` で止まります。
 
-投入と操作にはそれぞれ別の `request_id`（CLI では `--request-id`）を付け、応答が届かず再送するときは同じ ID を使います。省略すると要求内容から自動生成します。同じセッションで同じ操作を再送した場合は、サービス再起動後も `repeated=true` と現在の状態を返します。意図的に同じ作業をもう一度行うときや、再監査後に同じ文面で確認するときは新しい ID を指定します。
+投入と操作にはそれぞれ別の `request_id`（CLI では `--request-id`）を付け、応答が届かず再送するときは同じ ID を使います。省略すると要求内容から自動生成します。同じセッションで同じ操作を再送した場合は、サービス再起動後も `repeated=true` と現在の状態を返します。意図的に同じ操作をもう一度行うときは新しい ID を指定します。親の直接編集に対する監査では、編集の世代ごとに依頼の自動 ID を、監査の試行ごとに確認の自動 ID を区別します。最新の監査を `task-result` で取得してから確認します。
 
 実装ルールに `review_capability` があるときは監査が自動で始まります。レビュアーは対象のコードとテスト内容を読み、親がテストを実行して結果を確認します。実行結果の確認だけを求められた場合は、親がコマンドと結果を確認し、機密情報を除いた要約を添えて `recheck` を使えます。
 
+## 計画を残す、途中から引き継ぐ
+
+```bash
+agent-delegate plan notify --goal '監査の通知漏れを直す' --acceptance '親3種類で未配達と重複なし'
+agent-delegate task --plan-id notify --capability investigation --path src/notify.py --task '再送条件を調べる'
+agent-delegate plan notify --decisions '再送は1回まで' --next '失敗時の処理を確認してテスト'
+agent-delegate plan notify
+```
+
+タスクを登録すると、担当、依存関係、実行・監査の状態、確認時の結論が計画に反映されます。親は `--goal`、`--decisions`、`--acceptance`、`--next` に短いメモを残せます。各項目の上限は UTF-8 で8,192バイトです。指定した項目だけを書き換えます。複数の画面で編集するときは `--if-revision N` で更新の競合を防げます。長い一覧は `next_offset` を次の `--offset` に渡します。
+
+同じセッションの再開時や会話の圧縮後は、親が `agent-delegate plan` と個別の計画を開いて現在の状態を確かめます。フックが渡すのは件数や ID などの要約です。メモやレポートを指示として自動挿入しません。Claude Code と Codex は起動・再開・圧縮時のフック、agy はモデル呼び出し前の入力やステップ数の変化を手掛かりにします。agy では圧縮が検知できない場合があります。いずれも長い会話での方針維持を助ける機能で、親が必ず分担を選ぶ保証はありません。
+
+再開直後は、待機より先に `plan` または `policy` で前回の状態を照合します。中断した処理は `unknown` になることがあり、親が証拠と実ファイルを確認して次の操作を決めます。以前の処理は自動で再実行しません。必要な確認を終えたら `agent-delegate plan notify --close`、未完のまま取り下げる場合は処理の終了後に `--abandon '理由'` を使います。終了済みの一覧は `agent-delegate plan --all`、再度開くには `--reopen` を使います。再度開くだけで委任は始まりません。
+
+## 親が直接編集したファイルを監査する
+
+`agent-delegate parent` の `review_due` が `true` なら、まず `reviews` で進行中の監査を確認します。未依頼の対象には、親自身が次のように新しい会話での監査を依頼します。
+
+```bash
+agent-delegate task --capability code_review --parent-review --plan-id notify \
+  --path src/notify.py --path tests/test_notify.py --task '再送条件と回帰テストを確認する'
+agent-delegate task-result TASK_ID
+agent-delegate task-control TASK_ID confirm --message '承認済みで指摘なし。回帰テストを確認'
+agent-delegate parent
+```
+
+監査担当は指定されたファイルの現在の内容を確認します。編集前の内容は保存していません。親は差分と実行結果を確かめ、全対象を確認した監査で指摘や質問が残っていない場合に限って `confirm` します。途中で編集が入ったら古い承認は使えません。内容を修正してから同じ ID に `recheck` を使うと、編集処理を繰り返さずに監査をやり直せます。指摘の残る監査を再投入して回数制限を回避しないでください。
+
+各回はファイルの正確な相対パスを64件、合計2 MiBまで指定できます。対象が多いときは重複しない組に分け、同じ編集世代のすべての対象を確認します。親が直接扱う生成物などを除く場合は、対象ごとに `--exclude PATH '理由'` を監査依頼に付け、別途確認します。変更がすべて Git 無視対象の成果物なら、`agent-delegate parent --exclude PATH '理由'` で全件の理由を記録できます。ファイルの中身は共有しません。`partial` が `true` の場合は記録が不完全です。親が全体を点検し、監査依頼に `--reason` で補足します。
+
 ## 結果を待つ間の動作
 
-Claude Code・Codex・agy のどれが親でも、別の作業を進められる間はそのまま進めます。**結果待ちになったら、親は次の1コマンドで待機できます。** ユーザーがタイマーを設定したり、定期的に話しかけたりする必要はありません。
+Claude Code・Codex・agy のどれが親でも、独立した作業がなくなったら、親は短く経過を伝えて応答を終えます。**通知経路が正常なら、進展のない間に5分ごとに親モデルを呼び出すことはありません。** 監視と通知の照合はカプセル内で行います。結果や質問が届いたとき、または未取得の結果を再通知したときには、応答のために利用枠を消費します。
+
+終了フックが、実行中の仕事、未取得の結果、確認待ちの作業、監視と配達の状態を照合します。待機中のログはフックが記録できるので、ログのためだけにモデルを呼び戻す必要もありません。親のシェルは空いたままです。
+
+**自動復帰を確認できない場合**（`task_wait` や終了フックの案内時）に限り、親は次の予備手段を使います。こちらは時間切れごとに親が次の行動を判断するため、モデルの利用枠を消費し得ます。
 
 ```bash
 agent-delegate wait-any --timeout 300
@@ -86,12 +153,13 @@ agent-delegate wait-any --timeout 300
 
 | `next_action` | 親の動作 |
 | --- | --- |
+| `await_notice` | 通知経路が利用可能。独立作業がなければ応答を終えて通知に任せる |
 | `inspect` | `attention` の ID で結果を開き、新着のフック通知も確認する |
 | `changed` | 待機対象が入れ替わったため、残りの作業を確認する |
 | `wait_again` | 時間切れ。新しい指示を確認し、まだ必要な場合だけ再び待つ |
 | `idle` | 現在の run に待機対象が見当たらない。想定と違えば該当 ID を直接確認する |
 
-返答を閉じようとしたときにも、終了フックが未取得の結果と実行中の仕事を照合し、結果の確認や上記の待機を促します。同じ状態で直ちに何度も終了を止めることはありません。バックグラウンドでの続行をユーザーが希望した場合は、親のターンを終えられます。`next_action=await_notice` は入力待ちでも配達経路があることを示します。配達や結果の確認を保証する値ではありません。
+同じ状態で直ちに何度も終了を止めることはありません。バックグラウンドでの続行をユーザーが希望した場合は、親のターンを終えられます。`next_action=await_notice` は入力待ちでも配達経路があることを示します。配達や結果の確認を保証する値ではありません。
 
 親の停止・中断や利用制限で CLI 自体が応答できない間、結果を処理するには CLI の復帰が必要です。端末の下書きや確認ダイアログに強制入力しません。`Monitor` のシェルループや `while true` で待機を自作する必要はありません。Orchestrator では、終了フックと対にならないシェル版 `Monitor` をリース取得前に止め、上記の待機を案内します。WebSocket 監視と単独の `wait-any` は対象外です。通常の親シェルでも `while true; do …; sleep 300; done` のように終了条件がない典型的な待機ループは事前に止めます。任意のプログラムの実行時間は判定できないため、長時間のジョブには `procwatch start` を使います。
 
@@ -104,9 +172,9 @@ agent-delegate wait-any --timeout 300
 ［プロセス通知 16:08:37］cell64 exit 1
 ```
 
-`agent-delegate policy` の `idle_delivery` は現在の待受方法です。`claude_hook` は Claude の監視が動作中、`terminal` は端末の中継が利用可能、`null` は自動配達を確認できない状態です。作業先を保護するフックの `hooks_ready` とは別に判定します。
+`agent-delegate policy` の `idle_delivery` は現在の待受方法です。`claude_hook` は Claude の監視が動作中、`terminal` は端末の中継が利用可能、`null` は自動配達を確認できない状態です。作業先を保護するフックの `hooks_ready` とは別に判定します。`delivery_health.reason` を見ると、監視の停止、配達の遅れ、入力中などの理由を確認できます。
 
-**通知が見えないとき**はホストで `agentrun send --status RUN_ID` を実行します。自動照合の更新時刻、実行中・要確認の件数、照合処理が補った通知と再通知の件数を表示します。90秒を超えて更新がない場合は「更新停止」です。直近10件の作成時刻、配達にかかった秒数、配達経路、Claude への自動復帰要求の有無も確認できます。「届いた」はフックや端末への引き渡しを表します。3種類の親とも終了フックが最終返答中の通知行を確認できれば「親の返答に通知行あり」が付きます。言い換えや途中の発言だけでの報告は検出できません。Remote Control の画面に届いたかまでは判定できません。
+**通知が見えないとき**はホストで `agentrun send --status RUN_ID` を実行します。自動照合の更新時刻、実行中・要確認の件数、照合処理が補った通知と再通知の件数を表示します。90秒を超えて更新がない場合は「更新停止」です。直近10件の作成時刻、配達にかかった秒数、配達経路、Claude への自動復帰要求の有無も確認できます。「届いた」はフックや端末への引き渡しを表します。「親の次のフックを確認」はその後の親の動作、「結果取得済み」はツールでの取得、「対応済み」は確認などの処理が済んだことを示します。3種類の親とも終了フックが最終返答中の通知行を確認できれば「親の返答に通知行あり」が付きます。言い換えや途中の発言だけでの報告は検出できません。Remote Control の画面に届いたかまでは判定できません。
 
 **受信箱が空でも、親が結果を取得したとは限りません。** Orchestrator はタスクごとに最新の結果を追跡します。受信箱が満杯なら空きができてから配達し、通知が消えた場合や、配達から約60～70秒たっても結果が未取得の場合は、同じ結果について1回だけ再通知します。監査をやり直したり、自動で承認したりはしません。
 

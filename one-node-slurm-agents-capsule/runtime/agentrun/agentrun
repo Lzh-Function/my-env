@@ -2129,6 +2129,9 @@ command_validate() {
         runtime/agentrun/common_util.py \
         runtime/agentrun/inbox.py \
         runtime/agentrun/parent_wait.py \
+        runtime/agentrun/parent_context.py \
+        runtime/agentrun/parent_policy.py \
+        runtime/agentrun/plan_store.py \
         runtime/agentrun/background_watch.py \
         runtime/agentrun/overseer_shared.py \
         runtime/agentrun/review_inputs.py \

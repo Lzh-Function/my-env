@@ -627,7 +627,7 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(session.finish(), 0, session.output)
                 self.ended(session)
                 events = (run / "orchestration/events.jsonl").read_text().splitlines()
-                count = 6 if agent == "codex" else 3
+                count = 7 if agent == "codex" else 4
                 self.assertEqual(sum(json.loads(line)["status"] == "completed" for line in events), count)
                 saved, markdown = self.archived(run)
                 metadata = json.loads(Path(saved["markdown"]).with_name("metadata.json").read_text())

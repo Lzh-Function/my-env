@@ -75,6 +75,7 @@ def inspected(run, record, status):
         return
     try:
         safe_files.write(run / "live/.process-checked" / record["name"], json.dumps(generation(record)), run)
+        inbox.process_read(run / "live", record, status)
     except (OSError, ValueError):
         pass
 

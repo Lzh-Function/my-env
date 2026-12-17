@@ -35,6 +35,13 @@
       ]
     },
     {
+      "event": "SessionStart",
+      "matcher": "",
+      "entries": [
+        {"script": "session_log.py"}
+      ]
+    },
+    {
       "event": "UserPromptSubmit",
       "matcher": "",
       "entries": [

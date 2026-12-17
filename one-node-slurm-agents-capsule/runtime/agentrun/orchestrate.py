@@ -13,8 +13,10 @@ import delegate_config
 import inbox
 import parent_artifact
 import parent_discovery
+import parent_policy
 import parent_process
 import parent_wait
+import plan_store
 import safe_files
 import scoped_edits
 import task_notice
@@ -30,13 +32,14 @@ from shared_workspace import (
     READ_FILES,
     check_ignored,
     evidence,
+    ignored_paths,
     matches,
     validate_paths,
 )
 from task_pool import TaskPool
 
-ACTIONS = {"policy", "list", "search", "process", "read", "read_artifact", "session_log", "wait_any", "task", "task_status", "task_wait",
-           "task_result", "task_control"}
+ACTIONS = {"policy", "list", "search", "process", "read", "read_artifact", "session_log", "wait_any", "plan",
+           "parent", "task", "task_status", "task_wait", "task_result", "task_control"}
 LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
 NEXT = {"needs_scope": "scope", "needs_input": "reply", "verified": "confirm", "changes_requested": "repair",
@@ -64,6 +67,12 @@ RECOVERY = {
 
 def recovery(task):
     """Safe, bounded advice for status and notifications. Never echo provider output."""
+    if task.get("parent_revision") and task["status"] == "blocked" and not review_available(task):
+        return ("Review limit reached. Inspect the findings and report unresolved edits. "
+                "Do not start another review automatically.")
+    if task.get("parent_revision") and task["status"] in ("unknown", "cancelled", "dependency_failed"):
+        return ("Inspect the interrupted review and its prerequisites. When ready use recheck, never repeat the edits."
+                if review_available(task) else "Inspect the previous report. No review rounds remain for this ID.")
     if task["status"] == "unknown":
         if task["route"]["access"] == "read" and replan_available(task):
             return "Inspect the interrupted investigation. Once ownership is clear, use replan to repeat it explicitly."
@@ -95,8 +104,17 @@ def replan_available(task):
 
 
 def review_available(task):
-    return (task["route"].get("review_capability") and task.get("original") and task["paths"]
+    return ((task.get("parent_revision") or task["route"].get("review_capability"))
+            and task.get("original") and task["paths"]
             and task["round"] < task["limits"]["max_review_rounds"])
+
+
+def justified_exclusions(exclusions, candidates):
+    require(isinstance(exclusions, dict) and set(exclusions) <= candidates,
+            "Exclude only tracked artifacts outside the supplied review paths")
+    for reason in exclusions.values():
+        require(isinstance(reason, str) and reason.strip() and reason.isprintable() and len(reason) <= 320,
+                "Explain each excluded artifact in 1-320 characters")
 
 
 def stale_action(task):
@@ -148,6 +166,10 @@ def touched_workspace(task, attempt):
     return "launched_at" in attempt
 
 
+def requires_acceptance(task):
+    return task["required"] or any(touched_workspace(task, a) for a in task["attempts"])
+
+
 def approval_digest(task):
     return digest(canonical([task["evidence"], task["acceptance_evidence"]]))
 
@@ -184,6 +206,7 @@ class Coordinator:
             data = b'{"tasks":{},"sequence":0,"requests":{}}'
         self.data = json.loads(data)
         self.tasks = self.data["tasks"]
+        self.plans = plan_store.Plans(service, self.tasks, LIVE, requires_acceptance)
         self.notices = task_notice.Notices(service, recovery)
         self.recover_owners()
         # No unattended replay, even when a previous service died before reporting launch.
@@ -193,6 +216,7 @@ class Coordinator:
                 self.transition(task, "unknown", "service_interrupted", "Inspect files before resubmitting")
             elif task["status"] not in ("cancelled", "completed"):
                 self.notices.restore(task)
+        self.plans.publish()
 
     def recover_owners(self):
         """A crashed service releases flock even when its provider is still running."""
@@ -254,6 +278,7 @@ class Coordinator:
         safe_files.write(self.path, raw, self.service.store)
 
     def transition(self, task, status, kind=None, error=None):
+        notice = self.notices.current(task["task_id"])
         task.update(status=status, updated_at=time.time(), error_kind=kind, error=error)
         self.data["sequence"] += 1
         self.notices.forget(task["task_id"])
@@ -262,6 +287,9 @@ class Coordinator:
         if status not in LIVE and status != "completed" and not self.pool.closed:
             task["notice_seq"] = self.data["sequence"]
         self.save()
+        self.plans.publish()
+        if status == "completed":
+            inbox.result_read(self.service.live, notice, resolved=True)
         route = task["current"]
         event = dict(seq=self.data["sequence"], timestamp=task["updated_at"], task_id=task["task_id"],
                      run_id=self.service.run_id, parent_run_id=task["run_id"], phase=task["phase"],
@@ -295,8 +323,7 @@ class Coordinator:
             if result["notice_state"] == "retrying":
                 result["notice_failed"] = True
         status = task["status"]
-        result["requires_acceptance"] = task["required"] or any(
-            touched_workspace(task, a) for a in task["attempts"])
+        result["requires_acceptance"] = requires_acceptance(task)
         if task["current"]["access"] == "read":
             result["workspace_mode"] = "captured_files"
         elif task.get("parallel"):
@@ -318,6 +345,10 @@ class Coordinator:
                 result["input_access"] = last["input_access"]
         details = {"queued": "resources", "review_queued": "review resources", "waiting": "dependencies"}
         action = NEXT.get(status)
+        if task.get("parent_revision"):
+            result["parent_revision"] = task["parent_revision"]
+            if status in ("changes_requested", "unknown", "cancelled", "dependency_failed") and review_available(task):
+                action = "recheck"
         if status == "stale":
             action = stale_action(task) or action
         if status in LIVE:
@@ -329,6 +360,53 @@ class Coordinator:
     def get(self, key):
         require(identifier(key) in self.tasks, "Unknown task or dependency")
         return self.tasks[key]
+
+    def parent(self, args, policy=None):
+        """Local parent state only. Never take the workspace or clear a review on an exception."""
+        keys(args, "reason exclusions", "parent")
+        require(not ("exclusions" in args and "reason" in args), "Choose exclusions or a direct-work reason")
+        options = dict(store=self.service.store, policy=policy or Policy(self.policy_path))
+        try:
+            if "reason" in args:
+                state = parent_policy.allow(self.service.runs, args["reason"], **options)
+            else:
+                state = parent_policy.status(self.service.runs, **options)
+            if "exclusions" in args:
+                self.exclude_generated(state, args["exclusions"])
+                return dict(self.parent({}), excluded_artifacts=sorted(args["exclusions"]))
+        except (OSError, RecursionError) as exc:
+            raise ValueError("Cannot read or update parent work history") from exc
+        state["reviews"] = [
+            dict(task_id=t["task_id"], status=t["status"], paths=t["paths"], plan_id=t["plan_id"],
+                 archived=self.plans.notes.get(t["plan_id"], {}).get("status") == "abandoned",
+                 excluded_artifacts=sorted(t["parent_exclusions"]))
+            for t in self.tasks.values() if t.get("parent_revision") and t["parent_revision"] == state["revision"]
+        ]
+        if state["review_due"]:
+            state["next"] = ("Check existing reviews first. Use code_review with parent_review=true "
+                             "for outstanding edits, in groups of up to 64 exact files and 2 MiB. "
+                             "Verify the report and tests before confirming. Explain any excluded artifacts. "
+                             "For entirely Git-ignored output, use parent --exclude PATH REASON per artifact. "
+                             "Paths are hints. Check the real scope, especially if partial=true.")
+        return state
+
+    def exclude_generated(self, state, reasons):
+        """Close an artifact-only record with explicit reasons, without exposing ignored files."""
+        names = set(state["paths"])
+        justified_exclusions(reasons, names)
+        require(state["review_due"] and not state["partial"] and names and set(reasons) == names,
+                "Only an entirely Git-ignored scope can be set aside here. Otherwise use parent_review.")
+        with self.stable_workspace() as parent:
+            require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
+            require(ignored_paths(self.service.workspace, names) == names,
+                    "A reviewable edit remains. Request a parent review and explain any exclusions there.")
+            require(not any(t.get("parent_revision") == state["revision"] and t["status"] in LIVE
+                            for t in self.tasks.values()), "Review still running")
+            record = dict(revision=state["revision"], excluded_artifacts=reasons, at=time.time())
+            safe_files.append(self.service.store / "orchestration/parent-exclusions.jsonl",
+                              canonical(record) + b"\n", self.service.store, single_link=True)
+            require(parent_policy.reviewed(self.service.runs, state["revision"], store=self.service.store),
+                    "Parent edits changed. Check current scope.")
 
     def call(self, action, args):
         if action == "wait_any":
@@ -343,7 +421,16 @@ class Coordinator:
             keys(args, "path offset tail sha256", action)
             return parent_process.read_artifact(self.service.runs, **args)
         if action in ("read", "read_artifact", "list", "search"):
-            return self.read(action, args)
+            answer = self.read(action, args)
+            if action != "read_artifact":
+                try:
+                    hint = parent_policy.inspected(self.service.runs, action, args,
+                                                   store=self.service.store, policy=Policy(self.policy_path))
+                    if hint:
+                        answer["orchestration_hint"] = hint
+                except (OSError, ValueError, RecursionError):
+                    pass  # A policy error must not block ordinary inspection.
+            return answer
         if action == "session_log":
             # Run metadata only. A failed log write must not quarantine the workspace.
             keys(args, "summary progress", action)
@@ -354,6 +441,11 @@ class Coordinator:
             safe_files.append(self.service.live / "session_log.md", line + "\n", self.service.runs, single_link=True)
             return {"logged": True}
         with self.pool.lock:
+            if action == "parent":
+                return self.parent(args)
+            if action == "plan":
+                # A handoff note is independent of workspace ownership and task persistence.
+                return deepcopy(self.plans.call(args, self.pool, self.summary))
             try:
                 return deepcopy(self.handle(action, args))
             except OSError:
@@ -365,14 +457,18 @@ class Coordinator:
         if action == "policy":
             policy = Policy(self.policy_path)
             ready = hooks_ready(self.service.runs)
+            agent = self.service.config["worker_agent"]
+            delivery, reason = inbox.delivery_health(self.service.live, agent)
             return dict(policy_digest=policy.digest, enabled=policy.enabled, hooks_ready=ready,
-                        idle_delivery=inbox.idle_delivery(self.service.live, self.service.config["worker_agent"]),
+                        orchestration=policy.orchestration,
+                        idle_delivery=delivery,
+                        delivery_health={"route": delivery, "reason": reason},
                         background_watch=inbox.watch_status(self.service.live),
                         available_actions=sorted(ACTIONS),
                         report_limit_bytes=task_report.LIMIT,
-                        waiting="Do independent work or use agent-delegate wait-any --timeout 300 once in the "
-                                "foreground for tasks, reviews and procwatch. No Monitor or status loops. "
-                                "For task_wait, agent-delegate task-wait ID ... also waits on specific tasks.",
+                        waiting="Do independent work. For await_notice end the turn and let the listener wake you. "
+                                "Only for degraded delivery (task_wait or Stop request), use agent-delegate "
+                                "wait-any --timeout 300 once in the foreground. No Monitor or status loops.",
                         quarantined=self.pool.quarantine,
                         hook_setup=None if ready else HOOK_SETUP,
                         investigation="Concurrent on captured files or selected subdirectories. No child commands. "
@@ -418,12 +514,9 @@ class Coordinator:
                     self.changed.wait_for(lambda: task["status"] not in LIVE or self.pool.closed, timeout=wait)
                 return self.summary(task)
             require(not wait, "Supply task_id to wait for one task")
-            tasks = [self.summary(t) for t in self.tasks.values()
-                     if "plan_id" not in args or t["plan_id"] == args["plan_id"]]
-            required = [t for t in tasks if t["requires_acceptance"]]
-            return dict(tasks=tasks, completed=bool(tasks) and not self.pool.quarantine
-                        and not any(t["status"] in LIVE for t in tasks)
-                        and all(t["status"] == "completed" for t in required or tasks))
+            tasks = [t for t in self.tasks.values() if "plan_id" not in args or t["plan_id"] == args["plan_id"]]
+            return {"tasks": [self.summary(t) for t in tasks],
+                    "completed": not self.pool.quarantine and self.plans.completed(tasks)}
         if action == "task_result":
             task = self.get(args.get("task_id"))
             if "report_attempt" in args or "offset" in args:
@@ -450,13 +543,27 @@ class Coordinator:
         # Include the derived ID in the fingerprint like an explicit one, so a
         # caller can also retransmit with the ID returned on the first call.
         if "request_id" not in args:
-            args = dict(args, request_id="auto-" + digest(canonical([action, args])))
+            identity = [action, args]
+            if action == "task" and args.get("parent_review"):
+                identity.append(self.parent({})["revision"])
+            elif (action == "task_control" and args.get("operation") == "confirm"
+                  and self.get(args.get("task_id")).get("parent_revision")):
+                # The same confirmation wording in a later round is a new decision.
+                identity.append(len(self.get(args.get("task_id"))["attempts"]))
+            args = dict(args, request_id="auto-" + digest(canonical(identity)))
         request = identifier(args["request_id"])
         fingerprint = digest(canonical([action, args]))
         previous = self.data["requests"].get(request)
         if previous:
             require(previous["digest"] == fingerprint, "request_id reused with different content")
-            return dict(self.summary(self.get(previous["task_id"])), repeated=True)
+            task = self.get(previous["task_id"])
+            if (task.get("parent_revision") and task["status"] == "completed"
+                    and args.get("operation") == "confirm" and self.parent({})["revision"] == task["parent_revision"]):
+                # A crash or lock conflict may have interrupted just the parent receipt.
+                with self.stable_workspace() as parent:
+                    require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
+                    self.accept_parent_review(task)
+            return dict(self.summary(task), repeated=True)
         if action == "task":
             task = self.admit(args, request)
             if "task_id" not in task:
@@ -468,6 +575,7 @@ class Coordinator:
             keys(args, "task_id operation message request_id paths" + extra, "control")
             task = self.get(args.get("task_id"))
         if action == "task" or args.get("operation") != "cancel":
+            self.plans.check_open(task["plan_id"])
             # Reject before allocating a receipt or scheduling work. Idempotent lookups,
             # parent-only routes, status and cancellations remain available.
             from delegate import Refusal
@@ -479,6 +587,7 @@ class Coordinator:
                 self.tasks[task["task_id"]] = task
                 self.transition(task, "waiting")
                 self.advance()
+                parent_policy.delegated(self.service.runs, task["route"]["capability"], store=self.service.store)
             else:
                 self.control(task, args)
         except Exception:
@@ -527,11 +636,16 @@ class Coordinator:
 
     def admit(self, args, request):
         keys(args, "task capability acceptance paths size language plan_id request_id depends_on required "
-                   "policy_digest override reason effort parallel", "task")
+                   "policy_digest override reason effort parallel parent_review exclusions", "task")
         policy = self.policy()
         require(args.get("policy_digest", policy.digest) == policy.digest, "Policy changed. Reclassify first.")
         route = policy.resolve(identifier(args.get("capability")), args.get("size"), args.get("language"),
                                args.get("override"), args.get("reason"), args.get("effort"))
+        audit = args.get("parent_review", False)
+        require(type(audit) is bool and (audit or "exclusions" not in args), "Exclusions require parent_review")
+        if audit:
+            require(route["capability"] == "code_review" and route.get("access") == "read"
+                    and args["required"] and not args["parallel"], "Parent review needs a required code_review reader")
         if route["executor"] == "parent":
             return route
         plan = identifier(args.get("plan_id", "p-" + secrets.token_hex(8)))
@@ -543,7 +657,7 @@ class Coordinator:
         paths = input_paths(route, args.get("paths", []))
         parallel = scoped_mode(route, paths, args.get("parallel", False))
         # Edges only point to previously accepted tasks. The graph cannot acquire a cycle.
-        return dict(task_id="t-" + secrets.token_hex(10), plan_id=plan, request_id=request, depends_on=deps,
+        task = dict(task_id="t-" + secrets.token_hex(10), plan_id=plan, request_id=request, depends_on=deps,
                     required=args.get("required", True), run_id=self.service.run_id,
                     task=message(args.get("task")), acceptance=message(args.get("acceptance", "Parent checks result")),
                     paths=paths, route=route, current=route, reason=message(args["reason"]) if "reason" in args else None,
@@ -552,6 +666,57 @@ class Coordinator:
                     limits=policy.limits, fallback=fallback(policy, route), work_fallback=fallback(policy, route),
                     retry=0, attempts=[], round=0,
                     created_at=time.time(), messages=[], phase="work")
+        if audit:
+            with self.stable_workspace() as parent:
+                require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
+                self.parent_audit(task, args.get("exclusions", {}), policy)
+            task.update(phase="review", round=1)
+        return task
+
+    def parent_audit(self, task, exclusions, policy=None):
+        """Review current files only. A hook cannot reconstruct an edit's preimage."""
+        state = self.parent({}, policy)
+        paths = validate_paths(task["paths"])
+        require(state["review_due"] and state["revision"], "No outstanding parent review. Use ordinary code_review.")
+        require(set(paths).intersection(state["paths"]), "Include a tracked parent edit as an exact file")
+        if task.get("parent_revision", state["revision"]) != state["revision"]:
+            exclusions = {}  # An older justification cannot cover new edits.
+        justified_exclusions(exclusions, set(state["paths"]) - set(paths))
+        covered = (set(paths) | set(exclusions)) & set(state["paths"])
+        for other in self.tasks.values():
+            if (other is not task and other.get("parent_revision") == state["revision"]
+                    and other["status"] in LIVE | {"needs_input", "verified", "changes_requested"}
+                    and self.plans.notes.get(other["plan_id"], {}).get("status") != "abandoned"
+                    and covered.intersection(other["paths"] + list(other["parent_exclusions"]))):
+                raise ValueError("Overlapping parent review " + other["task_id"] + ". Check it before submitting more.")
+        require(not state["partial"] or task["reason"], "Scope tracking incomplete. Verify paths and supply a reason.")
+        current = self.review_evidence(paths)
+        task.update(parent_revision=state["revision"], parent_exclusions=exclusions, evidence=current,
+                    original={"hashes": {}, "uncaptured": paths})
+
+    def accept_parent_review(self, task):
+        """Combine bounded reviews of this generation only, rechecking every earlier snapshot."""
+        revision = task["parent_revision"]
+        try:
+            state = self.parent({})
+            if state["revision"] != revision:
+                return
+            # For each file only its latest non-abandoned review can settle it. An older
+            # approval must never overrule a new finding, interruption or pending review.
+            latest = {}
+            for other in sorted(self.tasks.values(), key=lambda t: t["updated_at"]):
+                if (other.get("parent_revision") == revision
+                        and self.plans.notes.get(other["plan_id"], {}).get("status") != "abandoned"):
+                    for path in (*other["paths"], *other["parent_exclusions"]):
+                        latest[path] = other["task_id"]
+            if not set(state["paths"]) <= latest.keys():
+                return
+            reviews = [self.tasks[key] for key in {latest[p] for p in state["paths"]}]
+            if all(t["status"] == "completed" and self.fresh(t) for t in reviews):
+                parent_policy.reviewed(self.service.runs, revision, store=self.service.store)
+        except (ValueError, OSError, RecursionError):
+            # A failed receipt leaves review due. Never quarantine unrelated workspace work.
+            return
 
     def advance(self):
         if self.pool.closed or self.pool.quarantine:
@@ -771,7 +936,9 @@ class Coordinator:
             return
         try:
             policy = self.policy()
-            route = policy.resolve(task["route"]["review_capability"])
+            route = (policy.resolve("code_review", task["route"].get("size"), task["language"],
+                                    task["override"], task["reason"], task["effort"])
+                     if task.get("parent_revision") else policy.resolve(task["route"]["review_capability"]))
             require(route.get("access") == "read", "Review must use a reader")
         except (ValueError, OSError) as error:
             self.transition(task, "blocked", "review_policy", str(error)[:500])
@@ -822,6 +989,7 @@ class Coordinator:
 
     def replan(self, task, args):
         """Edit a pending node in place. Its dependents, required flag and audit budget survive."""
+        require(not task.get("parent_revision"), "Use recheck for a parent review, or submit a new review")
         status = task["status"]
         repair = status == "changes_requested"
         if status == "completed" and task["route"]["access"] == "read":
@@ -925,30 +1093,44 @@ class Coordinator:
             self.review(task)
         elif op == "confirm":
             require(status == "verified", "Task has not passed verification")
+            if task.get("parent_revision"):
+                require(self.notices.records.get(task["task_id"], {}).get("status") == "retrieved",
+                        "Read the current independent audit with task-result before confirming parent edits")
             note = message(args.get("message"))
             with self.stable_workspace() as parent:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
-                if not self.fresh(task):
+                if (task.get("parent_revision") and self.parent({})["revision"] != task["parent_revision"]
+                        or not self.fresh(task)):
                     self.transition(task, "stale", "inputs_changed")
                 else:
                     self.check_approved(task)
                     task["acceptance_evidence"] = note
                     self.transition(task, "completed")
+                    if task.get("parent_revision"):
+                        self.accept_parent_review(task)
         elif op in ("repair", "recheck"):
-            require(review_available(task) and status in ("changes_requested", "blocked", "stale", "verified", "completed"),
-                    "No review round available")
+            allowed = {"changes_requested", "blocked", "stale", "verified", "completed"}
+            if task.get("parent_revision"):
+                allowed.update(("unknown", "cancelled", "dependency_failed", "failed"))
+                require(all(self.get(key)["status"] == "completed" for key in task["depends_on"]),
+                        "Resolve prerequisites before rechecking the parent review")
+            require(review_available(task) and status in allowed, "No review round available")
             note = message(args.get("message"))
             with self.stable_workspace() as parent:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
-                current = self.review_evidence(task["paths"])
-                if op == "repair":
+                if task.get("parent_revision"):
+                    require(op == "recheck", "Resolve parent edits, then request recheck")
+                    self.parent_audit(task, task["parent_exclusions"])
+                    task["messages"].append(note)
+                elif op == "repair":
+                    current = self.review_evidence(task["paths"])
                     require(status == "changes_requested" and current == task["evidence"],
                             "Recheck changed files before repair")
                     task.update(phase="work", current=task["implementer"], retry=0,
                                 repair_base=current, fallback=task["work_fallback"])
                     task["messages"].append(note)
                 else:
-                    task.update(evidence=current)
+                    task.update(evidence=self.review_evidence(task["paths"]))
                     task["messages"].append(note)
             if op == "repair":
                 self.schedule(task)

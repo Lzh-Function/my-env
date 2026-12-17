@@ -9,6 +9,8 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
 LIMITS = {"max_active_tasks": (3, 1, 16), "max_review_rounds": (2, 1, 5), "max_replans": (3, 0, 8),
           "max_retries": (1, 0, 3), "timeout_seconds": (1800, 1, 86400)}
+ORCHESTRATION = {"enforcement": "balanced", "role_reminder": True, "require_review": True,
+                 "allow_parent_small_edits": True}
 HOST_FILE = Path(__file__).resolve().parents[2] / "common/skills/delegate/routing.json"
 
 
@@ -45,10 +47,17 @@ class Policy:
         require(len(raw) <= 65536, "routing.json exceeds 64 KiB")
         self.digest = hashlib.sha256(raw).hexdigest()
         data = json.loads(raw, object_pairs_hook=unique)
-        keys(data, "version enabled profiles classification rules defaults execution", "policy")
+        keys(data, "version enabled profiles classification rules defaults execution orchestration", "policy")
         require(type(data.get("version")) is int and data["version"] == 1, "Expected version 1")
         self.enabled = data.get("enabled")
         require(type(self.enabled) is bool, "enabled must be boolean")
+        options = data.get("orchestration", {})
+        keys(options, " ".join(ORCHESTRATION), "orchestration")
+        self.orchestration = {**ORCHESTRATION, **options}
+        require(self.orchestration["enforcement"] in ("advisory", "balanced", "strict"),
+                "Expected advisory, balanced or strict for orchestration.enforcement")
+        for option in ORCHESTRATION.keys() - {"enforcement"}:
+            require(type(self.orchestration[option]) is bool, "Expected boolean for orchestration." + option)
         self.limits = {}
         execution = data.get("execution", {})
         keys(execution, " ".join(LIMITS), "execution")
@@ -133,6 +142,11 @@ class Policy:
             require(not missing, "Supply " + ", ".join(missing) + " to evaluate " + rule["id"])
             result = dict(rule=rule["id"], policy_digest=self.digest, capability=capability)
             if "executor" in rule:
+                # Opting out of the small-edit exception should let the general
+                # implementation rule select a delegate. Keep parent-only routes.
+                if (capability in ("implementation", "documentation") and when.get("size") == "small"
+                        and not self.orchestration["allow_parent_small_edits"]):
+                    continue
                 require(override is None and effort is None, "Parent-only rule")
                 return dict(result, executor="parent")
             profile = rule["profile"]
@@ -157,7 +171,8 @@ def main():
     args = parser.parse_args()
     try:
         policy = Policy(args.file)
-        result = {"enabled": policy.enabled, "policy_digest": policy.digest, "models": "unverified"}
+        result = {"enabled": policy.enabled, "policy_digest": policy.digest, "models": "unverified",
+                  "orchestration": policy.orchestration}
         if args.command == "explain":
             require(args.capability, "Supply --capability")
             result.update(policy.resolve(args.capability, args.size, args.language, effort=args.effort))

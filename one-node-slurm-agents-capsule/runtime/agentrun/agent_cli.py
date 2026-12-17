@@ -124,9 +124,19 @@ def failure_kind(text):
                   "refresh token was already used", "refresh token has expired")
     ):
         return "authentication"
-    if any(p in text for p in ("refusal", "refused")):
+    # ECONNREFUSED and "connection refused" say nothing about the model's response.
+    if re.search(r"\b(?:refusal|refused)\b", re.sub(r"\bconnection (?:was )?refused\b", "", text)):
         return "refusal"
     return "provider_failed"
+
+
+def error_text(record):
+    """Keep provider diagnostics without counting CLI telemetry as a model decision."""
+    # Claude Code includes subagent_stats.refused even when all its counters are zero.
+    # Both streaming delegates and JSON reviewers return this result envelope.
+    if record.get("type") == "result":
+        record = {k: v for k, v in record.items() if k != "subagent_stats"}
+    return json.dumps(record)
 
 
 def error_records(path):
@@ -143,7 +153,7 @@ def error_records(path):
                 record.get("type") in ("error", "turn.failed") or record.get("is_error")
                 or record.get("status") == "ERROR"
                 or isinstance(nested, dict) and nested.get("status") == "ERROR"):
-            found.append(json.dumps(record))
+            found.append(error_text(record))
     return found
 
 
@@ -1152,7 +1162,7 @@ class Reviewer(ProviderCLI):
                 self.last_session_id = envelope["session_id"]
             if envelope.get("is_error") or envelope.get("subtype") != "success":
                 raise ProviderError(
-                    failure_kind(raw[-65536:]),
+                    failure_kind(error_text(envelope)[-65536:]),
                     "Claude returned an unsuccessful final response",
                 )
             ident = envelope.get("session_id")
@@ -1531,7 +1541,7 @@ class Delegate(ProviderCLI):
         envelope = finals[-1]
         self._note_session(envelope.get("session_id"))
         if envelope.get("is_error") or envelope.get("subtype") != "success":
-            raise self._failure(turn, "Claude returned an unsuccessful final response", "\n" + json.dumps(envelope))
+            raise self._failure(turn, "Claude returned an unsuccessful final response", "\n" + error_text(envelope))
         metadata = {
             "model": envelope.get("model") or started.get("model")
             or next(iter(envelope.get("modelUsage") or {}), None),

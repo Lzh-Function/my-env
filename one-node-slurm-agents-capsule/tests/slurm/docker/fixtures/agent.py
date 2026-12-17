@@ -259,6 +259,15 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
     raw = sys.stdin.read()
     if AGENT == "agy":  # one stream-json user event carries the prompt
         raw = json.loads(raw.splitlines()[0])["message"]["content"]
+    if raw.startswith("You are an independent code reviewer."):
+        target = json.loads(Path("manifest.json").read_text())
+        assert target["before"]["uncaptured"] == ["direct.txt"]
+        assert Path("source/direct.txt").read_text() == "x" * 4150 + "\n"
+        assert not Path("source/code.py").exists()
+        emit_result(str(uuid.uuid4()), dict(status="done", summary="Checked direct edits", questions=[],
+                                           verdict="approve", findings=[], target_id=target["target_id"],
+                                           checked_paths=["direct.txt"]))
+        raise SystemExit(0)
     if raw.startswith("Propose scoped text edits."):
         files = json.loads(Path("manifest.json").read_text())["hashes"]
         name, = files

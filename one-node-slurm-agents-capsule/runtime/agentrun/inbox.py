@@ -143,6 +143,14 @@ def put(live: Path, kind: str, text: str, **extra) -> dict:
         safe_files.write(box / (ident + ".json"), json.dumps(message, ensure_ascii=False), live, mode=0o644)
     except safe_files.UnsafePath as error:
         raise InboxError(f"{box} is not a folder agentrun made; not writing there ({error})") from None
+    # A result can be read between enqueueing a reminder and delivery to a
+    # hook. Associate the two IDs now, without reporting either as handed off.
+    original = message.get("notice_of")
+    if (kind in BACKGROUND and message.get("result_reminder") is True
+            and isinstance(original, str) and IDENT.fullmatch(original)):
+        with receipt_lock(live, timeout=.04) as locked:
+            if locked:
+                _record(live, {ident: {"notice_of": original}})
     return message
 
 
@@ -495,8 +503,121 @@ def moment(value) -> float:
 
 WAKE_LOCK = ".claude_wake.lock"
 WAKE_REQUEST = ".claude_wake.json"
+WAKE_STATUS = ".claude_listener.json"
 WAKE_GRACE = 30
 RECEIPTS = ".claude_receipts.json"
+PROGRESS = ".notification_progress.json"
+PROGRESS_LIMIT = 128
+
+
+def notification_progress(live: Path) -> dict:
+    """Bounded handoff history, indexed by inbox ID. Keep no message bodies or tool inputs."""
+    try:
+        raw = safe_files.read(live / PROGRESS, live, 65536)
+        marks = json.loads(raw) if len(raw) <= 65536 else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(marks, dict):
+        return {}
+    result = {}
+    for ident, fields in list(marks.items())[-PROGRESS_LIMIT:]:
+        if not IDENT.fullmatch(ident) or not isinstance(fields, dict):
+            continue
+        result[ident] = {k: moment(fields[k]) for k in ("handoff", "activity", "read", "resolved", "retired", "visible")
+                         if moment(fields.get(k))}
+        original = fields.get("notice_of")
+        if isinstance(original, str) and IDENT.fullmatch(original):
+            result[ident]["notice_of"] = original
+    return result
+
+
+def _record(live: Path, updates: dict) -> None:
+    """Called under receipt_lock. Never infer acceptance from delivery or a visible receipt."""
+    if not updates:
+        return
+    marks = notification_progress(live)
+    if all(values.keys() <= marks.get(ident, {}).keys() for ident, values in updates.items()):
+        return  # status/result may be fetched many times; keep the first observation
+    for ident, values in updates.items():
+        fields = marks.pop(ident, {})
+        for field, value in values.items():
+            fields.setdefault(field, value)
+        marks[ident] = fields
+    # A result may be fetched using the first notice or its one reminder. Connect
+    # these exact IDs, never just a process name or a review ID that can be reused.
+    for fields in marks.values():
+        original = marks.get(fields.get("notice_of"))
+        if original:
+            for field in ("read", "resolved", "retired"):
+                if field in fields:
+                    original.setdefault(field, fields[field])
+                elif field in original:
+                    fields[field] = original[field]
+    try:
+        write_json(live / PROGRESS, dict(list(marks.items())[-PROGRESS_LIMIT:]))
+    except OSError:
+        pass  # diagnostic only; the service's task/result record is authoritative
+
+
+def parent_activity(live: Path, event: str) -> None:
+    """A later parent hook ran after handoff. No transcript or UI visibility assumptions."""
+    if event not in ("UserPromptSubmit", "PreInvocation", "PostToolUse", "Stop"):
+        return
+    now = time.time()
+    updates = {ident: {"activity": now} for ident, fields in notification_progress(live).items()
+               if "activity" not in fields and 0 < fields.get("handoff", 0) <= now}
+    if updates:
+        with receipt_lock(live) as locked:
+            if locked:
+                _record(live, updates)
+
+
+def acknowledged(live: Path, ids) -> bool:
+    """A later hook observed the handoff even if a busy CLI has changed its screen."""
+    if not isinstance(ids, list) or not ids:
+        return False
+    progress = notification_progress(live)
+    for ident in ids:
+        fields = progress.get(ident, {}) if isinstance(ident, str) else {}
+        handoff = fields.get("handoff")
+        # A successful result read *before* a pending notice was handed off does
+        # not confirm its arrival, in particular for a burst pasted as one turn.
+        if not handoff or all(fields.get(k, 0) < handoff for k in ("activity", "visible", "read", "resolved")):
+            return False
+    return True
+
+
+def result_read(live: Path, message_id, *, resolved=False, retired=False) -> None:
+    """Report retrieval/confirmation only for the service-provided message ID."""
+    if not isinstance(message_id, str) or not IDENT.fullmatch(message_id):
+        return
+    # A parent can confirm from independent evidence without fetching the report.
+    # Presence of a decision alone must not show a retrieval in send --status.
+    event = "retired" if retired else "resolved" if resolved else "read"
+    update = {event: time.time()}
+    with receipt_lock(live, timeout=.04) as locked:
+        if locked:
+            _record(live, {message_id: update})
+
+
+def process_read(live: Path, record: dict, status: str) -> None:
+    """Reconcile a prior recovery even if the monitor restarted while this job was checked."""
+    name = record.get("name")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+        return
+    primary = record.get("notification_id")
+    started, ended = moment(record.get("started_epoch")), moment(record.get("ended_epoch"))
+    # procwatch reserves IDs even for foreground jobs whose notice was
+    # suppressed by an immediate status check. Don't keep a history of these.
+    message = state(live, primary)
+    if ((not message and record.get("seen") is not True)
+            or (message and message.get("kind") == "process" and message.get("process") == name
+                and message.get("started_epoch") == started and message.get("ended_epoch") == ended)):
+        result_read(live, primary)
+    mark = read_mark(live, ".recovery/process-" + name)
+    generation = ["process", name, status, ended or started, started, record.get("exit_code"), record.get("signal")]
+    if isinstance(mark, dict) and mark.get("generation") == generation and mark.get("id") != primary:
+        result_read(live, mark.get("id"))
 
 
 def receipt_ids(live: Path) -> dict:
@@ -523,7 +644,7 @@ def save_receipts(live: Path, groups: dict) -> bool:
 
 
 @contextmanager
-def receipt_lock(live: Path):
+def receipt_lock(live: Path, timeout=.25):
     """Coordinate concurrent PostToolUse, Stop and terminal deliveries without an unbounded wait."""
     try:
         fd = mark_lock(live, ".receipt.lock", create=True)
@@ -531,7 +652,7 @@ def receipt_lock(live: Path):
         yield False
         return
     try:
-        deadline = time.monotonic() + .25
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -551,13 +672,21 @@ def receipt_lock(live: Path):
 
 
 def track_receipts(live: Path, messages: list[dict]) -> None:
-    ids = [m["id"] for m in messages if m["kind"] in BACKGROUND and IDENT.fullmatch(m.get("id", ""))]
-    if ids:
+    updates = {}
+    for m in messages:
+        if m["kind"] not in BACKGROUND or not IDENT.fullmatch(m.get("id", "")):
+            continue
+        updates[m["id"]] = {"handoff": time.time()}
+        original = m.get("notice_of")
+        if isinstance(original, str) and IDENT.fullmatch(original):
+            updates[m["id"]]["notice_of"] = original
+    if updates:
         with receipt_lock(live) as locked:
             if locked:
                 groups = receipt_ids(live)
-                groups["pending"].extend(ids)
+                groups["pending"].extend(updates)
                 save_receipts(live, groups)
+                _record(live, updates)
 
 
 def check_receipts(live: Path, last: str) -> list[str]:
@@ -573,6 +702,7 @@ def _check_receipts(live, last):
     if not groups["pending"] and not groups["reminded"]:
         return []
     missing = []
+    confirmed = {}
     lines = []
     for ident in groups["pending"] + groups["reminded"]:
         item = state(live, ident)
@@ -581,10 +711,12 @@ def _check_receipts(live, last):
         line = receipt(item)
         if line and line in last:
             groups["seen"].append(ident)
+            confirmed[ident] = {"visible": time.time()}
         elif line and ident in groups["pending"]:
             missing.append(ident)
             lines.append(line)
     groups.update(pending=[], reminded=missing)
+    _record(live, confirmed)
     return lines if save_receipts(live, groups) else []  # do not block repeatedly on a failed write
 
 
@@ -605,9 +737,26 @@ def mark_lock(live, name, create):
     return fd
 
 
-def wake_armed(live: Path) -> bool:
+@contextmanager
+def listener(live: Path, name: str):
+    """A real lifetime lock, independent of PID namespaces and left unlocked on a crash."""
+    fd = None
     try:
-        fd = wake_lock(live)
+        try:
+            fd = mark_lock(live, name, create=True)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False  # remain useful without advising the parent to go idle
+        else:
+            yield True
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def listening(live: Path, name: str) -> bool:
+    try:
+        fd = mark_lock(live, name, create=False)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -617,6 +766,10 @@ def wake_armed(live: Path) -> bool:
     except OSError:
         pass
     return False
+
+
+def wake_armed(live: Path) -> bool:
+    return listening(live, WAKE_LOCK)
 
 
 def wake_requested(live: Path, paths) -> float:
@@ -631,24 +784,26 @@ def wake_requested(live: Path, paths) -> float:
 def waking(live: Path, paths) -> bool:
     """Give Claude first refusal, then let the ordinary guarded terminal relay try."""
     requested = wake_requested(live, paths)
-    if requested:
-        return 0 <= time.time() - requested < WAKE_GRACE
-    if not wake_armed(live):
+    if (requested and not 0 <= time.time() - requested < WAKE_GRACE) or (not requested and not wake_armed(live)):
         return False
+    fresh = False
     for p in paths:
         if not IDENT.fullmatch(p.stem) or (read(p) or {}).get("kind") not in BACKGROUND:
             continue
         try:
-            # Even a stuck lock holder cannot disable the fallback indefinitely.
-            if time.time() - p.lstat().st_ctime < WAKE_GRACE:
-                return True
+            # A stuck listener or a stream of new notices cannot hide older work forever.
+            if not 0 <= time.time() - p.lstat().st_ctime < WAKE_GRACE:
+                return False
+            fresh = True
         except OSError:
             continue
-    return False
+    return fresh
 
 
 RELAY_STATUS = ".terminal_relay_status.json"
 WATCH_STATUS = ".background_watch.json"
+RELAY_LOCK = ".terminal_relay.lock"
+WATCH_LOCK = ".background_watch.lock"
 RELAY_FRESH = 90
 RELAY_REASONS = {
     "ready": "the terminal relay is ready to deliver",
@@ -691,30 +846,88 @@ def watch_status(live: Path) -> dict | None:
     status = "retrying" if mark.get("retrying") else "ok"
     if not 0 <= time.time() - mark["at"] <= RELAY_FRESH:
         status = "stale"
-    return dict(counts, status=status, at=mark["at"])
+    return dict(counts, status=status, at=mark["at"], disabled=mark.get("disabled") is True)
+
+
+def _agent(live: Path):
+    try:
+        run = live.parent
+        data = json.loads(safe_files.read(run / "session.json", run, PROMPT_BYTES))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data.get("agent") if isinstance(data, dict) else None
+
+
+def terminal_available(live: Path) -> bool:
+    """A fresh relay with the run lock can recheck the screen after the current turn.
+    This never authorizes typing. The relay still checks every gate at the moment of delivery."""
+    return (listening(live, RELAY_LOCK)
+            and relay_status(live) in ("ready", "turn_pending", "keyboard_active", "output_active", "claude_wake"))
+
+
+def delivery_health(live: Path, agent: str | None = None) -> tuple[str | None, str]:
+    """Can ongoing work wake a parent without using an extra model call to poll?"""
+    if os.environ.get("AGENTRUN_TERMINAL_RELAY") == "0":
+        return None, "disabled"
+    monitor = watch_status(live)
+    if not monitor:
+        return None, "watch_missing"
+    if monitor["disabled"]:
+        return None, "disabled"
+    if monitor["status"] != "ok":
+        return None, "watch_" + monitor["status"]
+    if not listening(live, WATCH_LOCK):
+        return None, "watch_missing"
+    paths = pending(live)
+    if len(paths) >= PENDING_LIMIT:
+        return None, "queue_full"
+    for path in paths:
+        try:
+            if time.time() - path.lstat().st_ctime > RELAY_FRESH:
+                return None, "overdue"
+        except OSError:
+            continue
+    last = read_mark(live, UNCONFIRMED)
+    if (isinstance(last, dict) and moment(last.get("at")) > stopped_at(live)
+            and not acknowledged(live, last.get("ids"))):
+        return None, "unconfirmed"
+    for fields in notification_progress(live).values():
+        if ("handoff" in fields and time.time() - fields["handoff"] > RELAY_FRESH
+                and not any(k in fields for k in ("activity", "visible", "read", "resolved", "retired"))):
+            return None, "no_activity"
+    agent = agent or _agent(live)
+    if agent not in ("claude", "codex", "antigravity"):
+        return None, "unknown_agent"
+    native = agent == "claude" and wake_armed(live)
+    if native:
+        at = moment(read_mark(live, WAKE_STATUS))
+        if at and 0 <= time.time() - at <= RELAY_FRESH:
+            return "claude_hook", "ready"
+    if terminal_available(live):
+        return "terminal", "ready"
+    if native:
+        return None, "wake_stale"
+    if not listening(live, RELAY_LOCK):
+        return None, "relay_missing"
+    return None, relay_status(live) or "relay_stale"
+
+
+def event_delivery(live: Path, agent: str | None = None) -> str | None:
+    """For Stop hooks. Claude may be starting its async listener in parallel with Stop."""
+    agent = agent or _agent(live)
+    route, reason = delivery_health(live, agent)
+    if agent == "claude" and not route and reason in ("relay_missing", "relay_stale", "wake_stale",
+                                                    "input_pending", "screen_unavailable"):
+        deadline = time.monotonic() + .25
+        while not route and time.monotonic() < deadline:
+            time.sleep(.025)
+            route, _ = delivery_health(live, agent)
+    return route
 
 
 def idle_delivery(live: Path, agent: str) -> str | None:
     """Can a parent safely yield its turn? A Remote Control user may never touch the PTY."""
-    paths = pending(live)
-    if os.environ.get("AGENTRUN_TERMINAL_RELAY") == "0" or len(paths) >= PENDING_LIMIT:
-        return None
-    # A live listener is a poor reason to yield again if it already missed delivery.
-    for path in paths:
-        try:
-            if time.time() - path.lstat().st_ctime > RELAY_FRESH:
-                return None
-        except OSError:
-            continue  # a hook claimed the message during the check
-    unconfirmed_at = read_mark(live, UNCONFIRMED)
-    if isinstance(unconfirmed_at, dict) and moment(unconfirmed_at.get("at")) > stopped_at(live):
-        return None
-    monitor = watch_status(live)
-    if monitor and monitor["status"] != "ok":
-        return None
-    if agent == "claude":
-        return "claude_hook" if wake_armed(live) else None
-    return "terminal" if relay_status(live) in ("ready", "turn_pending") else None
+    return delivery_health(live, agent)[0]
 
 
 def mark_failed(live: Path, error: str) -> None:
@@ -811,12 +1024,31 @@ def choose(found: list[tuple[str, Path]], names: list[str], everything: bool, pr
     return chosen
 
 
-def describe(message: dict, confirmed=()) -> str:
+DELIVERY_REASONS = {
+    "disabled": "自動復帰が無効です",
+    "watch_missing": "カプセルの照合処理を確認できません",
+    "watch_stale": "照合処理の更新が止まっています",
+    "watch_retrying": "照合処理が再試行中です",
+    "queue_full": "受信箱が満杯です",
+    "overdue": "90秒を超えて未配達の通知があります",
+    "unconfirmed": "送信後に端末の入力欄が空になったことを確認できません",
+    "no_activity": "通知を渡してから90秒を超えて親の応答を確認できません",
+    "unknown_agent": "親の CLI を確認できません",
+    "wake_stale": "Claude の待受処理の更新が止まっています",
+    "relay_missing": "利用できる待受処理がありません",
+    "relay_stale": "端末中継の更新が止まっています",
+    "screen_unavailable": "端末の画面を確認できません",
+    "input_pending": "入力欄が空であることを確認できません",
+}
+
+
+def describe(message: dict, confirmed=(), progress=None) -> str:
     """One line for the person's terminal (the file came from a folder the agent can write: checked again)."""
     message = checked(message)
     if message is None:
         return "  ?  （読めない伝言）"
     when = stamp(message["created_at"]) if "created_at" in message else "?"
+    phases = (progress or {}).get(message.get("id"), {})
     if "delivered_at" in message:
         how = {"terminal": "入力欄", "hook-stop": "返答の終わり", "hook-midturn": "作業中",
                "hook-prompt": "プロンプト受信時"}.get(message.get("via"), "?")
@@ -825,11 +1057,21 @@ def describe(message: dict, confirmed=()) -> str:
             state += f"  配達まで {max(0, message['delivered_at'] - message['created_at']):.1f} 秒"
         if message.get("wake_requested_at"):
             state += "  Claude 自動復帰要求あり"
-        if message.get("id") in confirmed:
+        if message.get("id") in confirmed or "visible" in phases:
             state += "  親の返答に通知行あり"
+        elif "activity" in phases:
+            state += "  親の次のフックを確認"
+        elif "handoff" in phases and "read" not in phases and "resolved" not in phases:
+            state += "  親の応答未確認"
     else:
         state = "待機中"
-    if message["kind"] in BACKGROUND and any(k in message for k in ("outcome", "exit_code", "signal")):
+    if "read" in phases:
+        state += "  結果取得済み"
+    if "resolved" in phases:
+        state += "  対応済み"
+    elif "retired" in phases and "read" not in phases:
+        state += "  追跡終了（取得未確認）"
+    if message["kind"] in BACKGROUND:
         return f"  {when}  {receipt(message)}  {state}"
     first = message["text"].splitlines()[0].replace("\t", " ") if message["text"] else ""
     return f"  {when}  {HEADINGS[message['kind']]}  {state}  {first[:60]}"
@@ -871,11 +1113,18 @@ def send_command(argv: list[str]) -> int:
                     status = {"ok": "稼働中", "retrying": "再試行中", "stale": "更新停止"}[monitor["status"]]
                     print(f"  通知の照合 {status}（{stamp(monitor['at'])}）  実行中 {monitor['active']}件  "
                           f"要確認 {monitor['attention']}件  復旧 {monitor['recovered']}件  再通知 {monitor['reminders']}件")
+                if monitor or (run / "live" / WATCH_LOCK).exists():
+                    route, reason = delivery_health(run / "live")
+                    if route:
+                        print("  自動復帰を待受中（" + ("Claude フック" if route == "claude_hook" else "端末中継") + "）")
+                    else:
+                        print("  自動復帰の確認が必要です。" + DELIVERY_REASONS.get(reason, "経路の状態が不明です"))
                 if any("delivered_at" not in m for m in messages):
                     print("  配達待ちの状態: " + (relay_status(run / "live") or "最近の端末記録なし"))
                 confirmed = receipt_ids(run / "live")["seen"]
+                progress = notification_progress(run / "live")
                 for message in messages[-10:]:
-                    print(describe(message, confirmed))
+                    print(describe(message, confirmed, progress))
                 if not messages:
                     print("  （伝言なし）")
             if not chosen:

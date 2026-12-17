@@ -116,7 +116,10 @@ def await_reviews(states, live):
         if "warning" in state:
             result["warning"] = state["warning"]
         if live is not None and result["status"] in ("prepared", "running"):
-            result["next"] = "Still running. Handle any new updates, then use agent-delegate wait-any --timeout 300."
+            import inbox
+            result["next"] = ("Handle other updates, then finish the turn for event delivery."
+                              if inbox.event_delivery(live) else
+                              "Still running. Handle any new updates, then use agent-delegate wait-any --timeout 300.")
         results.append(result)
     return results
 

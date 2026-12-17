@@ -172,6 +172,8 @@ class ProcwatchTest(unittest.TestCase):
         guidance = self.cli("start", "train", "--", "bash", "-c", "exit 3",
                             PROCWATCH_NOTIFY_INBOX=str(inbox), AGENTRUN_ROLE="orchestrator")
         self.assertIn("agent-delegate process train", guidance)
+        self.assertIn("応答を終えて通知", guidance)
+        self.assertIn("不調時のみ", guidance)
         self.assertIn("agent-delegate wait-any --timeout 300", guidance)
         [message] = notices(1)
         self.assertEqual((message["kind"], message["from"], message["process"]), ("process", "procwatch", "train"))
@@ -187,6 +189,7 @@ class ProcwatchTest(unittest.TestCase):
         guidance = self.cli("start", "waited", "--", "sleep", "0.5", PROCWATCH_NOTIFY_INBOX=str(inbox),
                             AGENTRUN_ROLE="worker")
         self.assertIn("procwatch status waited", guidance)
+        self.assertIn("不調時のみ", guidance)
         self.assertIn("agent-delegate wait-any", guidance)
         self.cli("wait", "waited")
         time.sleep(4)

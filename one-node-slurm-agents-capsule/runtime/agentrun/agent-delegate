@@ -392,6 +392,23 @@ def main():
     position.add_argument("--offset", type=int, help="Continue at next_offset with --sha256")
     position.add_argument("--tail", type=int, metavar="CHARS", help="Read the last 1-32768 characters")
     artifact.add_argument("--sha256", help="Require the same file contents as the previous page")
+    parent = sub.add_parser("parent", help="Inspect parent workload, pending edits and independent reviews")
+    parent.add_argument("--reason", help="Record why this request needs direct work. Does not waive review.")
+    parent.add_argument("--exclude", nargs=2, action="append", dest="exclusions", metavar=("PATH", "REASON"),
+                        help="Only for entirely Git-ignored output, explain each artifact without sharing it")
+    plan = sub.add_parser("plan", help="List open plans or inspect and update one parent handoff")
+    plan.add_argument("plan_id", nargs="?", help="Use this same ID for task --plan-id")
+    plan.add_argument("--all", action="store_true", help="Also list completed and abandoned plans")
+    plan.add_argument("--offset", type=int, help="Continue a list or task graph at next_offset")
+    plan.add_argument("--if-revision", type=int, help="Reject an update if the handoff notes changed")
+    plan.add_argument("--goal", help="Record the user goal. Keep secrets and raw logs out of plan fields.")
+    plan.add_argument("--decisions", help="Replace the summary of agreed decisions")
+    plan.add_argument("--acceptance", help="Replace the plan completion criteria")
+    plan.add_argument("--next", dest="next_steps", help="Replace the remaining parent steps")
+    operation = plan.add_mutually_exclusive_group()
+    operation.add_argument("--close", action="store_true", help="Close after required tasks are accepted")
+    operation.add_argument("--abandon", metavar="REASON", help="Archive an unfinished plan without approving tasks")
+    operation.add_argument("--reopen", action="store_true", help="Reopen the plan without scheduling work")
     task = sub.add_parser("task", help="Submit work to the interactive orchestrator")
     for field in ("task", "capability"):
         task.add_argument("--" + field, required=True)
@@ -399,6 +416,10 @@ def main():
         task.add_argument("--" + field)
     task.add_argument("--parallel", action="store_true", default=None, help="Scoped text edits on disjoint files")
     task.add_argument("--optional", action="store_false", dest="required", default=None)
+    task.add_argument("--parent-review", action="store_true", default=None,
+                      help="Independent code_review of substantial parent edits on exact --path files")
+    task.add_argument("--exclude", nargs=2, action="append", dest="exclusions", metavar=("PATH", "REASON"),
+                      help="For --parent-review only, explain excluded artifacts")
     task.add_argument("--path", action="append", dest="paths",
                       help="Exact workspace file or, for a read-only task, a selected subdirectory")
     task.add_argument("--depends-on", action="append")

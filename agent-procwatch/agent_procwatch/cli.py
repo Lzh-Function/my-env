@@ -54,7 +54,7 @@ def interactive_parent() -> bool:
 def next_step(name: str) -> str:
     if interactive_parent():
         check = "agent-delegate process" if os.environ["AGENTRUN_ROLE"] == "orchestrator" else "procwatch status"
-        return f"確認は {check} {name} ／ 待つ場合は agent-delegate wait-any --timeout 300 を単独で前面実行"
+        return f"確認は {check} {name} ／ 独立作業がなければ応答を終えて通知を待ちます。通知経路の不調時のみ agent-delegate wait-any --timeout 300 を単独で前面実行"
     return f"確認は procwatch status {name} ／ 待つ場合は procwatch wait {name} --timeout 540"
 
 
@@ -350,7 +350,7 @@ def wait(names: list[str], timeout: float | None) -> int:
                 out(describe(record, state))
                 if finished(state):
                     mark_seen(record, state)
-            again = ("ほかの結果も一緒に待つには agent-delegate wait-any --timeout 300 を単独で前面実行してください。"
+            again = ("応答を終えて通知を待てます。通知経路の不調時のみ agent-delegate wait-any --timeout 300 を単独で前面実行してください。"
                      if interactive_parent() else "続けて待つなら、同じ wait をもう一度実行してください。")
             out(f"待ち時間（{timeout:g} 秒）が過ぎました。まだ実行中のものがあります。" + again)
             return TIMEOUT_EXIT

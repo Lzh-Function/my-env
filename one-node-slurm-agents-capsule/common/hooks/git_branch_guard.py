@@ -7,6 +7,9 @@ import json
 import re
 import sys
 
+sys.dont_write_bytecode = True
+from shell_words import guard_command
+
 
 def block(reason: str) -> int:
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
@@ -14,13 +17,7 @@ def block(reason: str) -> int:
 
 
 def check(raw: str) -> int:
-    try:
-        payload = json.loads(raw)
-        cmd = payload.get("tool_input", {}).get("command", "")
-    except json.JSONDecodeError:
-        cmd = raw
-
-    cmd = cmd.strip()
+    cmd = guard_command(raw, unwrap_shell=True, default="").strip()
     if not cmd:
         return 0
 

@@ -159,14 +159,21 @@ class Configured(Team):
 
 class Tasks(Configured):
     def test_stale_or_blocked_relays_do_not_recommend_ending_the_turn(self):
+        import background_watch
         import inbox
         for primary in ("codex", "antigravity"):
-            with patch.dict(self.s.config, worker_agent=primary), patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"):
+            with patch.dict(self.s.config, worker_agent=primary), patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"), \
+                    inbox.listener(self.s.live, inbox.WATCH_LOCK), inbox.listener(self.s.live, inbox.RELAY_LOCK):
+                background_watch.Watch(self.s.live).check()
                 for age, reason in ((0, "turn_pending"), (0, "ready"), (91, "ready"), (1, "screen_unavailable"),
                                     (1, "input_pending"), (1, "disabled"), (0, "invalid")):
                     inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"at": time.time() - age, "reason": reason})
                     self.assertEqual(self.s.coordinator.wait_action(),
                                      "await_notice" if not age and reason != "invalid" else "task_wait")
+            inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"at": time.time(), "reason": "ready"})
+            with patch.dict(self.s.config, worker_agent=primary):
+                self.assertIsNone(self.s.call("policy", {})["idle_delivery"])
+                self.assertEqual(self.s.coordinator.wait_action(), "task_wait")
 
     def test_session_log_hook_while_children_hold_workspace(self):
         from shared_lease import child_lease
@@ -213,13 +220,17 @@ class Tasks(Configured):
         import fcntl
         from concurrent.futures import ThreadPoolExecutor
 
+        import background_watch
         import inbox
         inbox.write_json(self.s.live / inbox.RELAY_STATUS, {"reason": "turn_pending", "at": time.time()})
-        with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"):
+        with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"), inbox.listener(self.s.live, inbox.WATCH_LOCK):
+            background_watch.Watch(self.s.live).check()
             self.assertEqual(self.s.coordinator.wait_action(), "task_wait")  # no native Claude listener
             self.assertIsNone(self.s.call("policy", {})["idle_delivery"])
             with os.fdopen(inbox.wake_lock(self.s.live, create=True), "wb") as listener:
                 fcntl.flock(listener, fcntl.LOCK_EX)
+                self.assertIsNone(self.s.call("policy", {})["idle_delivery"])  # no heartbeat
+                inbox.write_json(self.s.live / inbox.WAKE_STATUS, time.time())
                 self.assertEqual(self.s.call("policy", {})["idle_delivery"], "claude_hook")
                 first = self.submit("writer", capability="documentation", language="ja", task="mode=write-hang")
                 self.assertEqual(first["next_action"], "await_notice")
@@ -1004,6 +1015,8 @@ class Matrix(Configured):
         self.assertTrue(self.s.call("policy", {})["hooks_ready"])
 
     def test_three_parents_three_implementers(self):
+        import inbox
+        (self.runs / "prompt.txt").write_text(inbox.INTERACTIVE_PROMPT)
         for parent in MODELS:
             self.s.close()
             (self.runs / "session.json").write_text(json.dumps(dict(agent=parent, run_id="r1")))

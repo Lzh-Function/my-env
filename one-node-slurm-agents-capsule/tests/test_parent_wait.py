@@ -376,7 +376,8 @@ print(client['call']('wait_any', {})['next_action'])
             self.assertFalse(self.watch.posted)
 
     def test_stale_monitor_or_unconfirmed_terminal_disables_yield_advice(self):
-        with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"):
+        with patch.dict(os.environ, AGENTRUN_TERMINAL_RELAY="1"), \
+                inbox.listener(self.live, inbox.WATCH_LOCK), inbox.listener(self.live, inbox.RELAY_LOCK):
             self.watch.check()
             inbox.write_json(self.live / inbox.RELAY_STATUS, {"at": time.time(), "reason": "ready"})
             self.assertEqual(inbox.idle_delivery(self.live, "codex"), "terminal")

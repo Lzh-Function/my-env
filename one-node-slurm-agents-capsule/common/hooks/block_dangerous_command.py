@@ -229,11 +229,17 @@ def main() -> int:
                     from agent_procwatch.shellscan import backgrounding
                     if backgrounding(cmd):
                         return block("Use procwatch start NAME -- COMMAND for background work, "
-                                     "and agent-delegate wait-any --timeout 300 for notifications.")
+                                     "then finish the turn for notifications. Only if the listener is unavailable, "
+                                     "use agent-delegate wait-any --timeout 300.")
             sys.path.insert(0, "/opt/agentrun")
             from shared_lease import WAIT_HINT, parent_hook
             if payload.get("tool_name") == "Bash" and unbounded_wait(cmd, checked, argvs):
                 return block("An unbounded sleep loop would keep the parent workspace busy. " + WAIT_HINT)
+            if not payload.get("agent_id"):
+                import parent_policy
+                denial = parent_policy.before(Path(os.environ.get("AGENTRUN_DIR", "/runs")), payload)
+                if denial:
+                    return block(denial)
             parent_hook(payload, True)
         except Exception as error:
             return block("Shared workspace unavailable: " + str(error))

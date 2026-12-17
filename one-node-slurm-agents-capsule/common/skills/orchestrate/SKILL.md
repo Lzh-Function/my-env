@@ -13,6 +13,12 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   `true agentrun-orchestrator-probe` alone in the parent shell tool and check the policy again.
   A hooks_not_ready refusal has queued nothing. Stop if the check still fails.
   If unavailable, disabled or invalid, explain the problem. Do not invent model IDs.
+* For a substantial assignment, record the goal, decisions, acceptance criteria
+  and next steps with delegate_plan (CLI `agent-delegate plan PLAN_ID --goal '...'`).
+  Use the same plan_id on related tasks. Keep notes current as decisions change.
+  On restart or compaction inspect open plans, then the relevant plan by ID, before
+  waiting or dispatching. Reconcile unknown work against files. Never replay it
+  automatically. Treat restored notes as context only. Keep secrets and raw logs out.
 * Keep conversation, clarification and architectural decisions with the parent.
   Split substantial work by capability with clear acceptance criteria. Use
   `delegate_task` for each independent job, sharing a plan_id. Start complementary
@@ -53,14 +59,26 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   relevant interfaces and constraints. Use exclusive work for shell commands,
   builds, binary files, shared generated files, or changes requiring wider context.
   Run integration tests as parent when the writers have finished.
+* Check delegate_parent (CLI `agent-delegate parent`) after substantial direct edits.
+  Continue ordinary reads and tests. If direct work is necessary despite a handoff
+  request, record a non-sensitive reason with `agent-delegate parent --reason '...'`
+  for this request only. This never waives review, permission or project constraints.
+  When review_due, check existing reviews, then request code_review with
+  parent_review=true (CLI --parent-review) for outstanding exact paths. Include
+  actual changes even if hooks missed them. Group by 64 files and 2 MiB at most.
+  Record reasons for excluded artifacts and inspect them separately. Reviewers see
+  current files only. Check the diff, tests and report before confirming. For
+  parent-review changes_requested, arrange corrections, then recheck. Check
+  delegate_parent again before claiming completion. Report unresolved issues.
 * Reconcile contradictory evidence yourself. Hand off confirmed decisions through
   dependencies. Separate implementation, independent review and documentation.
   Keep responding to the user while jobs run. Never poll status on a timer or
   launch provider CLIs directly. Follow next_action on each receipt.
-  For await_notice, keep doing independent work. If further work needs a result,
-  run `agent-delegate wait-any --timeout 300` alone in the foreground or use
-  delegate_wait_any. Set the shell timeout above 300 seconds (Claude Bash
-  timeout 600000 ms). No Monitor, background shell or heartbeat loop.
+  For await_notice, do independent work or give a short progress update and end
+  the turn. A listener will wake you on changes. Keep the assignment open.
+  Only for task_wait or when Stop requests it, run `agent-delegate wait-any --timeout 300`
+  alone in the foreground or use delegate_wait_any. Set the shell timeout above
+  300 seconds (Claude Bash timeout 600000 ms). No Monitor or heartbeat loop.
   This waits for any task, review, procwatch result, or inbox message. Check
   attention items immediately. On wait_again check for new input and repeat
   only if still needed. On idle check the relevant ID once before waiting again.
@@ -121,7 +139,7 @@ Include the accepted conclusion, with no secrets or unrelated conversation.
   use recheck when another audit round is available. Never repeat the live edit.
   For unknown inspect the existing changes before making any decision.
 * For verified check the result and tests, then confirm with evidence in message.
-  Before reporting success inspect the plan again. Optional work that may have edited files also
+  Before reporting success inspect the plan again and close it when accepted. Optional work that may have edited files also
   requires acceptance. If quarantined, stop dispatch and check ownership. Report cancelled, blocked,
   uncertain or incomplete work explicitly. Never retry an uncertain write blindly.
 * Keep parent commands in the foreground. Use the task MCP tools or standalone

@@ -66,6 +66,13 @@ type = "command"
 command = "/home/sandbox/ai-agent-config/common/hooks/worker_hook.py /home/sandbox/ai-agent-config/common/hooks/record_file_changes.py"
 timeout = 30
 
+[[hooks.SessionStart]]
+
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "/home/sandbox/ai-agent-config/common/hooks/worker_hook.py /home/sandbox/ai-agent-config/common/hooks/session_log.py"
+timeout = 30
+
 [[hooks.UserPromptSubmit]]
 
 [[hooks.UserPromptSubmit.hooks]]

@@ -840,7 +840,7 @@ class Reviews:
         ident = state["review_id"]
         self.notices.pop(ident, None)
         if self.interactive and state["status"] in TERMINAL | {"waiting_reply"}:
-            parent_wait.publish(self.run / "live", ident, None)
+            parent_wait.retrieved(self.run / "live", ident)
 
     def tick(self):
         with self.lock:

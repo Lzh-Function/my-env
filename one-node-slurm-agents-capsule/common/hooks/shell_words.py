@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """The simple commands a shell command line runs, for the guard hooks to look at.
 
-Not a hook itself (each hooks.manifest.json lists it under "ignored"): block_dangerous_command.py,
-check_pip_forbidden.py and check_sbatch_forbidden.py import it from their own folder.
+The guards import it from their own folder. Each hooks.manifest.json lists it under "ignored".
 
 commands(text) splits the line at newlines, ; & | ( ) and backquotes, follows $( ), `...`,
 <( ), `bash -c '...'` and `eval`, removes quotes and backslashes the way the shell does, and
@@ -573,16 +572,19 @@ def unclosed(text: str) -> bool:
 COMMAND_START = r"(?:^|[;&|(`])\s*(?:\S*/)?"
 
 
-def guard_command(raw: str):
+def guard_command(raw: str, *, unwrap_shell=False, default=None):
     """The command a guard checks, from the hook's stdin: tool_input.command of the payload (a list
-    of words is joined with spaces), or the raw text when it is not JSON. A payload that is not an
-    object fails here, as it always has."""
+    of words is joined with spaces), or the raw text when it is not JSON. Guards that match
+    a script directly can request the body of an exact shell -c or -lc argv."""
     try:
         payload = json.loads(raw)
-        command = payload.get("tool_input", {}).get("command", raw)
+        command = payload.get("tool_input", {}).get("command", raw if default is None else default)
     except json.JSONDecodeError:
         command = raw
     if isinstance(command, list):
+        if (unwrap_shell and len(command) == 3 and command[0] in ("sh", "bash", "/bin/sh", "/bin/bash", "/usr/bin/bash")
+                and command[1] in ("-c", "-lc") and isinstance(command[2], str)):
+            return command[2]
         command = " ".join(map(str, command))
     return command
 

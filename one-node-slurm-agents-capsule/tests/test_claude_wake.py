@@ -118,6 +118,38 @@ class ClaudeWakeTests(unittest.TestCase):
         self.assertIn("cell64 exit 1", result)
         self.assertFalse(inbox.pending(self.live))
 
+    def test_one_native_retry_for_an_unclaimed_wake_without_a_terminal(self):
+        item = inbox.put(self.live, "process", "never submitted", process="old", exit_code=0)
+        mark = {"at": time.time() - 35, "ids": [item["id"]]}
+        inbox.write_json(self.live / inbox.WAKE_REQUEST, mark)
+        second = self.listener("Stop")
+        self.assertEqual(second.wait(timeout=10), 2)
+        retry = inbox.read_mark(self.live, inbox.WAKE_REQUEST)
+        self.assertTrue(retry["retry"])
+        inbox.write_json(self.live / inbox.WAKE_REQUEST, dict(retry, at=time.time() - 35))
+        third = self.listener("Stop")
+        time.sleep(.6)
+        self.assertIsNone(third.poll())
+        fresh = inbox.put(self.live, "process", "new", process="other", exit_code=8)
+        self.assertEqual(third.wait(timeout=10), 2)
+        self.assertIn(fresh["id"], inbox.read_mark(self.live, inbox.WAKE_REQUEST)["ids"])
+        self.assertFalse(inbox.delivered(self.live))
+
+    def test_relay_takes_priority_over_native_retry_and_old_work_cannot_be_hidden(self):
+        item = inbox.put(self.live, "process", "never submitted", process="old", exit_code=0)
+        mark = {"at": time.time() - 35, "ids": [item["id"]]}
+        inbox.write_json(self.live / inbox.WAKE_REQUEST, mark)
+        inbox.write_json(self.live / inbox.RELAY_STATUS, {"at": time.time(), "reason": "ready"})
+        with inbox.listener(self.live, inbox.RELAY_LOCK):
+            listener = self.listener("Stop")
+            time.sleep(.6)
+            self.assertIsNone(listener.poll())
+            self.assertFalse(inbox.waking(self.live, inbox.pending(self.live)))
+            self.assertEqual(len(inbox.take(self.live, "terminal")), 1)
+            fresh = inbox.put(self.live, "process", "new", process="other", signal=7)
+            self.assertEqual(listener.wait(timeout=10), 2)
+            self.assertEqual(inbox.read_mark(self.live, inbox.WAKE_REQUEST)["ids"], [fresh["id"]])
+
     def test_ordinary_prompt_and_post_tool_can_deliver_before_idle(self):
         for event, script, via in (("UserPromptSubmit", "session_log.py", "hook-prompt"),
                                    ("PostToolUse", "update_run_status.py", "hook-midturn"),

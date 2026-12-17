@@ -46,7 +46,7 @@ def review_start(
     model_source: Annotated[str | None, Field(
         description="'user' only when the user explicitly named the model/effort; otherwise 'agent'.")] = None,
 ) -> dict:
-    """Start reviews with other providers (codex, claude, antigravity). reviewers selects one or more; multiple targets return reviews[]. Call review_models first and choose models/efforts unless the user specified them or the response shows a configured value. brief is a FILE PATH; include names evidence paths, exclude names repository glob patterns. Answer each review independently. Interactive parents can use delegate_wait_any for questions and results."""
+    """Start reviews with other providers (codex, claude, antigravity). reviewers selects one or more; multiple targets return reviews[]. Call review_models first and choose models/efforts unless the user specified them or the response shows a configured value. brief is a FILE PATH; include names evidence paths, exclude names repository glob patterns. Answer each review independently. Interactive parents can yield for notifications. Use delegate_wait_any only if delivery is degraded."""
     params = {
         "request_id": request_id,
         "brief": brief,

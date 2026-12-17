@@ -72,7 +72,8 @@ class Notices:
         try:
             notice = inbox.put(self.service.live, "delegate", text, delegation=key, phase=phase,
                                capability=task["current"]["capability"], outcome=status,
-                               review_round=task["round"], result_reminder=reminder)
+                               review_round=task["round"], result_reminder=reminder,
+                               notice_of=self.current(key) if reminder else None)
         except (inbox.InboxError, OSError):
             # Preserve any original ID while a reminder cannot fit. Retry when space is available.
             if not reminder:
@@ -85,12 +86,20 @@ class Notices:
         else:
             self.waiting.add(key)
 
+    def current(self, key):
+        mark = self.records.get(key, {})
+        if mark.get("run_id") == self.service.run_id:
+            return mark.get("message_id")
+        return None
+
     def retrieved(self, task):
         key = task["task_id"]
         mark = self.records.get(key, {})
         if "notice_seq" in task and mark.get("status") != "retrieved":
             self.waiting.discard(key)
-            self.record(task, "retrieved", mark.get("message_id"))
+            ident = self.current(key)
+            inbox.result_read(self.service.live, ident)
+            self.record(task, "retrieved", ident)
 
     def check(self, tasks):
         """Local housekeeping only. Never call a provider, start a task or confirm a result."""

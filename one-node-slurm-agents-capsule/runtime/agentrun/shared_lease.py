@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import time
 from pathlib import Path
 
@@ -18,11 +19,12 @@ HOOK_SETUP = (f"Run `{PROBE}` alone in the parent shell tool, then check delegat
               "If hooks_ready is still false, check PreToolUse and PostToolUse before retrying.")
 READS = {"Read", "Grep", "Glob", "read_file", "view_file", "view_file_outline", "view_code_item",
          "view_content_chunk", "list_dir", "find_by_name", "grep_search"}
-WAIT_HINT = ("Use agent-delegate wait-any --timeout 300 as one foreground command. "
-             "It waits for any delegation, review or procwatch change without locking the workspace. "
+WAIT_HINT = ("Finish the turn for event delivery when idle. If unavailable, use "
+             "agent-delegate wait-any --timeout 300 as one foreground command without a lease. "
              "Do not start a heartbeat loop.")
-CONTROL = re.compile(r"""agent-delegate (?:policy|list|search|process|wait-any|read(?:-artifact)?|session-log|task(?:-status|-wait|-result|-control)?)"""
+CONTROL = re.compile(r"""agent-delegate (?:policy|plan|parent|list|search|process|wait-any|read(?:-artifact)?|session-log|task(?:-status|-wait|-result|-control)?)"""
                      r"""(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'|"[^"\n$`\\]*"))*""")
+PATCH_WRAPPER = re.compile(r"(?:^|&&)\s*(?:apply_patch|applypatch)\s*<<")
 
 
 class WorkspaceBusy(ValueError):
@@ -109,8 +111,97 @@ def turn_key(payload):
     return None
 
 
+def shell_command(args):
+    """Only unwrap a complete shell argv. Arbitrary argv never becomes a trusted control via its last argument."""
+    command = args.get("command")
+    if isinstance(command, str):
+        return command.strip()
+    if isinstance(command, list) and command and all(isinstance(word, str) for word in command):
+        if (len(command) == 3 and command[0] in ("sh", "bash", "/bin/sh", "/bin/bash", "/usr/bin/bash")
+                and command[1] in ("-c", "-lc")):
+            return command[2].strip()
+        return shlex.join(command)
+    return ""
+
+
+def patch_directory(command):
+    """Recognize Codex's apply_patch heredoc, optionally preceded by a cd."""
+    match = PATCH_WRAPPER.search(command)
+    if match:
+        if not match.start():
+            return ""
+        with contextlib.suppress(ValueError):
+            prefix = shlex.split(command[:match.start()])
+            if len(prefix) == 2 and prefix[0] == "cd":
+                return prefix[1]
+    return None
+
+
+def _call_key(ident):
+    if isinstance(ident, str) and ident:
+        return hashlib.sha256(ident.encode()).hexdigest()
+    return None
+
+
+def _patch_rejected(payload, call):
+    """Codex issues no PostToolUse for invalid patches. Only accept a matching terminal result.
+
+    Check a bounded tail only after a missing Post, never infer release by elapsed time.
+    Keep all transcript content out of state, diagnostics and hook output.
+    """
+    from history_export import open_transcript
+
+    try:
+        path = Path(payload.get("transcript_path") or "")
+        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+        if not path.name.endswith(f"-{payload['session_id']}.jsonl"):
+            return False
+        with open_transcript(path, root) as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_nlink != 1:
+                return False
+            start = max(0, info.st_size - 65536)
+            data = os.pread(stream.fileno(), 65536, start)
+            if start:
+                data = data.partition(b"\n")[2]
+        for line in reversed(data.splitlines()):
+            if b'"call_id"' not in line:
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict):
+                continue
+            result = item.get("payload")
+            if (item.get("type") != "response_item" or not isinstance(result, dict)
+                    or _call_key(result.get("call_id")) != call):
+                continue
+            meta = result.get("internal_chat_message_metadata_passthrough")
+            return (result.get("type") in ("function_call_output", "custom_tool_call_output")
+                    and isinstance(meta, dict) and meta.get("turn_id") == payload["turn_id"]
+                    and isinstance(result.get("output"), str)
+                    and result["output"].startswith(("apply_patch verification failed:", "patch rejected:")))
+    except (OSError, TypeError, ValueError, RecursionError):
+        pass
+    return False
+
+
+def recover_rejected_patch(payload, run):
+    """On the next tool, including a delegate control, release a provably rejected Codex patch."""
+    turn = turn_key(payload)
+    if not turn or not payload.get("session_id") or not payload.get("transcript_path") or payload.get("agent_id"):
+        return
+    with contextlib.suppress(OSError, ValueError, RecursionError):
+        previous = parent_state(run)
+        call = previous.get("patch_call")
+        if (call and previous.get("active_session") == session_key(payload)
+                and previous.get("active_turn") == turn and _patch_rejected(payload, call)):
+            with gate(run, True, wait=.2) as state:
+                if previous == state:
+                    clear_active(state)
+                    safe_files.write(run / "orchestration/parent.json", json.dumps(state), run)
+
+
 def clear_active(state):
-    for key in ("active", "active_session", "active_turn"):
+    for key in ("active", "active_session", "active_turn", "patch_call", "patch_wrapper"):
         state.pop(key, None)
 
 
@@ -140,7 +231,9 @@ def parent_hook(payload, before, run=None):
     run = run or Path(os.environ.get("AGENTRUN_DIR", "/runs"))
     name = payload.get("tool_name")
     args = payload.get("tool_input") or {}
-    command = args.get("command", "").strip()
+    command = shell_command(args)
+    if before:
+        recover_rejected_patch(payload, run)
     # Claude also matches shell monitors against Bash, but never emits their
     # corresponding Bash PostToolUse. Match Monitor explicitly in PreToolUse.
     if name == "Monitor":
@@ -148,16 +241,17 @@ def parent_hook(payload, before, run=None):
             return  # WebSocket or a bounded run-local wait
         raise ValueError("Monitor shell commands cannot hold a workspace lease. " + WAIT_HINT)
     # Only plain control invocations, never pipelines, redirects, expansions or multiple commands.
-    if name == "Bash" and CONTROL.fullmatch(command):
-        # Let the first policy query prove the shell hook pair too. Subsequent control calls
-        # must stay available while delegated work holds the workspace.
-        if command != "agent-delegate policy" or hooks_ready(run):
-            return
+    # Let the first policy query prove the shell hook pair too. Subsequent
+    # control calls must stay available while delegated work holds the workspace.
+    if name == "Bash" and CONTROL.fullmatch(command) and (command != "agent-delegate policy" or hooks_ready(run)):
+        return
     if name == "Bash" and args.get("run_in_background"):
         raise ValueError("Parent background work cannot hold a workspace lease. " + WAIT_HINT)
     token = hashlib.sha256(json.dumps([name, args, payload.get("tool_use_id")],
                                       sort_keys=True).encode()).hexdigest()
     session = session_key(payload)
+    turn = turn_key(payload)
+    call = _call_key(payload.get("tool_use_id")) if turn and payload.get("session_id") else None
     root = run / "orchestration"
     if name in READS:
         # Scoped editors hold a shared lock on this second file throughout
@@ -186,12 +280,26 @@ def parent_hook(payload, before, run=None):
             if any(root.glob("reader-*")):
                 raise WorkspaceBusy("Workspace busy. Wait for the parent read to complete.")
             if state.get("active"):
-                raise ValueError("Previous parent command has no matching PostToolUse. "
-                                 "Finish the current foreground call or end this turn for cleanup. " + WAIT_HINT)
+                # Codex redirects Bash apply_patch heredocs internally. Only the
+                # nested tool gets a Post, with a different tool_use_id. Transfer
+                # this exact parent call atomically, never grant a second lease.
+                outer = state.get("patch_call")
+                linked = (outer and call and state.get("active_session") == session
+                          and state.get("active_turn") == turn)
+                if (linked and name == "apply_patch" and state.get("patch_wrapper")
+                        and _call_key(payload.get("parent_tool_use_id")) == outer):
+                    state.pop("patch_wrapper")
+                else:
+                    raise ValueError("Previous parent command has no matching PostToolUse. "
+                                     "Finish the current foreground call or end this turn for cleanup. " + WAIT_HINT)
+            elif call and name == "apply_patch":
+                state["patch_call"] = call
+            elif call and name == "Bash" and patch_directory(command) is not None:
+                state.update(patch_call=call, patch_wrapper=True)
             state["active"] = token
             state["active_session"] = session
-            if turn_key(payload):
-                state["active_turn"] = turn_key(payload)
+            if turn:
+                state["active_turn"] = turn
         elif (state.get("active") == token and state.get("active_session", session) == session
               and (not state.get("active_turn") or state["active_turn"] == turn_key(payload))):
             clear_active(state)

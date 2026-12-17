@@ -176,7 +176,15 @@ def main() -> int:
     if os.environ.get("AGENTRUN_ROLE") == "orchestrator":
         sys.path.insert(0, "/opt/agentrun")
         from shared_lease import parent_hook
-        context = parent_hook(json.load(sys.stdin), False)
+        payload = json.load(sys.stdin)
+        context = parent_hook(payload, False)
+        if not payload.get("agent_id"):
+            import parent_policy
+            import inbox
+            hint = parent_policy.after(RUN, payload)
+            if payload.get("hook_event_name") == "PostToolUse":
+                inbox.parent_activity(RUN / "live", "PostToolUse")
+            context = "\n".join(part for part in (context, hint) if part)
         if context:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                                       "additionalContext": context}}, ensure_ascii=False))
