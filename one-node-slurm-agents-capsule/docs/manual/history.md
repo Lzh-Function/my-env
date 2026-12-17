@@ -67,6 +67,7 @@ Slurm のジョブを閉じる段階では、15 秒ごとに経過時間を表�
 | `~/.agentrun/history/runs/<archive_id>/conversation.md` | 閲覧用の Markdown |
 | `~/.agentrun/history/runs/<archive_id>/metadata.json` | 実行情報と元の会話履歴の情報。セッションログの行（`session_log`）も入ります |
 | `~/.agentrun/history/runs/<archive_id>/session_log.md` | その run のセッションログ（`live/session_log.md`）の写し。ログがなければ作りません |
+| `~/.agentrun/history/sessions/<会話の保存用 ID>/reports/` | 委任・監査の長文報告。内容ごとの JSON と、元の報告に対応するハッシュとサイズの記録。同じ会話を再開しても同一の全文は 1 個です |
 | `~/.agentrun/history/index.sqlite3` | 全プロジェクト共通の会話データベース |
 | `~/.agentrun/history/jobs/<archive_id>.json` | バッチのジョブ ID、投入元、回収状態 |
 | `~/.agentrun/history/jobs/<archive_id>.log` | バッチ履歴の回収ログ |
@@ -113,23 +114,40 @@ run のフォルダの中のシンボリックリンク（`live/session_log.md`�
 ```text
 2026-11-20 11:00  claude  assist  [orchestrator]  paper  図の凡例の修正
     最終更新: 2026-11-20 11:01
-    委任 1 件 / レビュー 2 件 / 差し戻し 1 件 / 完了 1 件
+    委任 1 件 / レビュー 2 件 / 差し戻し 1 件 / 完了 1 件 / 修正 1 件
+    計画 1 件（進行中 0 件） / 通知 1 件（配信待ち 0 件）
+    直近の計画: figure-2 (closed) 図2の凡例を読みやすくする
 ```
 
-委任はタスク ID ごとに数えます。修正や再計画は同じタスクの中に残り、レビューは試行ごと、差し戻しは `request_changes` の判定ごとに数えます。レビューを通過しても、親が確認する前の `verified` は完了に含めません。再開した会話は最新の保存内容を使い、`/clear` で分けた会話にはタスクの開始時刻で振り分けます。
+委任はタスク ID ごと、レビューは試行ごとに数えます。監査担当が `approve` と返しても、未確認のファイルや未解決の指摘があれば差し戻しです。理由が複数あっても 1 回と数え、修正や再監査を同じタスクに残します。`verified` は親の確認待ちで、親が受理した `completed` だけが完了です。
+
+| 追いたいこと | 保存内容 |
+| --- | --- |
+| 何を目指し、何が残ったか | `orchestration_plans` に計画の各版、目標、決定事項、完了条件、次の作業、進行中・完了・中止の区別と中止理由。計画だけで委任がまだ 0 件の会話も対象です |
+| 誰がどう判断したか | `orchestration` に依存先、対象、担当 CLI、モデル、effort、各試行の run と時刻、監査の申告と実際の判定、範囲の違い、修正・再監査・受理の経緯。所要時間やトークン数は記録がある場合のみ。変更ファイルは対象範囲の前後のハッシュを比較した結果で、成果物は担当者の申告です |
+| 親が直接変更した作業は監査されたか | `orchestration_parent` に親が記録した直接作業の理由、フックが検出した編集、監査待ちと解除、生成物を除外した理由。編集の識別子で親の作業に対する監査と照合できます。監査待ちの解除には、生成物だけを除外した場合も含みます |
+| 完了通知の後に親が動いたか | `orchestration_notifications` に委任、相互監査、procwatch の通知。配信待ち・配信済み・配信未確認、経路、復帰要求、復旧、再通知、親の返信に通知行があったか、結果取得・対応の記録を区別します。Remote Control で人が見たかどうかまでは判定できません |
+
+これらは `metadata.json` と `conversation.md` の独立した節に入ります。通知は各 run のキューと直近 512 件までの配信ファイルが対象です。通知の本文やログはこの集計に転記しません。Claude Code の自動通知や端末経由の通知は、親への最初の依頼に数えず、ノートでは自動挿入として折りたたみます。
 
 ```sh
-agentrun history search request_changes       # 変更要求のあった会話
+agentrun history search review_coverage       # 監査範囲の不一致
+agentrun history search cell64 process        # プロセス名で通知を検索
 agentrun history search code_review high      # コードレビューと high の両方を含む会話
 agentrun history search plot_results.py --agent claude
+agentrun history report 20261120_110000_assist_claude t-0123456789abcdef0123 2
 agentrun history export-md ~/vault/agent-history --live
 ```
 
-`--agent` は親で絞ります。委任先を探すときはモデル名やプロバイダ名を検索語にします。`conversation.md` の各 `## Orchestration: ID` と `metadata.json` の `orchestration` には、計画・依存先・対象ファイル、再計画の回数、各試行の担当と結果、レビューの指摘、親の確認内容が入ります。所要時間やトークン数は記録がある場合だけ表示します。ファイル変更は対象範囲で前後のハッシュが違ったものです。成果物は担当者からの申告です。
+`--agent` は親で絞ります。委任先はモデル名やプロバイダ名で検索できます。`history report 会話ID タスクID 試行番号` は作業と監査を合わせて 1 から数え、指定した試行の報告を JSON で表示します。会話 ID には一覧の `ID`（`/clear` 後の `~2` なども含む）、特定の保存時点を指定するときは `archive_id` を使います。wizard の「その他の機能」→「会話履歴」→「Orchestrator の委任・監査の報告を読む」でも最近の会話から選べます。
 
-Obsidian の [ノート例](../history-examples/obsidian/2026-11-20%201100%20図の凡例の修正.md) では `## Orchestration` の下に件数を表示し、タスクごとの詳細を折りたたみます。従来の `delegate` マーカーを使うため、既存の会話抽出コマンドで詳細を除けます。
+Obsidian の [ノート例](../history-examples/obsidian/2026-11-20%201100%20図の凡例の修正.md) では `role: "orchestrator"` と、計画を保存していれば `plan_count` が付きます。会話の見出しで親エージェントと各 CLI のサブエージェントを区別します。`## Orchestration` の下に件数を表示し、詳細は `delegate` マーカー内に折りたたみます。報告の要約は 2,000 文字、指摘・質問・成果物は各 50 件、確認パスは 256 件、各項目は 512 文字までを表示します。長文の末尾も `history search` で検索でき、抜粋に入らない語が一致すると全文を開くコマンドを表示します。ノートにも同じコマンドが付きます。
 
-保存元はセッションで共有する `reviewers/orchestration/tasks.json` です。更新前の会話も、元の run とセッションが残っていれば、最後の run に対して `agentrun history RUN_ID` を実行してから書き出すと取り込めます。タスクの要約には子への指示全文、会話全文、ファイル本体を転記しません。親のツール記録や子の報告、指摘、親の確認文に機密情報が含まれることはあるため、共有前に確認してください。報告と確認文は各 2,000 文字、指摘と成果物は試行ごとに各 50 件、各項目 512 文字までです。
+長い報告は会話ごとに別保存し、読み出すたびにサイズと SHA-256 を確認します。保存する報告の項目は `status`、`summary`、`verdict`、`findings`、`questions`、`artifacts`、`checked_paths` です。委任サービスが受け付けた 8 MiB までの報告を扱えます。指示全文、私的なメモ、編集内容やファイル本体はこの報告に転記しません。計画、報告の本文、指摘、親の確認文、会話中のツール出力には機密情報が含まれる可能性があります。共有前に確認してください。バックアップには `sessions/` も含めてください。
+
+同じ親で再開すると、元の会話に計画や通知、試行をまとめます。`/clear` ではタスクの作成時刻、計画の更新時刻、親の操作や通知の発生時刻で会話を分けます。元の run を再収集しても、後の run で行った再監査や受理をさかのぼって記録しません。以前の記録が欠けていて判定を復元できないときは、状態不明または注記を残します。
+
+**更新前の会話**は、元の run とセッションがあれば最後の run に対して `agentrun history RUN_ID` を実行し、再度 `history export-md DIR` で書き出します。古い形式で保存した抜粋だけからは全文を復元できません。履歴を読むために全セッションを再起動する必要はありません。計画の版や親の操作を詳しく記録できるのは、更新されたフックと委任サービスが動き始めてからです。
 
 <a id="セッションログ"></a>
 
@@ -169,6 +187,7 @@ agentrun history /absolute/path/to/run
 agentrun history --watch RUN_ID          # 投入元ホストで終了を待ち、履歴を回収
 agentrun history list                    # 保存した会話の一覧（どこからでも。下記参照）
 agentrun history search 語...            # 保存した会話の全文検索
+agentrun history report RUN_ID TASK_ID 1 # 委任先の第 1 試行の報告
 agentrun history export-md DIR            # 1 会話 1 ファイルで書き出し（Obsidian 向け）
 agentrun history export-md DIR --live     # 実行中のセッションも今の内容で保存してから書き出し
 agentrun history host set david02          # 書き出すノートに host を入れる（host で表示、host unset で解除）
@@ -181,7 +200,7 @@ agentrun history schedule DIR [--at 04:00]  # 毎日の自動書き出しを cro
 
 保存に失敗すると、`live/history_export.json` と診断ログに記録します。エージェントの終了コードは変えず、一時ホームの削除も続行します。元の永続化済み履歴は残るため、後から再保存できます。
 
-対話実行の終了処理では、履歴保存を最大 120 秒で打ち切ります。時間切れを記録して一時ホームの削除へ進むため、時間のかかる履歴は `agentrun history` で再保存してください。手動保存には、この終了処理用の制限時間はありません。回収時には `SQUEUE_PARTITION` などの表示用フィルタを無視し、実行中のジョブを見失わないようにします。
+対話実行の終了処理では、履歴保存を最大 600 秒で打ち切ります。時間切れを記録して一時ホームの削除へ進むため、時間のかかる履歴は `agentrun history` で再保存してください。手動保存には、この終了処理用の制限時間はありません。回収時には `SQUEUE_PARTITION` などの表示用フィルタを無視し、実行中のジョブを見失わないようにします。
 
 ### 保存した会話の一覧と検索
 
@@ -207,7 +226,7 @@ run の中で `/clear`（Codex では `/new` も）を実行すると、その�
 - `/clear` 前に書き出していたノートは、最初の会話のノートとしてそのまま更新します。`/clear` 後の会話は新しいノートになります。分かれた会話のノートには、プロパティ `conversation_id`（CLI の会話 ID）が付きます。
 - アーカイブ（`conversation.md`）は今までどおり run ごとに 1 つで、分けるのは一覧・検索・書き出しのときだけです。以前に保存した履歴にもそのまま効きます。
 
-1 件ごとに、会話を始めた日時・エージェント・モード・作業リポジトリ名・タイトル、最終更新（会話の最後の発言の時刻。日本時間で、`AGENTRUN_TIMEZONE` で変えられます）と resume の回数、最初の依頼、セッションログの最後の行（「最後の作業」）、検索語に一致したセッションログの行と会話の前後の文、会話の ID（最初の run の ID）と Markdown のパスを表示します。タイトルは、`history rename`（か `--name`）で付けた名前があればそれを、なければ最後の run から順にさかのぼって最初に見つかった `run_title.txt` を使います（resume ではタイトルが書かれないことがあるためです）。どの run にもタイトルがない場合は、一覧では空欄にし、書き出すノートの名前には最初の依頼を使います。
+1 件ごとに、会話を始めた日時・エージェント・モード・作業リポジトリ名・タイトル、最終更新（最後の発言、タスクの更新、計画、親の作業、通知のうち最も新しい時刻。日本時間で、`AGENTRUN_TIMEZONE` で変えられます）と resume の回数、最初の依頼、セッションログの最後の行（「最後の作業」）、検索語に一致したセッションログの行と会話の前後の文、会話の ID（最初の run の ID）と Markdown のパスを表示します。タイトルは、`history rename`（か `--name`）で付けた名前があればそれを、なければ最後の run から順にさかのぼって最初に見つかった `run_title.txt` を使います（resume ではタイトルが書かれないことがあるためです）。どの run にもタイトルがない場合は、一覧では空欄にし、書き出すノートの名前には最初の依頼を使います。
 
 ```text
 2026-11-13 12:00  codex  assist  chem-model  retrained chem model
@@ -220,11 +239,11 @@ run の中で `/clear`（Codex では `/new` も）を実行すると、その�
 
 「最初の依頼」は、ユーザーが書いた最初の発言です。バッチ実行では、起動時に渡した依頼（`User goal:` の中身）を表示します。
 
-対話式の起動では、agentrun が開幕に自動のプロンプト（「Wait for the user's first instruction」で終わるもの）を送ります。ユーザーがそのあと何も依頼しなかった会話は、一覧・検索・書き出しのどれにも出しません。エージェントがその自動のプロンプトに返事をしていても同じです。`/exit` や `/model` のような CLI の操作だけの会話もここに含みます。引数付きのコマンドやスキルの呼び出しは依頼として数えます。アーカイブ自体は残すので、`~/.agentrun/history/runs/` には残っています。
+対話式の起動では、agentrun が開幕に自動のプロンプト（「Wait for the user's first instruction」で終わるもの）を送ります。ユーザーがそのあと何も依頼しなかった会話は、一覧・検索・書き出しのどれにも出しません。エージェントがその自動のプロンプトに返事をしていても同じです。`/exit` や `/model` のような CLI の操作だけの会話もここに含みます。引数付きのコマンドやスキルの呼び出しは依頼として数えます。Orchestrator では会話ファイルが欠けても、計画、委任、親の直接作業、通知のいずれかが記録されていれば表示します。アーカイブ自体は残すので、`~/.agentrun/history/runs/` には残っています。
 
 `history rename` で付けた名前は `~/.agentrun/history/titles.json` に保存します。起動のときに `--name` で付けた名前（wizard の「セッションの名前」も。v1.0.6）も、同じところに、その会話の名前として書きます（`/clear` のあとの会話を再開したときは、その会話 `ID~2` などの名前）。`--name ''` で外すと、`history rename` で自分で付け直していなければ、この名前も外します。アーカイブや run の `run_title.txt` は書き換えません。ID は一覧の「ID:」の値で、resume した会話ならどの run の ID でも指定できます。前方一致でも、1 件に決まれば受け付けます。
 
-`--repo` は作業リポジトリのパスの一部で絞り込みます。検索対象は Markdown の全文とセッションログで、ツールの出力と実行情報も含みます。データベースは読み取り専用で開くので、一覧や検索で履歴が変わることはありません。
+`--repo` は作業リポジトリのパスの一部で絞り込みます。検索対象は Markdown の全文、セッションログ、別保存した委任・監査の報告で、ツールの出力と実行情報も含みます。データベースは読み取り専用で開くので、一覧や検索で履歴が変わることはありません。
 
 ### Obsidian などへの書き出し
 
@@ -284,7 +303,7 @@ agentrun history schedule --off                            # 解除
 
 ### SQLite に保存した会話の検索
 
-SQLite には、`archive_id`（主キー）、`run_id`、`run_parent`、`agent`、`repo`、`launcher_cwd`、`session_key`、`markdown_path`、`metadata_json`、`markdown`、`updated_at` を保存します。Markdown 本文もデータベース内に含まれます。
+SQLite には、`archive_id`（主キー）、`run_id`、`run_parent`、`agent`、`repo`、`launcher_cwd`、`session_key`、`markdown_path`、`metadata_json`、`markdown`、`updated_at` を保存します。Markdown 本文もデータベース内に含まれます。別保存した長文報告の全文は `agentrun history search` で検索できます。
 
 次は本文を検索する例です。SQLite のコマンドや追加の Python パッケージは不要で、Python の標準ライブラリ `sqlite3` を使います。
 

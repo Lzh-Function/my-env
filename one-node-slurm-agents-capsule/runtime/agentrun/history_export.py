@@ -14,7 +14,10 @@ import sqlite3
 import stat
 import tempfile
 
+import history_context
+import history_delivery
 import history_orchestration
+import history_reports
 import safe_files
 from obsidian_note import COMPACTED, EMPTY
 from sessions import AGY_REQUEST, NATIVE_ID, read_json
@@ -26,7 +29,8 @@ RUN_ID = NATIVE_ID
 # A delegation's heading counts only in the shape export writes (ID, blank line, JSON fence), so that the
 # line in a tool's output (the agent reading an archive, say) does not split a session.
 SECTION_HEAD = re.compile(r"^## (?:Session: |Review: |Delegation: d-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}\n\n`{3,}json\n"
-                          r"|Orchestration: t-[0-9a-f]{20}\n\n`{3,}json\n|Archive notes$)", re.MULTILINE)
+                          r"|Orchestration(?:: t-[0-9a-f]{20}| (?:plan|parent|notice): [0-9a-f]{24})\n\n`{3,}json\n"
+                          r"|Archive notes$)", re.MULTILINE)
 SESSION_ROLE = re.compile(r"## Session: .* \((worker|reviewer), (?:codex|claude|antigravity)\)\n")
 AGY_LOGS = ".gemini/antigravity-cli/brain/*/.system_generated/logs"
 TURN_STAMP = re.compile(r"^### (?:User|Assistant) · (\S+)$", re.MULTILINE)
@@ -123,7 +127,7 @@ def open_transcript(path, root=None):
     return os.fdopen(descriptor, encoding="utf-8")
 
 
-def records(path, warnings, root=None):
+def records(path, warnings, root=None, until=None):
     """Read the entire transcript. A record that is not JSON (a torn line, or one an interrupted
     write left joined to the next) or not an object is left out with a warning; the rest is kept.
     With root, the file is read without following symbolic links below root."""
@@ -143,6 +147,11 @@ def records(path, warnings, root=None):
             if not isinstance(record, dict):
                 skipped.append(number)
                 continue
+            if until is not None:
+                stamp = record.get("timestamp") or record.get("created_at")
+                moment = aware_time(stamp) if isinstance(stamp, str) else None
+                if moment is not None and moment.timestamp() >= until:
+                    break  # Native logs are append-only. Later lines can lack their own timestamp.
             yield record
     if skipped:
         shown = ", ".join(map(str, skipped[:5])) + (", …" if len(skipped) > 5 else "")
@@ -176,17 +185,22 @@ def fence(text, language="text"):
     return f"{mark}{language}\n{text.rstrip()}\n{mark}\n"
 
 
+def quote_sections(text):
+    """A session may quote a saved archive. Its headings are data."""
+    return SECTION_HEAD.sub(lambda match: " " + match.group(), clean(text).replace("\x1b", ""))
+
+
 def quoted(text):
     """clean(text) for a fence, with every line that would start an archive section (SECTION_HEAD) or read
     as a message time (TURN_STAMP) indented by one space: history_index reads the archive without regard
     to fences, and the text is another agent's. ESC is dropped too, so that the fence's own clean cannot
     bring a heading to the line start."""
-    text = SECTION_HEAD.sub(lambda match: " " + match.group(), clean(text).replace("\x1b", ""))
-    return TURN_STAMP.sub(lambda match: " " + match.group(), text)
+    return TURN_STAMP.sub(lambda match: " " + match.group(), quote_sections(text))
 
 
 def detail(label, text, language="text"):
-    return f"\n<details>\n<summary>{html.escape(clean(label))}</summary>\n\n{fence(text, language)}\n</details>\n"
+    label = " ".join(clean(label).splitlines())
+    return f"\n<details>\n<summary>{html.escape(label)}</summary>\n\n{fence(quoted(text), language)}\n</details>\n"
 
 
 def thinking(stamp, text):
@@ -249,12 +263,25 @@ def companion_output(value, run, store, warnings):
         return f"[Non-text companion output: {path.name}]"
 
 
+def notification(label, stamp, text):
+    """Relay text can contain headings. Keep them out of legacy user-turn searches too."""
+    body = re.sub(r"^### ", " ### ", quoted(text), flags=re.MULTILINE)
+    return detail(f"{label} · {' '.join(str(stamp).split())}", body)
+
+
 def turn(entries, role, stamp, text):
     """One message as Markdown; with entries (a list), also kept as ("turn", role, stamp, text)."""
     text = clean(text)
+    if role == "User":
+        messages = history_delivery.relay_parts(text)
+        if len(messages) > 1:
+            return "".join(turn(entries, role, stamp, message) for message in messages)
+        label = history_delivery.notification_label(text)
+        if label:
+            return notification(label, stamp, text)
     if entries is not None:
         entries.append(("turn", role, str(stamp), text.strip()))
-    return f"\n### {role} · {stamp}\n\n{text}\n"
+    return f"\n### {role} · {' '.join(str(stamp).splitlines())}\n\n{quote_sections(text)}\n"
 
 
 def tool_call(entries, name, stamp, arguments):
@@ -263,11 +290,11 @@ def tool_call(entries, name, stamp, arguments):
         entries.append(("tool", str(name), str(stamp), clean(arguments)))
 
 
-def codex_transcript(path, warnings, entries=None, root=None):
+def codex_transcript(path, warnings, entries=None, root=None, until=None):
     """(metadata, Markdown) of a Codex rollout. With entries (a list), every message is also added to
     it as a tuple (see turn); with root, the file is read without following links below root."""
     metadata = {}; calls = {}; has_messages = False
-    for record in records(path, warnings, root):
+    for record in records(path, warnings, root, until):
         payload = record.get("payload", {})
         if not isinstance(payload, dict):
             continue
@@ -283,7 +310,7 @@ def codex_transcript(path, warnings, entries=None, root=None):
     if metadata.get("history_base"):
         warnings.add(f"{path.name}: this transcript references earlier paginated/forked history")
     parts = []; seen = set()
-    for record in records(path, warnings, root):
+    for record in records(path, warnings, root, until):
         payload = record.get("payload", {})
         if not isinstance(payload, dict):
             continue
@@ -350,11 +377,11 @@ def codex_transcript(path, warnings, entries=None, root=None):
     return metadata, "".join(parts)
 
 
-def claude_transcript(path, run, store, warnings, entries=None):
+def claude_transcript(path, run, store, warnings, entries=None, until=None):
     """(metadata, Markdown) of a Claude Code transcript in the session store `store` (read without
     following links below it). With entries, messages and tool calls are also collected there."""
     metadata = {}; parts = []; seen = set(); calls = {}
-    for record in records(path, warnings, store):
+    for record in records(path, warnings, store, until):
         if record.get("type") not in ("user", "assistant"):
             continue
         for key in ("sessionId", "version", "cwd", "gitBranch", "agentId", "isSidechain"):
@@ -384,7 +411,7 @@ def claude_transcript(path, run, store, warnings, entries=None):
                     # Fold these like other tool events and keep them out of user-request lookups.
                     if (role == "user" and record.get("promptSource") == "system"
                             and record.get("turnOrigin") == "task_notification"):
-                        parts.append(detail(f"Claude Code task notification · {record.get('timestamp', '')}", text))
+                        parts.append(notification(history_delivery.NATIVE, record.get("timestamp", ""), text))
                         continue
                     parts.append(turn(entries, role.title(), record.get("timestamp", ""), text))
             elif typ == "thinking" and isinstance(block.get("thinking"), str) and block["thinking"].strip():
@@ -418,7 +445,7 @@ def claude_transcript(path, run, store, warnings, entries=None):
 AGY_TIMES = re.compile(r"^(?:Created At|Completed At): .*\n?", re.MULTILINE)
 
 
-def antigravity_transcript(path, warnings, entries=None, root=None):
+def antigravity_transcript(path, warnings, entries=None, root=None, until=None):
     """agy's transcript log: one JSON object per step, in step order.
 
     USER_INPUT steps are what the person (or agentrun's launch prompt) sent, and
@@ -429,7 +456,7 @@ def antigravity_transcript(path, warnings, entries=None, root=None):
     """
     metadata = {"conversation_id": path.parents[2].name, "transcript": path.name}
     parts, pending = [], []
-    for record in records(path, warnings, root):
+    for record in records(path, warnings, root, until):
         kind = str(record.get("type", "STEP"))
         stamp = record.get("created_at", "")
         step = record.get("step_index", "")
@@ -465,7 +492,9 @@ def antigravity_transcript(path, warnings, entries=None, root=None):
             parts.append(detail(f"Tool result: {name} · {step} · {stamp}", f"is_error: {failed}\n\n{body}"))
         elif kind == "SYSTEM_MESSAGE":
             # Reminders agy adds on its own; the model reads them, the person did not write them.
-            parts.append(detail(f"System message · {step} · {stamp}", content))
+            label = history_delivery.notification_label(content)
+            parts.append(notification(label, stamp, content) if label else
+                         detail(f"System message · {step} · {stamp}", content))
         else:
             body = {k: v for k, v in record.items() if k not in ("type", "created_at", "thinking")}
             parts.append(detail(f"Tool result: {kind.lower()} · {step} · {stamp}", json_text(body), "json"))
@@ -668,6 +697,7 @@ def export_run(run, data, store):
         warnings = set(); transcript_metadata = []; parts = []
         if data["agent"] not in PROVIDERS:
             raise ValueError("Unsupported agent for history export")
+        history = history_context.History(run, data, store, warnings)
         paths = [(p, data["agent"], "worker", store) for p in native_paths(store, data["agent"])]
         for provider in PROVIDERS:
             reviewer_store = store / "reviewers" / provider
@@ -682,16 +712,18 @@ def export_run(run, data, store):
             name = path.stem
             try:
                 if provider == "codex":
-                    metadata, body = codex_transcript(path, warnings, root=native_store)
+                    metadata, body = codex_transcript(path, warnings, root=native_store, until=history.until)
                 elif provider == "antigravity":
-                    metadata, body = antigravity_transcript(path, warnings, root=native_store)
+                    metadata, body = antigravity_transcript(path, warnings, root=native_store, until=history.until)
                     name = metadata["conversation_id"]
                 else:
-                    metadata, body = claude_transcript(path, run, native_store, warnings)
+                    metadata, body = claude_transcript(path, run, native_store, warnings, until=history.until)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
                 # A broken file (UnicodeError, a link: safe_files.UnsafePath, records of another shape)
                 warnings.add(f"{path.name}: could not be read; not archived ({error})")
                 continue
+            if history.until is not None and not body:
+                continue  # A later /clear or reviewer session with no earlier turns.
             archived += 1
             metadata["file"] = str(path.relative_to(store))
             metadata.update(provider=provider, role=role)
@@ -728,13 +760,25 @@ def export_run(run, data, store):
         launch = read_json(run / "launch.json")
         if isinstance(launch, dict) and launch.get("role") == "orchestrator":
             info["role"] = "orchestrator"
-        tasks = history_orchestration.snapshot(store, data, warnings)
+        reports = None
+        if (store / history_orchestration.STATE).is_file():
+            try:
+                reports = history_reports.storage(root, archive_id, data["session_key"], create=True)
+            except (OSError, ValueError):
+                warnings.add("Private report directory unavailable, keeping previews only")
+        tasks = history_orchestration.snapshot(store, history, reports)
         if tasks:
+            info["orchestration_format"] = 1
             info["orchestration"] = tasks
             # Keep each task in its own section so /clear and full-text search see only
             # the tasks of that conversation. JSON strings cannot create turn headings.
             for task in tasks:
                 parts.append(f"\n## Orchestration: {task['task_id']}\n\n{fence(json_text(task), 'json')}")
+        for kind, rows in history.records.items():
+            if rows:
+                info["orchestration_" + kind] = rows
+                for row in rows:
+                    parts.append(f"\n{history_context.heading(kind, row)}\n\n{fence(json_text(row), 'json')}")
         # The agent writes artifacts/: never through a link; a title that is not UTF-8 is no title.
         title_lines = (run_file(run, "artifacts/run_title.txt", 64 * 1024, errors="strict") or "").strip().splitlines()
         if title_lines:  # else the agent has not written a title (yet)
@@ -752,7 +796,8 @@ def export_run(run, data, store):
         if log:
             info["session_log"] = log
             atomic_text(target / "session_log.md", log_text)
-        header = {k: v for k, v in info.items() if k not in ("transcripts", "session_log", "orchestration")}
+        header = {k: v for k, v in info.items()
+                  if k not in ("transcripts", "session_log") and not k.startswith("orchestration")}
         markdown = "# Conversation archive\n\n" + fence(json_text(header), "json")
         markdown += "".join(parts) if parts else f"\n{EMPTY}\n"
         markdown = chronological(markdown)

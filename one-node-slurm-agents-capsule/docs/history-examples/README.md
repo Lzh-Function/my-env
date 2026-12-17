@@ -5,7 +5,7 @@ agentrun が会話履歴をどんな Markdown で残すかの見本です。中�
 | 会話 | 見どころ |
 | --- | --- |
 | Codex（`20261119_180000_assist_codex` と、それを resume した `20261120_100000_resume-assist_codex`） | 推論の要約（思考として残る）、コマンドの実行と出力、resume をまたいだ会話が 1 つのノートになる様子 |
-| Claude Code（`20261120_110000_assist_claude`） | [Orchestrator のノート](obsidian/2026-11-20%201100%20図の凡例の修正.md) で、Codex による実装、変更要求、修正、再レビューと親の確認を 1 つのタスクとしてたどる例 |
+| Claude Code（`20261120_110000_assist_claude`） | [Orchestrator のノート](obsidian/2026-11-20%201100%20図の凡例の修正.md) で、計画、Codex による実装、変更要求、修正、再レビュー、通知から親の受理までをたどる例 |
 | Antigravity（`20261120_120000_assist_antigravity`） | 思考、ファイルを読むツールとその結果 |
 
 | フォルダ | 何の例か | 実際の場所 |

@@ -117,8 +117,11 @@ def append(path, data, root, mode: int = 0o600, create_dirs: bool = True, *, sin
         stream.write(data)
 
 
-def read(path, root, limit: int | None = None) -> bytes:
-    """The bytes of a regular file root/…/path (at most limit + 1 when a limit is given)."""
+def read(path, root, limit: int | None = None, *, single_link=False) -> bytes:
+    """The bytes of a regular file root/…/path (at most limit + 1 when a limit is given).
+
+    With single_link, reject hard links and changes during the read on the open descriptor.
+    """
     path, root = Path(path), Path(root)
     parts = _parts(path, root)
     parent = open_dir(root, parts[:-1])
@@ -130,11 +133,20 @@ def read(path, root, limit: int | None = None) -> bytes:
         raise UnsafePath(f"{path} を読めません（シンボリックリンクか、通常のファイルではありません）") from error
     finally:
         os.close(parent)
-    if not stat.S_ISREG(os.fstat(descriptor).st_mode):  # before fdopen, which raises OSError for a folder
+    before = os.fstat(descriptor)
+    if not stat.S_ISREG(before.st_mode):  # before fdopen, which raises OSError for a folder
         os.close(descriptor)
         raise UnsafePath(f"{path} は通常のファイルではありません")
     with os.fdopen(descriptor, "rb") as stream:
-        return stream.read() if limit is None else stream.read(limit + 1)
+        if single_link and before.st_nlink != 1:
+            raise UnsafePath(f"{path} はハードリンクです")
+        data = stream.read() if limit is None else stream.read(limit + 1)
+        if single_link:
+            after = os.fstat(stream.fileno())
+            if (after.st_nlink != 1 or before.st_ctime_ns != after.st_ctime_ns
+                    or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
+                raise UnsafePath(f"{path} は読み込み中に変更されました")
+        return data
 
 
 def read_text(path, root, limit: int | None = None, errors: str = "strict") -> str:

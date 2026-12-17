@@ -59,6 +59,7 @@ Usage:
   agentrun history [RUN_ID|RUN_DIR] [--watch]  # export now, or recover a host-side batch collector
   agentrun history list [--agent A] [--repo TEXT] [--limit N]   # archived conversations, newest first
   agentrun history search WORD... [--agent A] [--repo TEXT] [--limit N]
+  agentrun history report RUN_ID TASK_ID ATTEMPT [--agent A] [--repo TEXT]  # archived public report, 1-based
   agentrun history export-md DIR [--agent A] [--repo TEXT]  # one note per conversation, e.g. for Obsidian
   agentrun history export-md DIR --live  # save running sessions first, then write their notes too
   agentrun history schedule [DIR [--at 04:00] | --off]  # run export-md DIR --live every day from crontab (Tokyo time)
@@ -1191,7 +1192,7 @@ command_history_schedule() {
 command_history() {
     local target="" watch=0 run_dir
     case "${1:-}" in
-        list|search|export-md|rename|host) python3 "$ROOT_DIR/runtime/agentrun/history_index.py" "$@"; return $? ;;
+        list|search|report|export-md|rename|host) python3 "$ROOT_DIR/runtime/agentrun/history_index.py" "$@"; return $? ;;
         schedule) shift; command_history_schedule "$@"; return $? ;;
     esac
     while [ "$#" -gt 0 ]; do
@@ -2136,10 +2137,14 @@ command_validate() {
         runtime/agentrun/overseer_shared.py \
         runtime/agentrun/review_inputs.py \
         runtime/agentrun/history.py \
+        runtime/agentrun/history_context.py \
+        runtime/agentrun/history_delivery.py \
+        runtime/agentrun/history_events.py \
         runtime/agentrun/history_export.py \
         runtime/agentrun/history_index.py \
         runtime/agentrun/history_notes.py \
         runtime/agentrun/history_orchestration.py \
+        runtime/agentrun/history_reports.py \
         runtime/agentrun/obsidian_note.py \
         runtime/agentrun/history_schedule.py \
         runtime/agentrun/active.py \

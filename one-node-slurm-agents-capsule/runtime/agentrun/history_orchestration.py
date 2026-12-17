@@ -3,33 +3,14 @@
 import json
 import math
 import re
-from datetime import datetime, timezone
 
-import safe_files
-from sessions import NATIVE_ID, safe_label
+import history_events
+import history_reports
+from history_context import INVALID, exclusions, name, read, revision, stamp, strings, text
 
 STATE = "reviewers/orchestration/tasks.json"
 LIMIT = 32 * 1024 * 1024  # orchestrate.MAX_STATE
 TASK_ID = re.compile(r"t-[0-9a-f]{20}")
-
-
-def name(value):
-    if not isinstance(value, str) or not NATIVE_ID.fullmatch(value):
-        raise ValueError("Invalid identifier")
-    return value
-
-
-def text(value, limit=2000):
-    if not isinstance(value, str):
-        raise TypeError("Invalid text")
-    value = safe_label(value)
-    return value if len(value) <= limit else value[: limit - 1] + "…"
-
-
-def strings(values, limit):
-    if not isinstance(values, list):
-        raise TypeError("Invalid list")
-    return [text(value, 512) for value in values[:limit]]
 
 
 def route_summary(route):
@@ -42,7 +23,7 @@ def route_summary(route):
     return result
 
 
-def attempt_summary(attempt):
+def attempt_summary(attempt, number, paths, store, target, warnings):
     item = dict(route_summary(attempt["route"]), phase=name(attempt["phase"]))
     if attempt.get("reported_model") and attempt["reported_model"] != item["model"]:
         item["reported_model"] = text(attempt["reported_model"], 128)
@@ -65,25 +46,31 @@ def attempt_summary(attempt):
             changed = [path for path in before if path in after and before[path] != after[path]]
             if changed:
                 item["changed_paths"] = strings(changed, 64)
-    report = attempt.get("report")
+    report = history_reports.collect(attempt, number, store, target, warnings, item)
     if report is not None:
+        if target is None and (item.get("truncated") or attempt.get("report_ref")):
+            item["report_unavailable"] = True
+        if item["phase"] == "review" or attempt["route"].get("capability") == "code_review":
+            history_events.coverage(attempt, report, item, paths)
         item["status"] = name(report["status"])
-        item["summary"] = text(report["summary"])
+        # Keep whitespace in short, already sanitized reports. The report
+        # command can return these verbatim without another copy on disk.
+        summary = report["summary"]
+        item["summary"] = summary if len(summary) <= 2000 else text(summary)
         if report.get("verdict"):
             item["verdict"] = name(report["verdict"])
-        for key in ("findings", "artifacts"):
-            if report.get(key):
-                item[key] = strings(report[key], 50)
+        for key, limit in history_reports.LISTS.items():
+            if key in report:
+                item[key] = [s if len(s) <= 512 else text(s, 512) for s in report[key][:limit]]
+                if len(report[key]) > limit:
+                    item[key + "_count"] = len(report[key])
     return item
 
 
-def task_summary(key, task):
+def task_summary(key, task, store, target, warnings, events):
     if not TASK_ID.fullmatch(key) or task["task_id"] != key:
         raise ValueError("Invalid task ID")
     route = task["route"]
-    if type(task["created_at"]) not in (int, float):
-        raise ValueError("Invalid task time")
-    created = datetime.fromtimestamp(task["created_at"], timezone.utc)
     attempts, revisions = task["attempts"], task.get("revisions", [])
     if not isinstance(attempts, list) or not isinstance(revisions, list):
         raise TypeError("Invalid task history")
@@ -91,7 +78,7 @@ def task_summary(key, task):
         "task_id": key,
         "plan_id": name(task["plan_id"]),
         "run_id": name(task["run_id"]),
-        "created_at": created.isoformat(),
+        "created_at": stamp(task["created_at"]),
         "status": name(task["status"]),
         "capability": name(route["capability"]),
         "route": route_summary(route),
@@ -99,53 +86,130 @@ def task_summary(key, task):
         "depends_on": strings(task["depends_on"], 32),
         "parallel": task.get("parallel") is True,
         "replans": len(revisions),
-        "attempts": [attempt_summary(a) for a in attempts],
+        "attempts": [attempt_summary(a, n, task["paths"], store, target, warnings)
+                     for n, a in enumerate(attempts, 1)],
     }
+    if task.get("updated_at"):
+        item["updated_at"] = stamp(task["updated_at"])
+    if task.get("parent_revision") or task.get("parent_review"):
+        item["parent_review"] = True
+        if task.get("parent_revision"):
+            item["parent_revision"] = revision(task["parent_revision"])
+        if task.get("parent_exclusions"):
+            item["excluded_artifacts"] = exclusions(task["parent_exclusions"])
     if task.get("error_kind"):
         item["error_kind"] = name(task["error_kind"])
     if item["status"] == "completed" and task.get("acceptance_evidence"):
         item["acceptance_evidence"] = text(task["acceptance_evidence"])
-    return item
+    return history_events.enrich(task, item, events)
 
 
-def snapshot(store, data, warnings):
-    """One latest record per task, including earlier runs of a resumed conversation.
+def as_of(task, history, events):
+    """Clip a shared ledger at the first later attempt, replan or confirmation.
 
-    The coordinator replaces tasks.json atomically. Do not concatenate per-run event logs
-    (which have no reports), or copy assignments, private messages, file contents or raw logs.
+    A confirmation can happen without another provider attempt. In particular,
+    never attribute its evidence to the launch that only requested a review.
     """
-    path = store / STATE
+    future = history.future
+    attempts, revisions = task["attempts"], task.get("revisions", [])
+    cut = next((n for n, a in enumerate(attempts) if future(a.get("run_id"), a.get("started_at"))), len(attempts))
+    plan = next((n for n, r in enumerate(revisions) if future(r.get("run_id"), r.get("at"))), len(revisions))
+    if (cut == len(attempts) and plan == len(revisions)
+            and not future(task.get("updated_run_id"), task.get("updated_at"))):
+        return task
+    result = dict(task, attempts=attempts[:cut], revisions=revisions[:plan])
+    if plan < len(revisions):
+        for field in ("route", "paths", "depends_on", "parallel"):
+            result[field] = revisions[plan][field]
+    for field in ("acceptance_evidence", "error_kind", "updated_at", "updated_run_id"):
+        result.pop(field, None)
+    # A torn journal may end before the last known provider attempt. Retain
+    # attempts with independent provenance even when the last event was lost.
+    partial = bool(events and events[-1]["attempt"] < cut and
+                   all(a.get("run_id") in history.known for a in attempts[events[-1]["attempt"]:cut]))
+    if events and not partial:
+        last = events[-1]
+        # Completed is a terminal state. A later task update contradicts that
+        # assertion, so a journal alone cannot establish parent acceptance.
+        if last["status"] == "completed" or last["attempt"] > cut:
+            last = dict(last, status="unknown", error_kind=None)
+            history.warnings.add("Inconsistent earlier task events, confirmation not inferred")
+        result.update(status=last["status"], updated_at=last["timestamp"], updated_run_id=last["run_id"],
+                      error_kind=last.get("error_kind"), attempts=attempts[:min(cut, last["attempt"])])
+    else:
+        latest = attempts[cut - 1] if cut else {}
+        outcome = latest.get("outcome")
+        result.update(status=outcome if outcome in history_events.OUTCOMES else "unknown",
+                      error_kind=latest.get("error_kind"))
+        history.warnings.add("Earlier task state incomplete, later changes omitted")
+    if result["attempts"]:
+        last = result["attempts"][-1]
+        if result["status"] == "needs_scope" and isinstance(last.get("before", {}).get("hashes"), dict):
+            result["paths"] = list(last["before"]["hashes"])
+        if task.get("parent_revision") and last.get("parent_revision") != task["parent_revision"]:
+            result.update(parent_review=True, parent_revision=last.get("parent_revision"))
+            result.pop("parent_exclusions", None)
+    return result
+
+
+def snapshot(store, history, target):
+    """Join as-of tasks to their run-local audit trail. Never archive private task instructions."""
+    warnings = history.warnings
     try:
-        if not safe_files.no_links(path, store):
-            raise ValueError("Linked task store")
-        if not path.parent.exists():
+        raw = read(store, STATE, LIMIT)
+        if raw is None:
             return []
-        raw = safe_files.read(path, store, LIMIT)
-        if len(raw) > LIMIT:
-            raise ValueError("Task history too large")
-        tasks = json.loads(raw.decode("utf-8"))["tasks"]
+        tasks = json.loads(raw)["tasks"]
         if not isinstance(tasks, dict):
             raise TypeError("Invalid tasks")
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    except INVALID:
         warnings.add(f"{STATE} unreadable or invalid; orchestration tasks left out")
         return []
     result = []
     for key, task in tasks.items():
         try:
             origin = name(task["run_id"])
-            if origin == data["run_id"] or (data.get("parent_run_id") and origin < data["run_id"]):
-                result.append(task_summary(key, task))
-        except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
+            if history.future(origin, task.get("created_at")):
+                continue
+            events = history.events.get(key, [])
+            result.append(task_summary(key, as_of(task, history, events), store, target, warnings, events))
+        except INVALID:
             warnings.add(f"{STATE} contains invalid task data; affected tasks left out")
     return sorted(result, key=lambda t: (t["created_at"], t["task_id"]))
 
 
 def counts(tasks):
-    reviews = [
-        a for t in tasks for a in t["attempts"] if a["phase"] == "review" or t["capability"] == "code_review"
-    ]
+    detail = history_events.counts(tasks)
     completed = sum(t["status"] == "completed" for t in tasks)
-    changes = sum(a.get("verdict") == "request_changes" for a in reviews)
-    return f"委任 {len(tasks)} 件 / レビュー {len(reviews)} 件 / 差し戻し {changes} 件 / 完了 {completed} 件"
+    summary = (f"委任 {len(tasks)} 件 / レビュー {detail['reviews']} 件 / "
+               f"差し戻し {detail['returned']} 件 / 完了 {completed} 件")
+    for key, label in (("parent_reviews", "親の作業の監査"), ("review_coverage", "監査範囲の不一致"),
+                       ("incomplete", "確認不足"), ("rechecks", "再監査"), ("repairs", "修正")):
+        if detail[key]:
+            summary += f" / {label} {detail[key]} 件"
+    for status, label in (("verified", "親の確認待ち"), ("needs_input", "回答待ち"),
+                          ("needs_scope", "範囲指定待ち"), ("unknown", "状態不明")):
+        count = sum(t["status"] == status for t in tasks)
+        if count:
+            summary += f" / {label} {count} 件"
+    return summary
+
+
+def context_counts(records):
+    plans = {p["plan_id"]: p for p in records["plans"]}
+    parent, notices = records["parent"], records["notifications"]
+    summary = []
+    if plans:
+        opened = sum(p["status"] == "open" for p in plans.values())
+        summary.append(f"計画 {len(plans)} 件（進行中 {opened} 件）")
+    if parent:
+        due = next((p["review_due"] for p in reversed(parent) if "review_due" in p), False)
+        edits = sum(p["kind"] == "edit" for p in parent)
+        activity = f"親の編集 {edits} 回" if edits else "親の直接作業の記録あり"
+        summary.append(activity + ("（要監査）" if due else ""))
+    if notices:
+        pending = sum(n["state"] == "pending" for n in notices)
+        unknown = sum(n["state"] == "unconfirmed" for n in notices)
+        extra = f"、配信未確認 {unknown} 件" if unknown else ""
+        summary.append(f"通知 {len(notices)} 件（配信待ち {pending} 件{extra}）")
+    return " / ".join(summary)

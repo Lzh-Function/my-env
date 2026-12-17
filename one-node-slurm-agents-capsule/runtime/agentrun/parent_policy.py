@@ -130,8 +130,29 @@ def _update(run, store):
         yield state
         if state != original:
             safe_files.write(root / STATE, json.dumps(state), root)
+            with contextlib.suppress(*ERRORS):
+                _record(Path(run), original, state)
     finally:
         os.close(fd)
+
+
+def _record(run, old, new):
+    """A new request can clear the reason and counters. Keep just the transitions.
+
+    Never log inspected names, request hashes, commands, prompts or patch text.
+    Clearing a review obligation may mean an explicit exclusion, not approval.
+    """
+    if new["reason"] and new["reason"] != old["reason"]:
+        event = dict(kind="direct", reason=new["reason"])
+    elif new["revision"] and new["revision"] != old["revision"]:
+        event = {k: new[k] for k in ("revision", "partial", "review_due", "substantial", "edits")}
+        event.update(kind="edit", added_paths=sorted(set(new["paths"]) - set(old["paths"])))
+    elif old["review_due"] and not new["review_due"]:
+        event = dict(kind="cleared", revision=old["revision"], review_due=False)
+    else:
+        return
+    safe_files.append(run / "orchestration/parent-history.jsonl",
+                      json.dumps(dict(event, at=time.time()), ensure_ascii=False) + "\n", run, single_link=True)
 
 
 def _hash(value):

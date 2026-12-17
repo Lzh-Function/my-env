@@ -191,6 +191,14 @@ class Plans:
         raw = canonical(notes)
         require(len(raw) <= LIMIT, "Session plan notes exceed 4 MiB. Shorten the notes.")
         safe_files.write(self.service.store / NOTES, raw, self.service.store)
+        # plans.json is shared across resumes. Keep a run-local copy of just the
+        # changed plan for as-of exports, never on a read or a no-op update.
+        try:
+            run = self.service.runs
+            safe_files.append(run / "orchestration/plans.jsonl",
+                              canonical(dict(edited, plan_id=name)) + b"\n", run, single_link=True)
+        except (OSError, ValueError):
+            pass  # History must not turn a committed edit into a failed RPC.
         self.notes = notes
         self.publish()
 

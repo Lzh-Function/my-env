@@ -276,6 +276,24 @@ class WizardToolTests(unittest.TestCase):
         titles = json.loads((self.root / "central-history/titles.json").read_text())
         self.assertEqual([entry["title"] for entry in titles.values()], ["発表の図の修正"])
 
+    def test_pick_an_orchestrator_report_without_typing_ids(self):
+        import history
+        import test_history_orchestration as fixtures
+        run = self.make_run()
+        store = sessions.state_dir(run, sessions.manifest(run))
+        codex_history(store)
+        task = fixtures.task(run_id=run.name)
+        task["attempts"][1]["report"].update(summary="", verdict="request_changes", findings=["check units"])
+        ledger = store / "reviewers/orchestration/tasks.json"
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text(json.dumps({"tasks": {fixtures.A: task}}))
+        with patch.dict(os.environ, AGENTRUN_HISTORY_DIR=self.env["AGENTRUN_HISTORY_DIR"]):
+            history.archive(run)
+        output = self.wizard(["2", "3", "7", "1", "", ":cancel"], expected=130)
+        self.assertIn("報告を選んでください", output)
+        self.assertIn("check units", output)
+        self.assertNotIn("RAW NOTES", output)
+
     def test_daily_export_is_set_and_removed_from_the_history_menu(self):
         table = self.root / "crontab.txt"
         (self.bin / "crontab").write_text(

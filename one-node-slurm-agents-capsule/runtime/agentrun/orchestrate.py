@@ -283,9 +283,10 @@ class Coordinator:
         require(len(raw) <= MAX_STATE, "Orchestration history full. Start a fresh session.")
         safe_files.write(self.path, raw, self.service.store)
 
-    def transition(self, task, status, kind=None, error=None):
+    def transition(self, task, status, kind=None, error=None, *, operation=None):
         notice = self.notices.current(task["task_id"])
-        task.update(status=status, updated_at=time.time(), error_kind=kind, error=error)
+        task.update(status=status, updated_at=time.time(), updated_run_id=self.service.run_id,
+                    error_kind=kind, error=error)
         self.data["sequence"] += 1
         self.notices.forget(task["task_id"])
         task.pop("notice_failed", None)
@@ -301,8 +302,16 @@ class Coordinator:
                      run_id=self.service.run_id, parent_run_id=task["run_id"], phase=task["phase"],
                      capability=route["capability"], agent=route["agent"], access=route["access"],
                      status=status, plan_id=task["plan_id"], attempt=len(task["attempts"]), error_kind=kind,
-                     revision=len(task.get("revisions", [])), parallel=task.get("parallel", False))
-        safe_files.append(self.root / "events.jsonl", canonical(event) + b"\n", self.service.runs)
+                     revision=len(task.get("revisions", [])), round=task["round"], parallel=task.get("parallel", False))
+        if operation:
+            event["operation"] = operation
+        try:
+            safe_files.append(self.root / "events.jsonl", canonical(event) + b"\n", self.service.runs,
+                              single_link=True)
+        except (OSError, ValueError):
+            # The authoritative state is committed. A broken optional journal
+            # must never strand a waiter or suppress the completion notice.
+            pass
         with self.changed:
             self.changed.notify_all()
         if "notice_seq" in task:
@@ -593,7 +602,7 @@ class Coordinator:
         try:
             if action == "task":
                 self.tasks[task["task_id"]] = task
-                self.transition(task, "waiting")
+                self.transition(task, "waiting", operation="parent_review" if task.get("parent_revision") else "submit")
                 self.advance()
                 parent_policy.delegated(self.service.runs, task["route"]["capability"], store=self.service.store)
             else:
@@ -743,11 +752,12 @@ class Coordinator:
             waiting = [t for t in waiting if t["status"] == "waiting"]
         for task in waiting:
             if task["status"] == "waiting" and all(self.tasks[k]["status"] == "completed" for k in task["depends_on"]):
-                self.schedule(task)
+                operation = "parent_review" if task.get("parent_revision") else "submit"
+                self.schedule(task, "replan" if task.get("revisions") else operation)
 
-    def schedule(self, task):
+    def schedule(self, task, operation):
         route = task["current"]
-        self.transition(task, "queued" if task["phase"] == "work" else "review_queued")
+        self.transition(task, "queued" if task["phase"] == "work" else "review_queued", operation=operation)
         scope, inputs = [], []
         if task.get("parallel") and route["access"] == "write":
             scope = list(task["paths"])
@@ -757,7 +767,7 @@ class Coordinator:
             for key in self.prerequisites(task):
                 inputs.extend(self.tasks[key]["paths"])
         self.pool.submit(task["task_id"], route, task["limits"]["max_active_tasks"],
-                         lambda stop: self.run(task, route, stop),
+                         lambda stop: self.run(task, route, stop, operation),
                          lambda result, exc, cancelled: self.finish(task, result, exc, cancelled),
                          scope=scope, inputs=inputs)
 
@@ -784,7 +794,7 @@ class Coordinator:
         return all(self.tasks[key]["status"] == "completed" and approval_digest(self.tasks[key]) == expected
                    for key, expected in approvals.items())
 
-    def run(self, task, route, stop):
+    def run(self, task, route, stop, operation):
         handoffs, approvals = {}, {}
 
         def record(**values):
@@ -817,9 +827,11 @@ class Coordinator:
         with self.pool.lock:
             attempt = dict(route=route, phase=task["phase"], started_at=time.time(),
                            run_id=self.service.run_id, parallel=task.get("parallel", False),
-                           revision=len(task.get("revisions", [])))
+                           revision=len(task.get("revisions", [])), operation=operation, round=task["round"])
+            if task.get("parent_revision"):
+                attempt["parent_revision"] = task["parent_revision"]
             task["attempts"].append(attempt)
-            self.transition(task, "running" if task["phase"] == "work" else "reviewing")
+            self.transition(task, "running" if task["phase"] == "work" else "reviewing", operation=operation)
         if task["retry"] and stop.wait(2 ** (task["retry"] - 1)):
             raise InterruptedError()
         policy = self.policy()
@@ -872,52 +884,61 @@ class Coordinator:
         last.pop("temporary_home", None)
         last.update(ended_at=time.time(),
                     report=task_report.preview(report) if report and "report_ref" in last else report)
+
+        def settle(status, kind=None, error=None):
+            # Preserve the coordinator's decision separately from the provider's
+            # report. A subsequent recheck or confirmation replaces task.status.
+            last["outcome"] = status
+            if kind:
+                last.setdefault("error_kind", kind)
+            self.transition(task, status, kind, error)
+
         uncertain = touched_workspace(task, last)
         kind = "timeout" if isinstance(error, TimeoutError) else getattr(error, "kind", "execution_error")
         if error:
             last["error_kind"] = kind
         if kind == "ownership_unknown":
             self.pool.quarantine = True
-            self.transition(task, "unknown", kind, str(error))
+            settle("unknown", kind, str(error))
             safe_files.write(self.root / "quarantine", b"Unconfirmed cleanup", self.service.runs)
         elif cancelled:
-            self.transition(task, "cancelled", "inspect_live_changes" if uncertain else None)
+            settle("cancelled", "inspect_live_changes" if uncertain else None)
         elif error:
             if kind == "rate_limit" and not uncertain and not self.pool.closed:
+                last["outcome"] = "failed"
                 if task["retry"] < task["limits"]["max_retries"]:
                     task["retry"] += 1
-                    self.schedule(task)
+                    self.schedule(task, "auto_retry")
                     return
                 if task["fallback"] and not task["current"].get("fallback"):
                     task.update(current=task["fallback"], retry=0)
-                    self.schedule(task)
+                    self.schedule(task, "fallback")
                     return
-            self.transition(task, "unknown" if uncertain else "stale" if kind == "stale" else "failed",
-                            kind, str(error)[:500])
+            settle("unknown" if uncertain else "stale" if kind == "stale" else "failed", kind, str(error)[:500])
         elif last.get("inputs_changed"):
-            self.transition(task, "unknown" if uncertain else "stale", "inputs_changed",
-                            "Inputs changed during this turn. The captured report is available for inspection.")
+            settle("unknown" if uncertain else "stale", "inputs_changed",
+                   "Inputs changed during this turn. The captured report is available for inspection.")
         elif last.get("publication_error"):
-            self.transition(task, "unknown" if uncertain else "failed", last["error_kind"], last["publication_error"])
+            settle("unknown" if uncertain else "failed", last["error_kind"], last["publication_error"])
         elif report["status"] != "done":
             # A structured failure is no more proof of a clean workspace than
             # a transport error. A question can resume only with intact inputs.
             if uncertain and (report["status"] != "needs_input" or report.get("artifacts")
                               or last.get("before") != last.get("after")):
-                self.transition(task, "unknown", "inspect_live_changes", "Inspect the attempted edits before continuing")
+                settle("unknown", "inspect_live_changes", "Inspect the attempted edits before continuing")
             else:
-                self.transition(task, report["status"])
+                settle(report["status"])
         elif task["phase"] == "review":
             if task_review.accepted(report, task["paths"]):
-                self.transition(task, "verified")
-            elif task["round"] >= task["limits"]["max_review_rounds"]:
-                self.transition(task, "blocked", "review_limit")
-            elif task_review.clean_verdict(report):
-                # An approval for different paths needs another audit. It provides
-                # no finding that would justify asking a writer to edit again.
-                self.transition(task, "changes_requested", "review_coverage")
+                settle("verified")
             else:
-                self.transition(task, "changes_requested", "unresolved_findings")
+                # Keep the cause even when this was the last permitted round.
+                kind = "review_coverage" if task_review.clean_verdict(report) else "unresolved_findings"
+                last["review_issue"] = "incomplete" if report["verdict"] == "incomplete" else kind
+                if task["round"] >= task["limits"]["max_review_rounds"]:
+                    settle("blocked", "review_limit")
+                else:
+                    settle("changes_requested", kind)
         else:
             task["evidence"] = last["before"] if task["current"]["access"] == "read" else last["after"]
             task.pop("repair_base", None)
@@ -929,22 +950,22 @@ class Coordinator:
                     # attempt never wrote files. Audit the actual publication.
                     task["original"] = deepcopy(last["before"])
                 task["implementer"] = task["current"]
-                self.transition(task, "execution_done")
+                settle("execution_done")
                 extra = sorted(set(report["artifacts"]) - set(task["paths"]))
                 if not task["paths"] or extra:
                     if "report_ref" not in last:
                         task["unverified_artifacts"] = extra
-                    self.transition(task, "needs_scope", "missing_scope",
-                                    "Check the live workspace and explicitly supply all paths for review")
+                    settle("needs_scope", "missing_scope",
+                           "Check the live workspace and explicitly supply all paths for review")
                 else:
                     self.review(task)
             else:
-                self.transition(task, "verified")
+                settle("verified")
         self.advance()
 
-    def review(self, task):
+    def review(self, task, operation="auto_review"):
         if self.pool.closed or self.pool.quarantine:
-            self.transition(task, "unknown", "service_interrupted")
+            self.transition(task, "unknown", "service_interrupted", operation=operation)
             return
         try:
             policy = self.policy()
@@ -953,11 +974,11 @@ class Coordinator:
                      if task.get("parent_revision") else policy.resolve(task["route"]["review_capability"]))
             require(route.get("access") == "read", "Review must use a reader")
         except (ValueError, OSError) as error:
-            self.transition(task, "blocked", "review_policy", str(error)[:500])
+            self.transition(task, "blocked", "review_policy", str(error)[:500], operation=operation)
             return
         task.update(phase="review", current=route, fallback=fallback(policy, route), retry=0,
                     round=task["round"] + 1)
-        self.schedule(task)
+        self.schedule(task, operation)
 
     def stable_workspace(self):
         # Control requests and record(publishing=True) hold pool.lock. Keep the
@@ -1055,7 +1076,8 @@ class Coordinator:
             # The worker thread can already be reserved while waiting for this lock.
             require(task["task_id"] not in self.pool.active, "Already starting")
             self.pool.cancel(task["task_id"])
-        revisions.append(dict(at=time.time(), reason=note, status=status, route=old, paths=task["paths"],
+        revisions.append(dict(at=time.time(), run_id=self.service.run_id, reason=note, status=status,
+                              route=old, paths=task["paths"],
                               task=task["task"], depends_on=task["depends_on"], parallel=task.get("parallel", False)))
         if repair:
             task["repair_base"] = task["evidence"]
@@ -1072,7 +1094,7 @@ class Coordinator:
                     paths=paths, depends_on=deps, parallel=parallel, override=override, effort=effort, reason=note,
                     retry=0, fallback=fallback(policy, route), work_fallback=fallback(policy, route))
         task["messages"].append(note)
-        self.transition(task, "waiting")
+        self.transition(task, "waiting", operation="replan")
 
     def control(self, task, args):
         op, status = args.get("operation"), task["status"]
@@ -1081,7 +1103,7 @@ class Coordinator:
         elif op == "cancel":
             require(status not in FAILED | {"completed"}, "Task already ended")
             running = self.pool.cancel(task["task_id"])
-            self.transition(task, "cancelling" if running else "cancelled")
+            self.transition(task, "cancelling" if running else "cancelled", operation=op)
         elif op == "scope":
             require(status == "needs_scope", "No scope requested")
             paths = validate_paths(args.get("paths"))
@@ -1102,7 +1124,7 @@ class Coordinator:
             task.pop("unverified_artifacts", None)
             task["messages"].append(note)
             task.update(paths=paths, evidence=current)
-            self.review(task)
+            self.review(task, op)
         elif op == "confirm":
             require(status == "verified", "Task has not passed verification")
             if task.get("parent_revision"):
@@ -1113,11 +1135,11 @@ class Coordinator:
                 require(parent.get("ready") and not parent.get("active"), "Check parent workspace lease")
                 if (task.get("parent_revision") and self.parent({})["revision"] != task["parent_revision"]
                         or not self.fresh(task)):
-                    self.transition(task, "stale", "inputs_changed")
+                    self.transition(task, "stale", "inputs_changed", operation=op)
                 else:
                     self.check_approved(task)
                     task["acceptance_evidence"] = note
-                    self.transition(task, "completed")
+                    self.transition(task, "completed", operation=op)
                     if task.get("parent_revision"):
                         self.accept_parent_review(task)
         elif op in ("repair", "recheck"):
@@ -1145,9 +1167,9 @@ class Coordinator:
                     task.update(evidence=self.review_evidence(task["paths"]))
                     task["messages"].append(note)
             if op == "repair":
-                self.schedule(task)
+                self.schedule(task, op)
             else:
-                self.review(task)
+                self.review(task, op)
         elif op in ("reply", "retry"):
             require(status == ("needs_input" if op == "reply" else "failed"), "Invalid state for this operation")
             require(len(task["attempts"]) < 16, "Attempt limit reached")
@@ -1159,7 +1181,7 @@ class Coordinator:
                         "Inspect live edits. Cannot replay a started writer")
                 task["repair_base"] = last["after"]
             task["messages"].append(message(args.get("message")))
-            self.schedule(task)
+            self.schedule(task, op)
         else:
             raise ValueError("Unknown task operation")
         self.advance()

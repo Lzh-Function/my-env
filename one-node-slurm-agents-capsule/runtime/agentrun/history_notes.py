@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 
+import safe_files
 from history_export import history_root
 from history_index import RUN_TIME, history_json, first_request, load_titles, log_lines, one_line
 from obsidian_note import FORMAT, GUIDES, obsidian_body, zone
@@ -83,6 +84,8 @@ def frontmatter(conversation, label, host=""):
         "date": f"{conversation.begin:%Y-%m-%dT%H:%M:%S}" if conversation.begin else iso_time(first["run_id"]),
         "last_active": conversation.last_active.strftime("%Y-%m-%dT%H:%M:%S") if conversation.last_active else None,
         "agent": latest["agent"], "host": host or None, "mode": conversation.metadata.get("mode"), "repo": latest["repo"],
+        "role": "orchestrator" if conversation.orchestrator else None,
+        "plan_count": len({p["plan_id"] for p in conversation.records["plans"]}),
         "title": label, "run_id": first["run_id"],
         "runs": [row["run_id"] for row in conversation.runs] if conversation.resumes else None,
         "resumes": conversation.resumes or None,
@@ -97,12 +100,8 @@ def frontmatter(conversation, label, host=""):
     return "---\n" + "\n".join(lines) + f"\ntags: [{tags}]\n---\n"
 
 
-def write_private(path, text):
-    temporary = path.with_name("." + path.name + ".tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(text)
-    temporary.replace(path)
+def write_private(path, text, root=None):
+    safe_files.write(path, text, root or path.parent)
 
 
 FRONTMATTER_FIELD = re.compile(r"^(archive_id|conversation_id):[ \t]*(.*?)[ \t]*$", re.MULTILINE)
@@ -139,6 +138,8 @@ def find_notes(directory):
         for file in files:
             if file.endswith(".md") and not file.startswith("."):
                 path = Path(root) / file
+                if not safe_files.no_links(path, directory) or not path.is_file():
+                    continue
                 identity = note_identity(path)
                 if identity:
                     found.setdefault(identity[0], []).append((identity[1], path.relative_to(directory).as_posix()))
@@ -158,7 +159,14 @@ def export_markdown(found, directory, hidden=()):
     """
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     state_path = directory / EXPORT_STATE
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    state = json.loads(safe_files.read(state_path, directory, single_link=True)) if state_path.is_file() else {}
+    if not isinstance(state, dict) or not all(isinstance(v, dict) for v in state.values()):
+        raise ValueError("書き出し記録の形式を確認してください")
+    for entry in state.values():
+        name = entry.get("file")
+        if (not isinstance(name, str) or not name.endswith(".md") or Path(name).is_absolute()
+                or ".." in Path(name).parts or not safe_files.no_links(directory / name, directory)):
+            raise ValueError("書き出し記録のノート名を確認してください")
     scanned = None
     host = saved_host()
 
@@ -224,6 +232,8 @@ def export_markdown(found, directory, hidden=()):
                 taken.add(located)
         version = {"updated_at": latest["updated_at"], "source": latest["archive_id"], "format": FORMAT,
                    "host": host or None}
+        if conversation.resumes:
+            version["previous_updates"] = [row["updated_at"] for row in conversation.runs[:-1]]
         if previous and previous.get("renamed"):
             name = previous["file"]  # the name the user gave it stays
         else:
@@ -244,11 +254,11 @@ def export_markdown(found, directory, hidden=()):
         header = ARCHIVE_HEADER.match(latest["markdown"])
         if not header:
             raise ValueError(f"unexpected archive layout: {latest['archive_id']}")
-        (directory / name).parent.mkdir(parents=True, exist_ok=True)
         tasks = conversation.tasks if conversation.orchestrator else None
-        body = obsidian_body(latest["markdown"][header.end():], tz, tasks)
+        report_archive = latest["archive_id"] if conversation.metadata.get("orchestration_format") else None
+        body = obsidian_body(latest["markdown"][header.end():], tz, tasks, conversation.records, report_archive)
         write_private(directory / name, frontmatter(conversation, label, host)
-                      + "\n" + with_session_log(body, conversation))
+                      + "\n" + with_session_log(body, conversation), directory)
         if previous and previous["file"] != name:
             (directory / previous["file"]).unlink(missing_ok=True)  # the title changed
             taken.discard(previous["file"])

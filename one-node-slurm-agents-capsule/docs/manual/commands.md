@@ -66,6 +66,10 @@ agentrun list-runs
 agentrun open-run [RUN_DIR]
 agentrun verify-run [RUN_DIR|--run-id RUN_ID]
 agentrun history [RUN_ID|RUN_DIR] [--watch]
+agentrun history list [--agent A] [--repo TEXT] [--limit N]
+agentrun history search WORD... [--agent A] [--repo TEXT] [--limit N]
+agentrun history report RUN_ID TASK_ID ATTEMPT [--agent A] [--repo TEXT]
+agentrun history export-md DIR [--live] [--agent A] [--repo TEXT]
 agentrun reviews [RUN_ID|RUN_DIR] [NO] [--follow] [--reviewer NAME]
 agentrun delegations [RUN_ID|RUN_DIR]          # 別のエージェントに任せた作業（agent-delegate）。再開をまたいで保存した前の run の分も
 agentrun delegations show RUN_ID|RUN_DIR ID     # 1 件のランタイムの記録と result.md

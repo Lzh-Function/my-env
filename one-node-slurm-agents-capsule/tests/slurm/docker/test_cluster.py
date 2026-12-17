@@ -639,6 +639,30 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(markdown.count("\n## Orchestration: "), count)
                 self.assertEqual([t["status"] for t in metadata["orchestration"]], ["completed"] * count)
                 self.assertEqual({t["route"]["agent"] for t in metadata["orchestration"]}, set(AGENTS))
+                self.assertEqual(metadata["warnings"], [])
+                self.assertEqual([(p["plan_id"], p["status"]) for p in metadata["orchestration_plans"]],
+                                 [("matrix", "open"), ("matrix", "closed")])
+                edits = metadata["orchestration_parent"]
+                self.assertTrue(any("direct.txt" in e.get("added_paths", []) for e in edits))
+                self.assertEqual(edits[-1]["kind"], "cleared")
+                self.assertTrue(any(n.get("process") == "cell64" and n.get("exit_code") == 1
+                                    for n in metadata["orchestration_notifications"]))
+                audit, = [t for t in metadata["orchestration"] if t.get("parent_review")]
+                self.assertEqual(audit["parent_revision"], edits[-1]["revision"])
+                self.assertEqual(audit["confirmed_run_id"], metadata["run_id"])
+                self.assertEqual(audit["attempts"][0]["run_id"], metadata["run_id"])
+                self.assertEqual(audit["events"][-1]["status"], "completed")
+                listing = self.cli(repo, "history", "search", "Coordinate three readers", "cell64",
+                                   "--agent", agent, "--repo", str(repo)).stdout
+                self.assertIn(metadata["run_id"], listing)
+                report = self.cli(repo, "history", "report", metadata["archive_id"], audit["task_id"], "1")
+                self.assertEqual(json.loads(report.stdout)["verdict"], "approve")
+                vault = Path(tempfile.mkdtemp(dir="/shared/work"))
+                self.cli(repo, "history", "export-md", vault, "--repo", str(repo))
+                note, = vault.glob("*.md")
+                text = note.read_text()
+                for expected in ("## Orchestration", "Coordinate three readers", "親の作業の監査", "cell64"):
+                    self.assertIn(expected, text)
                 if agent == "codex":
                     follow = next(t for t in metadata["orchestration"] if t["replans"])
                     self.assertEqual(len(follow["depends_on"]), 2)

@@ -9,16 +9,22 @@ RUN` would (the end-of-session save later replaces that snapshot with the full c
 
 import argparse
 import json
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import history_context
+import history_delivery
 import history_orchestration
+import history_reports
 from common_util import short_path
-from inbox import PREFIXES as MESSAGE_PREFIXES
+from history_context import subagent_parent
 from history_export import SECTION_HEAD, TURN_STAMP as TURN_TIME, archive_key, chronological, history_root, run_file
 from obsidian_note import zone
 from sessions import safe_text
@@ -46,7 +52,7 @@ def spoken(text):
     text = text.strip()
     if not text or (text.startswith(CAPSULE_PROMPTS) and INTERACTIVE_PROMPT in text):
         return False
-    if text.startswith(MESSAGE_PREFIXES):
+    if history_delivery.relay_kind(text) or history_delivery.native_wake(text):
         return False  # a message the terminal relay typed in (inbox.py), not typed by the person
     command = COMMAND.search(text) if text.startswith("<") else None
     if command:
@@ -184,24 +190,9 @@ def section_metadata(text):
     found = FIRST_FENCE.search(text)
     try:
         value = json.loads(found.group(2)) if found else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
-
-
-def subagent_parent(provider, metadata):
-    """None for a session the person talks to; else the ID of the conversation that started it ("" if unknown)."""
-    if provider == "claude":
-        file = str(metadata.get("file", ""))
-        if "/subagents/" in file:
-            return Path(file).parent.parent.name
-        return "" if metadata.get("isSidechain") is True else None
-    if provider == "codex":
-        source = metadata.get("source")
-        if metadata.get("parent_thread_id") or (isinstance(source, dict) and "subagent" in source):
-            return str(metadata.get("parent_thread_id") or "")
-        return None
-    return "" if metadata.get("started_by") else None
 
 
 CLEARED = re.compile(r"<command-name>/(?:clear|new)</command-name>")
@@ -302,13 +293,22 @@ def split_conversations(markdown, groups):
             when = first_time(text)
             if text.startswith("## Review: "):
                 when = reviewer_times.get(str(section_metadata(text).get("session_id")))
-            elif text.startswith(("## Delegation: ", "## Orchestration: ")):
+            elif text.startswith(("## Delegation: ", "## Orchestration: ", "## Orchestration ")):
                 # Its own messages are not in the archive: it goes with the conversation that started it.
                 created = section_metadata(text).get("created_at")
                 when = moment(created) if isinstance(created, str) else None
             owner = active_at(when)
         parts[owner].append(text)
     return {owner: header + "".join(texts) for owner, texts in parts.items()}
+
+
+def orchestration_sections(markdown):
+    """A heading pasted in an older transcript cannot stand in for a collected record."""
+    sections = {}
+    for section in sections_of(markdown)[1]:
+        if section.startswith("## Orchestration"):
+            sections.setdefault(section.partition("\n")[0], []).append(section_metadata(section))
+    return sections
 
 
 class Conversation:
@@ -325,12 +325,30 @@ class Conversation:
         # Set on the conversations split from one run by /clear: (number, conversation ID, count).
         self.part = part
         self.tasks = self.metadata.get("orchestration", [])
-        if part and self.tasks:
-            # Use only host-collected records. A pasted task in a CLI transcript is not a task.
-            ids = {section.split("\n", 1)[0] for section in sections_of(self.latest["markdown"])[1]
-                   if section.startswith("## Orchestration: ")}
-            self.tasks = [t for t in self.tasks if "## Orchestration: " + t["task_id"] in ids]
-        self.orchestrator = bool(self.tasks) or self.metadata.get("role") == "orchestrator"
+        self.report_hits = []
+        # A resumed launch may no longer have the previous run's local
+        # journals. Preserve the copies already captured in the host index.
+        merged = {k: {} for k in history_context.KINDS}
+        for row in self.runs:
+            meta = self.metadata if row is self.latest else json.loads(row["metadata_json"])
+            if part:
+                sections = orchestration_sections(row["markdown"])
+                if row is self.latest:
+                    self.tasks = [t for t in self.tasks if t in sections.get("## Orchestration: " + t["task_id"], ())]
+            for kind, collected in merged.items():
+                for record in meta.get("orchestration_" + kind, []):
+                    if part and record not in sections.get(history_context.heading(kind, record), ()):
+                        continue
+                    if kind == "plans":
+                        key = record["plan_id"], record["revision"]
+                    elif kind == "notifications":
+                        key = record["run_id"], record["id"]
+                    else:
+                        key = record["run_id"], record["kind"], record.get("revision"), record["created_at"]
+                    collected[key] = record
+        self.records = {k: sorted(rows.values(), key=lambda r: r["created_at"]) for k, rows in merged.items()}
+        self.orchestrator = bool(self.tasks or self.records["plans"] or self.records["parent"]
+                                 or self.metadata.get("role") == "orchestrator")
         # The time span of a conversation split by /clear, for its session log lines: (from, until).
         self.window = (None, None)
 
@@ -412,9 +430,14 @@ class Conversation:
 
     @property
     def last_active(self):
-        """When the conversation last moved: its newest message, else when its newest run started."""
+        """Most recent message or orchestration activity, falling back to launch time."""
         if not hasattr(self, "_last_active"):
             newest = last_time(self.latest["markdown"])
+            for rows in (self.tasks, *self.records.values()):
+                for item in rows:
+                    when = moment(item.get("updated_at") or item["created_at"])
+                    if when and (newest is None or when > newest):
+                        newest = when
             if newest is None:
                 stamp = RUN_TIME.match(self.latest["run_id"])
                 # Run IDs are the launch host's clock; show them as they are, like the start time.
@@ -425,6 +448,8 @@ class Conversation:
     @property
     def noise(self):
         """No one ever asked anything: only agentrun's own interactive start prompt (or nothing)."""
+        if self.tasks or any(self.records.values()):
+            return False  # Preserve real work even when the native transcript is missing.
         return not any(spoken(text) for row in self.runs for text in worker_turns(row["markdown"]))
 
     def label(self, titles=None):
@@ -441,10 +466,27 @@ class Conversation:
         return ""
 
     def contains(self, words):
+        self.report_hits = []
         if not words:
             return True
         texts = [self.session_log_text.lower()] + [row["markdown"].lower() for row in self.runs]
-        return all(any(word.lower() in text for text in texts) for word in words)
+        missing = {word for word in words if not any(word.lower() in text for text in texts)}
+        if missing and self.tasks and self.metadata.get("orchestration_format"):
+            try:
+                target = self.target
+            except (OSError, ValueError):
+                return False
+            for task_id, number, matches in history_reports.hits(self.tasks, target, missing):
+                if matches & missing:
+                    self.report_hits.append((task_id, number))
+                    missing -= matches
+                    if not missing:
+                        break
+        return not missing
+
+    @property
+    def target(self):
+        return history_reports.storage(history_root(), self.latest["archive_id"], self.latest["session_key"])
 
 
 def conversations(db, words, agent, repo, noise=False):
@@ -452,11 +494,14 @@ def conversations(db, words, agent, repo, noise=False):
     return both_kinds(db, words, agent, repo)[1 if noise else 0]
 
 
-def both_kinds(db, words, agent, repo):
+def both_kinds(db, words, agent, repo, archive_id=None):
     """(shown, hidden): the matching conversations, split by noise, each most recently used first."""
     query = ("SELECT archive_id, run_id, run_parent, agent, repo, session_key, markdown_path, metadata_json, "
              "markdown, updated_at FROM conversations WHERE 1=1")
     params = []
+    if archive_id:
+        query += " AND archive_id = ?"
+        params.append(archive_id)
     if agent:
         query += " AND agent = ?"
         params.append(agent)
@@ -502,6 +547,14 @@ def show(found, words, limit):
         print(f"    最終更新: {when}{resumed}")
         if conversation.orchestrator:
             print("    " + history_orchestration.counts(conversation.tasks))
+        summary = history_orchestration.context_counts(conversation.records)
+        if summary:
+            print("    " + summary)
+        if conversation.records["plans"]:
+            plan = conversation.records["plans"][-1]
+            print("    直近の計画: " + one_line(f"{plan['plan_id']} ({plan['status']}) " + plan.get("goal", ""), 80))
+        for task_id, number in conversation.report_hits:
+            print(f"    報告全文に一致: agentrun history report {latest['archive_id']} {task_id} {number}")
         request = first_request(latest["markdown"])
         if request:
             print("    最初の依頼: " + one_line(request, 70))
@@ -549,6 +602,33 @@ def find_conversation(found, ident):
     return matches[0]
 
 
+def report(found, ident, task_id, number):
+    """Return only the selected public report, with an integrity check for sidecars."""
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,144}(?:~[1-9][0-9]*)?", ident)
+            or not history_orchestration.TASK_ID.fullmatch(task_id) or not re.fullmatch(r"[1-9][0-9]{0,5}", number)):
+        raise ValueError("history report RUN_ID TASK_ID ATTEMPT（試行番号は 1 から）")
+    # The command in a note includes the project-specific archive ID. The
+    # task ID disambiguates the /clear parts of that same archive.
+    exact = [c for c in found if c.latest["archive_id"] == ident]
+    candidates = exact or [find_conversation(found, ident)]
+    matches = [(c, t) for c in candidates for t in c.tasks if t["task_id"] == task_id]
+    if len(matches) != 1 or int(number) > len(matches[0][1]["attempts"]):
+        raise ValueError("指定した会話に該当するタスクまたは試行がありません")
+    conversation, task = matches[0]
+    if not conversation.metadata.get("orchestration_format"):
+        raise ValueError("旧形式の報告は抜粋の可能性があります。元の run を agentrun history RUN_ID で再収集してください")
+    item = task["attempts"][int(number) - 1]
+    if "report_ref" in item:
+        ref = item["report_ref"]
+        if (not isinstance(ref, dict) or type(ref.get("report_attempt")) is not int
+                or ref["report_attempt"] != int(number)):
+            raise ValueError("報告と試行番号が一致しません")
+        return history_reports.read(conversation.target, ref)
+    if item.get("truncated") or item.get("report_unavailable") or "summary" not in item:
+        raise ValueError("この試行の報告全文は保存されていません。元の run が残っていれば再収集してください")
+    return {k: item[k] for k in ("status", "summary", "verdict", *history_reports.LISTS) if k in item}
+
+
 def rename(found, ident, name, clear):
     conversation = find_conversation(found, ident)
     name = " ".join(safe_text(name).split())
@@ -580,8 +660,28 @@ def choices(found, limit):
         resumed = f"（resume {conversation.resumes} 回）" if conversation.resumes else ""
         when = f"  最終更新 {conversation.last_active:%m-%d %H:%M}" if conversation.last_active else ""
         when_started = f"{conversation.begin:%Y-%m-%d %H:%M}" if conversation.begin else started(conversation.first["run_id"])
-        print(f"{conversation.ident}\t{when_started}  "
+        mode = "[orchestrator]  " if conversation.orchestrator else ""
+        print(f"{conversation.ident}\t{when_started}  {mode}"
               f"{Path(conversation.latest['repo']).name}  {one_line(label, 50)}{resumed}{when}\t{current}")
+
+
+def report_choices(found, limit):
+    """Only IDs and single-line labels go to the wizard. Fetch one report on selection."""
+    for conversation in found:
+        repo = Path(conversation.latest["repo"]).name
+        if not conversation.metadata.get("orchestration_format"):
+            continue
+        for task in reversed(conversation.tasks):
+            for number, item in reversed(list(enumerate(task["attempts"], 1))):
+                if "summary" not in item or item.get("report_unavailable"):
+                    continue
+                decision = item.get("review_issue") or item.get("error_kind") or item.get("outcome") or item["status"]
+                label = (f"{one_line(repo, 32)}  {one_line(task['plan_id'], 32)}  {task['task_id']}  #{number}  "
+                         f"{item['agent']} {item['phase']} {decision}  {one_line(item['summary'], 36)}")
+                print(f"{conversation.latest['archive_id']}\t{task['task_id']}\t{number}\t{one_line(label, 240)}")
+                limit -= 1
+                if not limit:
+                    return
 
 
 def running_runs(parent):
@@ -618,14 +718,16 @@ def save_running(parent):
 def main():
     from history_notes import export_markdown, host_command
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("list", "search", "export-md", "rename", "choices", "host"))
+    parser.add_argument("action", choices=("list", "search", "report", "export-md", "rename",
+                                             "choices", "report-choices", "host"))
     parser.add_argument("words", nargs="*",
-                        help="search words, the target directory for export-md, RUN_ID NEW NAME for rename, "
+                        help="search words, RUN_ID TASK_ID ATTEMPT for report, DIR for export-md, RUN_ID NEW NAME for rename, "
                              "or [set NAME | unset] for host")
     parser.add_argument("--clear", action="store_true", help="rename: go back to the title the agent wrote")
     parser.add_argument("--agent", choices=("claude", "codex", "antigravity"))
     parser.add_argument("--repo", default="", help="only conversations whose repository path contains this text")
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--pager", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--live", action="store_true",
                         help="export-md: save running sessions first, so they are written as they are now")
     options = parser.parse_args()
@@ -633,6 +735,8 @@ def main():
         parser.error("list takes no words; use search")
     if options.action == "search" and not options.words:
         parser.error("search needs at least one word")
+    if options.action == "report" and len(options.words) != 3:
+        parser.error("usage: history report RUN_ID TASK_ID ATTEMPT")
     if options.action == "export-md" and len(options.words) != 1:
         parser.error("export-md needs exactly one target directory")
     if options.action == "rename" and (not options.words or (options.clear and len(options.words) != 1)):
@@ -648,20 +752,34 @@ def main():
         save_running(Path.cwd() / ".agent-runs")
     db = connect()
     if db is None:
-        if options.action == "rename":
+        if options.action in ("rename", "report"):
             raise ValueError("保存された会話はまだありません（" + str(history_root()) + "）")
-        if options.action != "choices":  # the wizard reads choices as data: print nothing
+        if options.action not in ("choices", "report-choices"):  # the wizard reads choices as data
             print("保存された会話はまだありません（" + str(history_root()) + "）。")
         return 0
     words = options.words if options.action == "search" else []
     try:
-        found, hidden = both_kinds(db, words, options.agent, options.repo)
+        # A command copied from an older note must keep naming that snapshot
+        # even after more runs of the same conversation have been archived.
+        archive_id = None
+        if options.action == "report" and db.execute("SELECT 1 FROM conversations WHERE archive_id = ?",
+                                                    (options.words[0],)).fetchone():
+            archive_id = options.words[0]
+        found, hidden = both_kinds(db, words, options.agent, options.repo, archive_id)
         if options.action != "export-md":
             hidden = []
     finally:
         db.close()
     if options.action == "export-md":
         export_markdown(found, Path(options.words[0]).expanduser().resolve(), hidden)
+    elif options.action == "report":
+        body = json.dumps(report(found, *options.words), ensure_ascii=False, indent=2)
+        if options.pager and sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb" and shutil.which("less"):
+            subprocess.run(["less", "-FX"], text=True, input=body + "\n", check=False)
+        else:
+            print(body)
+    elif options.action == "report-choices":
+        report_choices(found, options.limit)
     elif options.action == "rename":
         rename(found, options.words[0], " ".join(options.words[1:]), options.clear)
     elif options.action == "choices":

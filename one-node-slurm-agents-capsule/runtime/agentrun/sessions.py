@@ -96,6 +96,9 @@ def init(run, agent, repo, mode, source=None, switched_from=None):
             raise ValueError("再開可能な会話履歴がありません")
         # 強制終了で finalize が走らなかった元 run の ID もここで確定する。
         old.update(native_id=session["id"], native_cli=session["cli"])
+        # The next launch writes into the same native transcript and coordinator
+        # store. A later export of the source must stop at the first resume.
+        old.setdefault("history_until", data["created_at"])
         save(source, old)
         data.update(session_key=old["session_key"], parent_run_id=old["run_id"],
                     native_id=session["id"], native_cli=session["cli"])

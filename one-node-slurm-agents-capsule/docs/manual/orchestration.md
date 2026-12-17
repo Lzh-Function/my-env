@@ -78,7 +78,7 @@ agentrun assist --agent claude --role orchestrator
 
 ## 親に頼む例
 
-終了後は [Orchestrator の履歴](history.md#orchestrator-の履歴) から、親の会話と委任先の報告・レビューをまとめて確認できます。進行中の会話も `agentrun history export-md DIR --live` で書き出せます。
+終了後は [Orchestrator の履歴](history.md#orchestrator-の履歴) から、計画、親の直接編集、委任・監査の各試行、通知と結果取得、親の受理までを同じ会話で確認できます。長い報告は `agentrun history report RUN_ID TASK_ID 1` のように試行番号を指定して読みます。進行中の会話も `agentrun history export-md DIR --live` で書き出せます。
 
 「通知が再開後に重複する原因を調べて、修正と回帰テスト、日本語マニュアルまでお願い」。進行中も「根拠を見せて」「文書だけ止めて」と伝えられます。親が行う操作は次のとおりです。
 

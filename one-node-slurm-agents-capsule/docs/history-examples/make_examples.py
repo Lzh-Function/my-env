@@ -117,6 +117,7 @@ def orchestration(run, store):
                 "summary": summary,
                 "verdict": "request_changes" if findings else "approve",
                 "findings": findings,
+                "checked_paths": [path],
             },
         }
 
@@ -140,6 +141,26 @@ def orchestration(run, store):
     }
     folder = store / "reviewers/orchestration"
     folder.mkdir()
+    start = task["created_at"]
+    for index, attempt in enumerate(task["attempts"]):
+        attempt.update(run_id=run.name, started_at=start + index * 8,
+                       ended_at=start + index * 8 + attempt["elapsed"],
+                       operation=("submit", "auto_review", "repair", "auto_review")[index],
+                       outcome=("execution_done", "changes_requested", "execution_done", "verified")[index])
+    task.update(updated_at=start + 34, updated_run_id=run.name)
+    plan = dict(plan_id="figure-2", revision=1, updated_at=start - 1, status="open",
+                goal="図2の凡例を読みやすくする", decisions="グラフの右外に置く",
+                acceptance="保存した画像で凡例が切れない", next_steps="再描画して結果を確認")
+    closed = dict(plan, revision=2, updated_at=start + 35, status="closed", next_steps="確認済み")
+    write_jsonl(run / "orchestration/plans.jsonl", [plan, closed])
+    ident = "20261120T110050000000-123456"
+    notice = dict(id=ident, kind="delegate", text="Task finished", delegation=key, phase="review",
+                  outcome="verified", review_round=2, created_at=start + 28, via="hook-stop", delivered_at=start + 29)
+    inbox = run / "live/inbox/delivered"
+    inbox.mkdir(parents=True)
+    (inbox / (ident + ".json")).write_text(json.dumps(notice))
+    (run / "live/.notification_progress.json").write_text(
+        json.dumps({ident: {"visible": start + 30, "read": start + 32, "resolved": start + 34}}))
     (folder / "tasks.json").write_text(json.dumps({"tasks": {key: task}}))
 
 
@@ -213,7 +234,7 @@ def main(out=HERE):
     with tempfile.TemporaryDirectory(prefix="agentrun-history-examples-") as name:
         temp = Path(name).resolve()
         env = dict(os.environ, AGENTRUN_HISTORY_DIR=str(temp / "history"), AGENTRUN_TIMEZONE="Asia/Tokyo")
-        os.environ.update(AGENTRUN_HISTORY_DIR=env["AGENTRUN_HISTORY_DIR"])
+        os.environ.update(AGENTRUN_HISTORY_DIR=env["AGENTRUN_HISTORY_DIR"], AGENTRUN_TIMEZONE=env["AGENTRUN_TIMEZONE"])
         here = os.getcwd()
         os.chdir(temp)  # recorded as the folder agentrun was started from
         try:

@@ -544,10 +544,11 @@ wizard_history() {
     local list='一覧を見る（新しい順）' search='キーワードで検索する' export='Markdown として書き出す（Obsidian など向け）'
     local rename='会話の名前を変える' schedule='毎日の自動書き出しを設定する（cron）'
     local host='書き出すノートに入れるマシンの名前（host）'
+    local report='Orchestrator の委任・監査の報告を読む'
     local choice rc filter words directory
     while :; do
         rc=0
-        choice="$(wizard_select '会話履歴 — 保存した全プロジェクトの会話が対象です' "$list" "$search" "$rename" "$export" "$schedule" "$host")" || rc=$?
+        choice="$(wizard_select '会話履歴 — 保存した全プロジェクトの会話が対象です' "$list" "$search" "$rename" "$export" "$schedule" "$host" "$report")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$list")
@@ -566,6 +567,7 @@ wizard_history() {
             "$rename") wizard_history_rename || rc=$? ;;
             "$schedule") wizard_history_schedule || rc=$? ;;
             "$host") wizard_history_host || rc=$? ;;
+            "$report") wizard_history_report || rc=$? ;;
             "$export")
                 directory="$(wizard_export_dir)" || rc=$?
                 [ "$rc" -ne 10 ] || continue
@@ -580,6 +582,29 @@ wizard_history() {
                 else rc=$?; fi ;;
         esac
         wizard_menu_rc "$rc" || return $?
+    done
+}
+
+wizard_history_report() {
+    local archive task attempt label choice index rc=0
+    local -a archives=() tasks=() attempts=() labels=()
+    while IFS=$'\t' read -r archive task attempt label; do
+        [ -n "$label" ] || continue
+        archives+=("$archive") tasks+=("$task") attempts+=("$attempt")
+        labels+=("$(( ${#labels[@]} + 1 )). $label")
+    done < <(wizard_python history_index.py report-choices --limit 40)
+    if [ "${#labels[@]}" -eq 0 ]; then
+        wizard_banner '保存された委任・監査の報告はまだありません。'
+        return $?
+    fi
+    choice="$(wizard_select '報告を選んでください（最近の会話から最大 40 件）' "${labels[@]}")" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    for index in "${!labels[@]}"; do
+        if [ "${labels[$index]}" = "$choice" ]; then
+            wizard_exec '委任・監査の報告（記録されたデータ）' wizard_python history_index.py report \
+                "${archives[$index]}" "${tasks[$index]}" "${attempts[$index]}" --pager
+            return $?
+        fi
     done
 }
 
