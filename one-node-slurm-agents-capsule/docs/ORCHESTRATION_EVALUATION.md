@@ -120,6 +120,14 @@ An offline test ran the parallel parent and procwatch hooks using the three CLI 
 
 In each isolated mount namespace, the test replaced the files in the mounted directories while retaining the session and the abandoned reservation from `c9a359a`. The same parent's Stop event cleared the reservation. Both `pwd` and writing the TeX table then succeeded. This checks new hook invocations and leaves already-running service code outside the test. The Slurm matrix exercises the registered extension with each fixture CLI, checks the table bytes, omits Post on denial and verifies that another active command keeps its reservation.
 
+## Supplemental evidence and image reviews
+
+On 2026-12-18, offline tests used fixture providers with all nine combinations of Claude Code, Codex and agy as parent and reviewer. Each parent could attach a CSV and two PNGs to a pending review on the original task. The local Slurm and Apptainer cluster also exercised all three parents with nine images, two groups and an explicit final confirmation. These tests check file delivery, scope and workflow decisions. They do not measure a model's visual judgment.
+
+A separate upgrade check created a pending review with the service from `e128260`. Its reviewer received only `README.md` after a reply with extra paths. The updated service reopened the same ledger and accepted one CSV and 45 synthetic PNGs (32,720,739 bytes in total). Six fresh reviewer sessions covered all 45 images exactly once, with the CSV in every group. The task completed in one review round with only the original edit.
+
+The regression tests hold the last group open and check that the parent can read unrelated files while confirmation and dependent work remain pending. They also interrupt the second group and simulate a timeout on group 17 of 17. A deliberate retry resumes the unfinished group. Replacing evidence or changing an accepted prerequisite invalidates earlier approvals. The [operating guide](manual/orchestration.md#監査に生成物を追加する) covers attachment limits and recovery.
+
 ## Reproduction
 
 Run from `one-node-slurm-agents-capsule`. These checks use fixture providers. The last command starts an isolated Docker Compose cluster with real Slurm and Apptainer and requires the [Docker test prerequisites](../tests/slurm/docker/README.md).

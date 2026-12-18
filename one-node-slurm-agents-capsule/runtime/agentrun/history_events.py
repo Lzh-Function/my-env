@@ -21,7 +21,7 @@ STATUSES = OUTCOMES | {
 }
 OPERATIONS = {
     "submit", "auto_review", "parent_review", "recheck", "repair", "retry", "reply", "replan",
-    "scope", "auto_retry", "fallback", "confirm", "cancel",
+    "scope", "auto_retry", "fallback", "confirm", "cancel", "review_batch",
 }
 ISSUES = {"review_coverage", "unresolved_findings", "incomplete"}
 
@@ -128,6 +128,8 @@ def _operation(attempt, prior, parent_review):
             return "repair"
     elif outcome == "needs_input":
         return "reply"
+    elif outcome == "batch_approved":
+        return "review_batch"
     elif prior.get("error_kind") == "rate_limit":
         if attempt.get("fallback") and not prior.get("fallback"):
             return "fallback"
@@ -139,17 +141,41 @@ def _operation(attempt, prior, parent_review):
     return None
 
 
+def review_batch(raw):
+    """Keep the per-attempt manifest, never the generated files or a later batch plan."""
+    index, total, size = raw["index"], raw["total"], raw["bytes"]
+    paths, ident = raw["paths"], raw["set_id"]
+    if (not _number(index) or not _number(total) or not 1 <= index <= total <= 256
+            or not _number(size) or size > 256 * 1024**2 or not re.fullmatch("[0-9a-f]{64}", ident)
+            or not isinstance(paths, list) or not 1 <= len(paths) <= 256
+            or not all(isinstance(p, str) and p.isprintable() and 0 < len(p.encode()) <= 512
+                       and not set(p.split("/")) & {"", ".", ".."} for p in paths)
+            or len(set(paths)) != len(paths)):
+        raise ValueError("Invalid review batch")
+    return dict(index=index, total=total, bytes=size, paths=paths, set_id=ident)
+
+
 def coverage(raw_attempt, verified_report, item, paths=None):
     """Compare exact verified paths before projection. Older attempts may lack their own scope."""
+    if raw_attempt.get("phase") == "review" and "review_batch" in raw_attempt:
+        try:
+            item["review_batch"] = review_batch(raw_attempt["review_batch"])
+        except (ValueError, KeyError, TypeError):
+            item["invalid_batch"] = True
+            return
     if not verified_report:
         return
     before = raw_attempt.get("before")
     if isinstance(before, dict) and isinstance(before.get("hashes"), dict):
         paths = before["hashes"]
     checked = verified_report.get("checked_paths")
+    if (checked is None and "review_batch" in item and not item.get("report_unavailable")
+            and verified_report.get("status") == "done" and verified_report.get("verdict") == "approve"):
+        checked = []  # Batch reviews always require an explicit list.
     if not isinstance(checked, list) or not isinstance(paths, (list, dict)):
         return
     expected, actual = set(paths), set(checked)
+    expected.update(item.get("review_batch", {}).get("paths", []))
     if expected != actual:
         delta = {}
         for key, names in (("missing", expected - actual), ("extra", actual - expected)):
@@ -226,7 +252,11 @@ def enrich(task, item, events=()):
             elif item["status"] in OUTCOMES and not stale_confirmation:
                 outcome = item["status"]
                 kind = kind or item.get("error_kind")
-        if outcome in OUTCOMES:
+        # A batch is a provider decision only. It never terminates the task
+        # or counts as an additional review round.
+        if attempt.get("invalid_batch") and outcome in ("batch_approved", "verified"):
+            outcome = "unknown"
+        if outcome in OUTCOMES or outcome == "batch_approved":
             attempt["outcome"] = outcome
         if isinstance(kind, str) and KIND.fullmatch(kind):
             attempt["error_kind"] = kind
@@ -247,6 +277,36 @@ def enrich(task, item, events=()):
         if isinstance(run_id, str) and NATIVE_ID.fullmatch(run_id):
             item["confirmed_run_id"] = run_id
     return item
+
+
+def complete_batch_review(attempts):
+    """Earlier rounds, retries and superseded inputs cannot fill gaps in the latest approval."""
+    if not attempts:
+        return True
+    last = attempts[-1]
+    if last.get("invalid_batch") or last.get("outcome") == "batch_approved":
+        return False
+    final = last.get("review_batch")
+    if not final:
+        # Materials remain in scope on reply, retry and recheck. Losing the
+        # last manifest cannot turn a partial audit into a regular approval.
+        return not any("review_batch" in a or a.get("invalid_batch") or a.get("operation") == "review_batch"
+                       or a.get("outcome") == "batch_approved" for a in attempts)
+    needed = final["total"]
+    for attempt in reversed(attempts):
+        batch = attempt.get("review_batch")
+        if (not batch or attempt.get("round") != last.get("round") or batch["set_id"] != final["set_id"]
+                or batch["total"] != final["total"]):
+            return False
+        if batch["index"] == needed + 1:
+            continue  # Earlier question or interrupted attempt for an already accounted group.
+        expected = "verified" if needed == final["total"] else "batch_approved"
+        if batch["index"] != needed or attempt.get("outcome") != expected or attempt.get("review_issue"):
+            return False
+        needed -= 1
+        if not needed:
+            return True
+    return False
 
 
 def counts(tasks):

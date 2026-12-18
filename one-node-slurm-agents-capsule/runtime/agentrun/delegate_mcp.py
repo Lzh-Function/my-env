@@ -102,12 +102,14 @@ def delegate_task(task: str, capability: str, paths: list[str] | None = None, ac
                   size: str | None = None, language: str | None = None, request_id: str | None = None,
                   override: str | None = None, reason: str | None = None, policy_digest: str | None = None,
                   parallel: bool = False, effort: str | None = None, parent_review: bool | None = None,
-                  exclusions: dict[str, str] | None = None) -> dict:
+                  exclusions: dict[str, str] | None = None, evidence_paths: list[str] | None = None) -> dict:
     """Queue a task. Classify size as small, standard or large to select effort automatically.
     Investigations run concurrently on captured files or selected subdirectories, without commands.
     Use delegate_list or delegate_search to narrow broad inputs. Parent tools remain available during analysis.
     Use parallel=True for independent bounded text edits on exact paths, without shell access.
     For delegate_parent review_due, use code_review with parent_review=True on exact paths.
+    For reviews, evidence_paths adds existing files or final-name patterns like plots/fig_*.png.
+    Evidence is separate from edit scope. The service groups images and checks all groups.
     Explain excluded artifacts with exclusions={path: reason}. Verify and confirm before claiming success.
     Identical submissions reuse the receipt. Set a new request_id for intentional repeats.
     Dependencies need parent confirmation."""
@@ -148,9 +150,11 @@ def delegate_task_control(task_id: str, operation: str, message: str | None = No
                           paths: list[str] | None = None, task: str | None = None, depends_on: list[str] | None = None,
                           override: str | None = None, size: str | None = None, effort: str | None = None,
                           parallel: bool | None = None, policy_digest: str | None = None,
-                          exclusions: dict[str, str] | None = None) -> dict:
+                          exclusions: dict[str, str] | None = None, evidence_paths: list[str] | None = None) -> dict:
     """Cancel, reply, retry, scope, repair, recheck, replan or confirm. Confirm with evidence.
     Include all artifacts in scope or give exclusions mapping omitted extra paths to reasons.
+    For a reviewer question, reply on this ID with message and optional evidence_paths (paths is also accepted).
+    Add files or final-name patterns like plots/fig_*.png to reply, scope or recheck. Image groups run automatically.
     Reuse the request_id for retransmission and use a fresh one for each new operation.
     Replan pending work, stale investigations or reviewed findings with a reason in message, optional profile override,
     size and complete replacement dependencies. Keep the scope and assignment after review."""

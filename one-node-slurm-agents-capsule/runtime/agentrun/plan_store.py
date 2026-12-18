@@ -236,6 +236,8 @@ class Plans:
                                          "requires_acceptance", "next_action")}
             item.update(capability=t["route"]["capability"], review_capability=t["route"].get("review_capability"),
                         review_round=t["round"], task=preview(t["task"]), acceptance=preview(t["acceptance"]))
+            if "review_progress" in info:
+                item["review_progress"] = info["review_progress"]
             if t["status"] == "completed":
                 item["conclusion"] = preview(t["acceptance_evidence"])
             rows.append(item)

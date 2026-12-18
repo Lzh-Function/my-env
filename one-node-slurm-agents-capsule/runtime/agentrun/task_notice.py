@@ -5,6 +5,7 @@ import time
 
 import inbox
 import parent_wait
+import review_batches
 import safe_files
 
 CHECK_INTERVAL = 10
@@ -62,6 +63,12 @@ class Notices:
         text = f"Task {key} {phase} {status}"
         if task.get("error_kind"):
             text += " (" + task["error_kind"] + ")"
+        group = {}
+        if phase == "review" and task.get("review_materials"):
+            progress = review_batches.progress(task)
+            if progress["total"] > 1:
+                group = dict(review_group=progress["index"], review_groups=progress["total"])
+                text += f" (review group {progress['index']}/{progress['total']})"
         advice = self.recovery(task)
         if reminder:
             text += ". Latest result not retrieved. Use delegate_task_result now. Do not resubmit this task."
@@ -73,7 +80,7 @@ class Notices:
             notice = inbox.put(self.service.live, "delegate", text, delegation=key, phase=phase,
                                capability=task["current"]["capability"], outcome=status,
                                review_round=task["round"], result_reminder=reminder,
-                               notice_of=self.current(key) if reminder else None)
+                               notice_of=self.current(key) if reminder else None, **group)
         except (inbox.InboxError, OSError):
             # Preserve any original ID while a reminder cannot fit. Retry when space is available.
             if not reminder:

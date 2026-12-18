@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import parent_discovery
+import review_materials
 import safe_files
 import scoped_edits
 import task_report
@@ -100,7 +101,8 @@ def recover_home(service, ident, attempt):
 
 
 def prerequisites_match(repo, spec):
-    return all(matches(repo, paths, expected) for paths, expected in spec.get("prerequisites", ()))
+    return (all(matches(repo, paths, expected) for paths, expected in spec.get("prerequisites", ()))
+            and all(review_materials.matches(repo, plan) for plan in spec.get("prerequisite_materials", ())))
 
 
 def capture(service, spec, route, record):
@@ -114,11 +116,22 @@ def capture(service, spec, route, record):
         spec["paths"] = parent_discovery.expand_inputs(repo, spec["paths"], skipped=skipped)
     remember = route["access"] == "write" and route.get("review_capability") and not spec.get("has_original")
     need_files = route["access"] == "read" or spec.get("parallel") or remember
-    before, files = evidence(repo, spec["paths"], reading=reading, contents=need_files)
+    before, files = evidence(repo, spec["paths"], reading=reading or spec.get("standalone_review", False),
+                             contents=need_files)
     if "repair_base" in spec and before != spec["repair_base"]:
         raise ProviderError("stale", "Files changed before repair. Recheck them.")
+    if spec.get("standalone_review") and before["hashes"] == spec["expected"]["hashes"]:
+        # Captured read-only inputs do not depend on unrelated commits.
+        before = spec["expected"]
     if spec.get("audit") and before != spec["expected"]:
         raise ProviderError("stale", "Files changed before review")
+    if "review_batch" in spec:
+        try:
+            extra = review_materials.capture(repo, spec["review_materials"], spec["review_batch"]["index"] - 1)
+        except (ValueError, OSError) as error:
+            raise ProviderError("stale", "Review materials changed or became inaccessible. Inspect and recheck.") from error
+        require(extra.keys().isdisjoint(files), "Review materials overlap the edit scope")
+        files.update(extra)
     scoped = route["access"] == "write" and spec.get("parallel")
     modes = scoped_edits.file_modes(repo, spec["paths"]) if scoped else None
     rules = project_instructions(repo) if route["access"] == "write" else ""
@@ -134,6 +147,13 @@ def prepare_snapshot(service, spec, peer, directory, before, files, stop, record
         manifest, sections = task_review.inputs(service.store, spec, before, files)
         record(target_id=manifest["target_id"], review_id=manifest["review_id"])
         prompt = task_review.PROMPT
+        if "review_batch" in spec:
+            batch = spec["review_batch"]
+            prompt += (f"\nReview group {batch['index']} of {batch['total']}. The coordinator handles the other "
+                       "groups separately. Inspect the primary files and every supplied reference and image in "
+                       "this group. Inspect the rendered images visually. Never claim to have seen another group. "
+                       "Do not ask for images assigned to other groups. Review only after.hashes for checked_paths. "
+                       "If you cannot view a required image, mark the review incomplete.\n")
     else:
         manifest, sections = before, {"source": files}
         if spec.get("parallel"):
@@ -248,7 +268,7 @@ def run_turn(service, route, spec, stop, record):
             prompt += "\nAssignment:\n" + spec["task"] + "\nAcceptance:\n" + spec["acceptance"]
             # Large selections already have a line-addressable manifest. Do not
             # duplicate a potentially huge path list in the CLI argument vector.
-            scope = json.dumps(spec["paths"], ensure_ascii=False)
+            scope = json.dumps(spec["paths"] + spec.get("review_batch", {}).get("paths", []), ensure_ascii=False)
             if not direct and len(scope.encode()) > 8192:
                 prompt += "\nScope: all exact paths in manifest.json."
             else:
@@ -303,7 +323,11 @@ def run_turn(service, route, spec, stop, record):
         # Always validate again at confirmation, including when this check is deferred.
         try:
             with parent_read(service.runs, service=True):
-                if not matches(service.workspace, spec["paths"], before) or not prerequisites_match(service.workspace, spec):
+                batch = spec.get("review_batch")
+                if (not matches(service.workspace, spec["paths"], before)
+                        or not prerequisites_match(service.workspace, spec)
+                        or (batch and batch["index"] == batch["total"]
+                            and not review_materials.matches(service.workspace, spec["review_materials"]))):
                     record(inputs_changed=True)
         except WorkspaceBusy:
             record(validation_deferred=True)

@@ -2136,6 +2136,8 @@ command_validate() {
         runtime/agentrun/background_watch.py \
         runtime/agentrun/overseer_shared.py \
         runtime/agentrun/review_inputs.py \
+        runtime/agentrun/review_batches.py \
+        runtime/agentrun/review_materials.py \
         runtime/agentrun/history.py \
         runtime/agentrun/history_context.py \
         runtime/agentrun/history_delivery.py \

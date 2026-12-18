@@ -334,10 +334,10 @@ def task_block(task, tz, archive_id):
                 "review_coverage": "監査範囲の不一致", "unresolved_findings": "未解決の指摘",
                 "changes_requested": "変更要求", "needs_scope": "監査範囲の指定待ち", "needs_input": "回答待ち",
                 "execution_done": "実行終了", "unknown": "結果不明", "failed": "失敗", "cancelled": "中止",
-                "stale": "再確認が必要", "blocked": "保留"}
+                "stale": "再確認が必要", "blocked": "保留", "batch_approved": "この組のみ確認済み"}
     operations = {"recheck": "再監査", "repair": "修正", "replan": "再計画", "reply": "回答後の再開",
                   "retry": "再試行", "auto_retry": "自動再試行", "scope": "範囲指定後の監査",
-                  "auto_review": "自動監査", "parent_review": "親の作業の監査"}
+                  "auto_review": "自動監査", "parent_review": "親の作業の監査", "review_batch": "分割監査の続き"}
     role = labels.get(task["capability"], literal(task["capability"]))
     if task.get("parent_review"):
         role = "親の作業の監査"
@@ -384,6 +384,9 @@ def task_block(task, tz, archive_id):
             details.append("エラー " + literal(attempt["error_kind"]))
         if attempt.get("round"):
             details.append(f"第 {attempt['round']} ラウンド")
+        batch = attempt.get("review_batch")
+        if batch:
+            details.append(f"追加資料 {batch['index']}/{batch['total']} 組目")
         if attempt.get("run_id"):
             details.append(f"run `{attempt['run_id']}`")
         for key, label in (("started_at", "開始"), ("ended_at", "終了")):
@@ -400,6 +403,11 @@ def task_block(task, tz, archive_id):
                 details.append(f"{label} {attempt[key]:,} トークン")
         if details:
             body.append("- " + " / ".join(details))
+        if batch:
+            body.append(f"- 追加資料　{len(batch['paths'])} 件、{batch['bytes']:,} バイト "
+                        f"（資料一式 `{batch['set_id'][:12]}`）　" + paths(batch["paths"]))
+        elif attempt.get("invalid_batch"):
+            body.append("- 追加資料の記録が不正なため、対象の組を確認できませんでした。")
         if verdict and verdict != outcome:
             body.append(f"- 監査担当の申告　`{verdict}`")
         for key, label in (("missing", "未確認"), ("extra", "範囲外")):

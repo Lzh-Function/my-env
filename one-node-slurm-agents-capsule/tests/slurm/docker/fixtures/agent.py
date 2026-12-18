@@ -262,12 +262,23 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
         raw = json.loads(raw.splitlines()[0])["message"]["content"]
     if raw.startswith("You are an independent code reviewer."):
         target = json.loads(Path("manifest.json").read_text())
-        assert target["before"]["uncaptured"] == ["direct.txt"]
         assert Path("source/direct.txt").read_text() == "x" * 4150 + "\n"
-        assert not Path("source/code.py").exists()
-        emit_result(str(uuid.uuid4()), dict(status="done", summary="Checked direct edits", questions=[],
-                                           verdict="approve", findings=[], target_id=target["target_id"],
-                                           checked_paths=["direct.txt"]))
+        report = dict(status="needs_input", summary="Need plots", questions=["Show generated plots"],
+                      verdict="incomplete", findings=[], target_id=target["target_id"], checked_paths=["direct.txt"])
+        if "review_batch" in target:
+            batch = target["review_batch"]
+            assert batch["total"] == 2 and batch["index"] in (1, 2)
+            images = range(8) if batch["index"] == 1 else (8,)
+            expected = {"plots/records_long.csv", *(f"plots/fig_task_{i}.png" for i in images)}
+            assert set(batch["paths"]) == expected
+            assert Path("source/plots/records_long.csv").read_text() == "model,score\nexample,1.0\n"
+            assert all(Path(f"source/plots/fig_task_{i}.png").read_bytes().startswith(b"\x89PNG") for i in images)
+            report.update(status="done", verdict="approve", questions=[], summary="Checked direct edits and plots")
+            report["checked_paths"].extend(sorted(expected))
+        checked = set(report["checked_paths"])
+        assert set(target["before"]["uncaptured"]) == checked == set(target["after"]["hashes"])
+        assert {p.relative_to("source").as_posix() for p in Path("source").rglob("*") if p.is_file()} == checked
+        emit_result(str(uuid.uuid4()), report)
         raise SystemExit(0)
     if raw.startswith("Propose scoped text edits."):
         files = json.loads(Path("manifest.json").read_text())["hashes"]

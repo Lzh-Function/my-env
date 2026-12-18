@@ -48,7 +48,7 @@ class DeliveryTests(Base):
         self.assertEqual({}, self.snapshot())
         inbox.put(self.live, "user", SECRET)
         task = inbox.put(self.live, "delegate", SECRET, delegation=TASK, phase="review", outcome="verified",
-                         capability="code_review", review_round=2)["id"]
+                         capability="code_review", review_round=2, review_group=6, review_groups=6)["id"]
         review = inbox.put(self.live, "review", SECRET, review_id=REVIEW, outcome="changes_requested")["id"]
         process = inbox.put(self.live, "process", SECRET, process="cell64", exit_code=1)["id"]
         inbox.write_json(self.live / inbox.WAKE_REQUEST, {"at": time.time(), "ids": [task, process]})
@@ -63,7 +63,7 @@ class DeliveryTests(Base):
         inbox.track_receipts(self.live, messages)
         (self.live / inbox.WAKE_REQUEST).unlink()
         sent = self.snapshot()
-        self.assertIn("第2回", sent[task]["receipt"])
+        self.assertIn("（第2回）（6/6組目）", sent[task]["receipt"])
         self.assertIn("cell64 exit 1", sent[process]["receipt"])
         self.assertEqual(sent[review]["review_id"], REVIEW)
         self.assertEqual(sent[task]["delegation"], TASK)

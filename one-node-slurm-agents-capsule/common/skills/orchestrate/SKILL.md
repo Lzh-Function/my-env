@@ -65,7 +65,8 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   for this request only. This never waives review, permission or project constraints.
   When review_due, check existing reviews, then request code_review with
   parent_review=true (CLI --parent-review) for outstanding exact paths. Include
-  actual changes even if hooks missed them. Group by 64 files and 2 MiB at most.
+  actual changes even if hooks missed them. Limit primary edit paths to 64 files
+  and 2 MiB per task. Use evidence_paths for generated files, including large plots.
   Record reasons for excluded artifacts and inspect them separately. Reviewers see
   current files only. Check the diff, tests and report before confirming. For
   parent-review changes_requested, arrange corrections, then recheck. Check
@@ -126,13 +127,28 @@ The service returns an immediate receipt. A prerequisite becomes available to it
 you confirm it. Your short confirmation message may be sent to the next provider.
 Include the accepted conclusion, with no secrets or unrelated conversation.
 
-* For needs_input inspect the questions and reply with the necessary context.
+* For needs_input inspect the questions and reply on the same ID. If a reviewer
+  needs outputs, generate them in the parent first. Attach the actual files via
+  evidence_paths, e.g. `agent-delegate task-control ID reply --message 'Plots ready'
+  --evidence results/records_long.csv --evidence 'results/fig_task_*.png'`.
+  This also works on recheck or at submission. To audit outputs alone use
+  code_review with paths=[] and evidence_paths. Select existing non-private,
+  non-ignored files, with * or ? only in the final filename. Never expose private
+  logs. Check review_evidence_limits in delegate_policy on older sessions.
+* The service groups images automatically within one review round. Check
+  review_progress and each attempt's review_batch and report. Do not poll or submit
+  a task per group. An answer alone resumes the pending group. Adding or refreshing
+  evidence restarts group checks. On service_interrupted inspect ownership and
+  follow next_action=retry to resume the unfinished group. Only verified means
+  every group passed. Inspect all findings and check the results before confirming.
 * For needs_scope inspect the live files and use scope with all original and reported
-  paths and a message explaining coverage. For any extra artifact deliberately omitted,
+  paths and a message explaining coverage. Put generated outputs in evidence_paths
+  to keep them out of the edit scope. For any extra artifact deliberately omitted,
   record a separate reason per path in exclusions. Missing preimages remain unknown.
 * For review_coverage, compare checked_paths to the requested workspace-relative paths.
   Use recheck on the same task to review the exact scope without repeating the edits.
-  For other changes_requested verify the finding, then use repair with a concrete fix.
+  For missing files, recheck with evidence_paths. For actual defects in delegated
+  edits, verify the finding, then use repair with a concrete fix.
   If the reviewer only needs test results, run the tests yourself and use
   recheck with a short, non-sensitive account of the command and outcome.
   For stale inspect the retained report, paths and prerequisites. Use replan for

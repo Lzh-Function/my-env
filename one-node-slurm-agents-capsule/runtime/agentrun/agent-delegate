@@ -293,6 +293,12 @@ def previous_service_read(action, params):
 
 def call(action, params, timeout=None):
     """One request to the service (started first when needed); ValueError carries its error."""
+    # Older live services accepted paths on reply/recheck but silently dropped
+    # them. Use the explicit field so they reject the request before dispatch.
+    if (action == "task_control" and params.get("operation") in ("reply", "recheck")
+            and "paths" in params and "evidence_paths" not in params):
+        params = dict(params)
+        params["evidence_paths"] = params.pop("paths")
     if action == "wait_any":
         # A stalled or dead delegation service is itself a reason to wake up.
         # Do the usual caller checks, but never wait on its socket or start it here.
@@ -309,6 +315,11 @@ def call(action, params, timeout=None):
     except (OSError, ValueError) as error:
         raise Unavailable("委任サービスとのやり取りに失敗しました: " + str(error)) from error
     if "error" in result:
+        if (action in ("task", "task_control") and "evidence_paths" in params
+                and result["error"] in ("Invalid field in task", "Invalid field in control")):
+            raise ValueError("Review evidence was not submitted. Check agent-delegate policy for "
+                             "review_evidence_limits. If missing, finish active work and procwatch jobs, "
+                             "then resume just this session to load the updated service.")
         if (action in PARENT_READS and result["error"] == "Unknown delegation action: " + action
                 and service_environment().get("AGENTRUN_ROLE") == "orchestrator"):
             return previous_service_read(action, params)
@@ -417,7 +428,7 @@ def main():
     task.add_argument("--parallel", action="store_true", default=None, help="Scoped text edits on disjoint files")
     task.add_argument("--optional", action="store_false", dest="required", default=None)
     task.add_argument("--parent-review", action="store_true", default=None,
-                      help="Independent code_review of substantial parent edits on exact --path files")
+                      help="Independent code_review of parent edits in --path and generated --evidence files")
     task.add_argument("--exclude", nargs=2, action="append", dest="exclusions", metavar=("PATH", "REASON"),
                       help="For --parent-review only, explain excluded artifacts")
     task.add_argument("--path", action="append", dest="paths",
@@ -439,6 +450,10 @@ def main():
     control.add_argument("operation", choices=("cancel", "reply", "retry", "confirm", "repair", "recheck", "scope", "replan"))
     control.add_argument("--message")
     control.add_argument("--path", action="append", dest="paths")
+    for entry in (task, control):
+        entry.add_argument("--evidence", action="append", dest="evidence_paths", metavar="PATH",
+                           help="Additional review-only file or quoted filename pattern, e.g. 'figures/task_*.png'. "
+                                "Repeat for a reviewed task, reply, recheck or scope. Images are grouped automatically.")
     control.add_argument("--exclude", nargs=2, action="append", dest="exclusions", metavar=("PATH", "REASON"),
                          help="For scope only, record why a reported extra artifact is excluded")
     control.add_argument("--request-id")

@@ -652,16 +652,24 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(audit["confirmed_run_id"], metadata["run_id"])
                 self.assertEqual(audit["attempts"][0]["run_id"], metadata["run_id"])
                 self.assertEqual(audit["events"][-1]["status"], "completed")
+                question, first, last = audit["attempts"]
+                self.assertEqual(question["status"], "needs_input")
+                self.assertEqual(first["outcome"], "batch_approved")
+                self.assertEqual(last["operation"], "review_batch")
+                self.assertEqual([a["review_batch"]["index"] for a in (first, last)], [1, 2])
+                self.assertEqual(first["review_batch"]["set_id"], last["review_batch"]["set_id"])
+                self.assertEqual(last["review_batch"]["total"], 2)
+                self.assertIn("plots/fig_task_8.png", last["review_batch"]["paths"])
                 listing = self.cli(repo, "history", "search", "Coordinate three readers", "cell64",
                                    "--agent", agent, "--repo", str(repo)).stdout
                 self.assertIn(metadata["run_id"], listing)
-                report = self.cli(repo, "history", "report", metadata["archive_id"], audit["task_id"], "1")
+                report = self.cli(repo, "history", "report", metadata["archive_id"], audit["task_id"], "3")
                 self.assertEqual(json.loads(report.stdout)["verdict"], "approve")
                 vault = Path(tempfile.mkdtemp(dir="/shared/work"))
                 self.cli(repo, "history", "export-md", vault, "--repo", str(repo))
                 note, = vault.glob("*.md")
                 text = note.read_text()
-                for expected in ("## Orchestration", "Coordinate three readers", "親の作業の監査", "cell64"):
+                for expected in ("## Orchestration", "Coordinate three readers", "親の作業の監査", "cell64", "2/2 組目"):
                     self.assertIn(expected, text)
                 if agent == "codex":
                     follow = next(t for t in metadata["orchestration"] if t["replans"])

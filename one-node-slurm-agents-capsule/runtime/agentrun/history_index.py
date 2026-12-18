@@ -525,6 +525,26 @@ def both_kinds(db, words, agent, repo, archive_id=None):
     return shown, hidden
 
 
+def batch_matches(conversation, words):
+    """Find the actual reviewer attempts matching an attachment, including shared CSVs."""
+    terms = [word.lower() for word in words]
+    if not terms:
+        return
+    for task in reversed(conversation.tasks):
+        for number in range(len(task["attempts"]), 0, -1):
+            attempt = task["attempts"][number - 1]
+            batch = attempt.get("review_batch")
+            if not batch or (task["task_id"], number) in conversation.report_hits:
+                continue
+            if not any(term in path.lower() for path in batch["paths"] for term in terms):
+                continue
+            label = f"追加資料 {batch['index']}/{batch['total']} 組目"
+            if "summary" not in attempt or attempt.get("report_unavailable"):
+                yield f"{label}　{task['task_id']} 試行 {number}（報告なし）"
+            else:
+                yield f"{label}　agentrun history report {conversation.latest['archive_id']} {task['task_id']} {number}"
+
+
 def show(found, words, limit):
     from history_schedule import failure_notice
     notice = failure_notice()
@@ -555,6 +575,11 @@ def show(found, words, limit):
             print("    直近の計画: " + one_line(f"{plan['plan_id']} ({plan['status']}) " + plan.get("goal", ""), 80))
         for task_id, number in conversation.report_hits:
             print(f"    報告全文に一致: agentrun history report {latest['archive_id']} {task_id} {number}")
+        matches = list(batch_matches(conversation, words))
+        for match in matches[:3]:
+            print("    " + match)
+        if len(matches) > 3:
+            print(f"    ほか {len(matches) - 3} 件の試行で追加資料に一致")
         request = first_request(latest["markdown"])
         if request:
             print("    最初の依頼: " + one_line(request, 70))
@@ -676,8 +701,10 @@ def report_choices(found, limit):
                 if "summary" not in item or item.get("report_unavailable"):
                     continue
                 decision = item.get("review_issue") or item.get("error_kind") or item.get("outcome") or item["status"]
+                batch = item.get("review_batch")
+                group = f"追加資料 {batch['index']}/{batch['total']} 組目  " if batch else ""
                 label = (f"{one_line(repo, 32)}  {one_line(task['plan_id'], 32)}  {task['task_id']}  #{number}  "
-                         f"{item['agent']} {item['phase']} {decision}  {one_line(item['summary'], 36)}")
+                         f"{group}{item['agent']} {item['phase']} {decision}  {one_line(item['summary'], 36)}")
                 print(f"{conversation.latest['archive_id']}\t{task['task_id']}\t{number}\t{one_line(label, 240)}")
                 limit -= 1
                 if not limit:

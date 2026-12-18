@@ -284,6 +284,13 @@ def stamp(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, zone()).strftime("%Y-%m-%d %H:%M")
 
 
+def review_group(message):
+    index, total = message.get("review_group"), message.get("review_groups")
+    if type(index) is int and type(total) is int and 1 <= index <= total <= 256 and total > 1:
+        return index, total
+    return None
+
+
 def receipt(message: dict) -> str:
     """One public line. No free text, titles, paths, reviewer answers or tool output from the writable inbox."""
     kind = message.get("kind")
@@ -324,6 +331,8 @@ def receipt(message: dict) -> str:
             number = message.get("review_round")
             if type(number) is int and 1 < number <= 99:
                 status += f"（第{number}回）"
+            if group := review_group(message):
+                status += f"（{group[0]}/{group[1]}組目）"
         elif message.get("capability") == "investigation":
             label = "委任調査"
     if message.get("result_reminder") is True:

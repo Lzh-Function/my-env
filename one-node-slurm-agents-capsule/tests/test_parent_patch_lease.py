@@ -71,6 +71,23 @@ class ParentLeases(unittest.TestCase):
         self.post(self.next)
         self.assertEqual(self.state(), {"ready": True})
 
+    def test_multiline_evidence_control_does_not_lock_out_its_own_snapshot(self):
+        command = ("agent-delegate task-control t-123 reply --message '図と値を確認' \\\n"
+                   "  --evidence plots/records.csv \\\n\t--evidence 'plots/fig_*.png'")
+        for argv in (command, ["bash", "-lc", command],
+                     "agent-delegate task-control t-123 reply --message 図とCSV。 --evidence='plots/fig_*.png'"):
+            tool = dict(self.next, tool_input={"command": argv})
+            self.pre(tool)
+            with lease.parent_read(self.run, service=True):
+                self.assertFalse(self.state().get("active"))
+            self.post(tool)
+        for suffix in ("; echo x", " >>log", " | tee log", "\npwd", " $(pwd)", " && true", " &"):
+            with self.subTest(suffix=suffix):
+                tool = dict(self.next, tool_input={"command": command + suffix})
+                self.pre(tool)
+                self.assertTrue(self.state().get("active"))
+                self.post(tool)
+
     def test_rejection_without_post_releases_before_next_tool_or_delegation(self):
         for inner, command in ((False, "echo success"), (True, "agent-delegate task --task 'hello'")):
             with self.subTest(inner=inner, command=command):

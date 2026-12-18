@@ -23,7 +23,7 @@ WAIT_HINT = ("Finish the turn for event delivery when idle. If unavailable, use 
              "agent-delegate wait-any --timeout 300 as one foreground command without a lease. "
              "Do not start a heartbeat loop.")
 CONTROL = re.compile(r"""agent-delegate (?:policy|plan|parent|list|search|process|wait-any|read(?:-artifact)?|session-log|task(?:-status|-wait|-result|-control)?)"""
-                     r"""(?: (?:[a-zA-Z0-9_./=-]+|'[^'\n]*'|"[^"\n$`\\]*"))*""")
+                     r"""(?:[ \t]+(?:\\\n[ \t]*)?(?:[\w./=、。・-]+|(?:--[a-z-]+=)?(?:'[^'\n]*'|"[^"\n$`\\]*")))*""")
 PATCH_WRAPPER = re.compile(r"(?:^|&&)\s*(?:apply_patch|applypatch)\s*<<")
 
 

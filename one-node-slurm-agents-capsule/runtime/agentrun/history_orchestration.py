@@ -6,6 +6,7 @@ import re
 
 import history_events
 import history_reports
+import review_batches
 from history_context import INVALID, exclusions, name, read, revision, stamp, strings, text
 
 STATE = "reviewers/orchestration/tasks.json"
@@ -47,11 +48,13 @@ def attempt_summary(attempt, number, paths, store, target, warnings):
             if changed:
                 item["changed_paths"] = strings(changed, 64)
     report = history_reports.collect(attempt, number, store, target, warnings, item)
+    if item["phase"] == "review" or attempt["route"].get("capability") == "code_review":
+        history_events.coverage(attempt, report, item, paths)
+        if item.get("invalid_batch"):
+            warnings.add("Invalid review batch metadata omitted")
     if report is not None:
         if target is None and (item.get("truncated") or attempt.get("report_ref")):
             item["report_unavailable"] = True
-        if item["phase"] == "review" or attempt["route"].get("capability") == "code_review":
-            history_events.coverage(attempt, report, item, paths)
         item["status"] = name(report["status"])
         # Keep whitespace in short, already sanitized reports. The report
         # command can return these verbatim without another copy on disk.
@@ -101,7 +104,18 @@ def task_summary(key, task, store, target, warnings, events):
         item["error_kind"] = name(task["error_kind"])
     if item["status"] == "completed" and task.get("acceptance_evidence"):
         item["acceptance_evidence"] = text(task["acceptance_evidence"])
-    return history_events.enrich(task, item, events)
+    history_events.enrich(task, item, events)
+    has_proof = "review_materials" in task or "batch_approvals" in task
+    if item["status"] in ("verified", "completed") and (
+            not history_events.complete_batch_review(item["attempts"])
+            or (has_proof and not review_batches.complete(task))):
+        warnings.add("Incomplete batch review history, approval not inferred")
+        item["status"] = "unknown"
+        for field in ("acceptance_evidence", "confirmed_at", "confirmed_run_id"):
+            item.pop(field, None)
+        if item["attempts"] and item["attempts"][-1].get("outcome") == "verified":
+            item["attempts"][-1]["outcome"] = "unknown"
+    return item
 
 
 def as_of(task, history, events):
@@ -121,7 +135,10 @@ def as_of(task, history, events):
     if plan < len(revisions):
         for field in ("route", "paths", "depends_on", "parallel"):
             result[field] = revisions[plan][field]
-    for field in ("acceptance_evidence", "error_kind", "updated_at", "updated_run_id"):
+    # Only the latest snapshot owns this proof. An older run can use its own
+    # attempt manifests, never a later revision's inventory or approvals.
+    for field in ("acceptance_evidence", "error_kind", "updated_at", "updated_run_id",
+                  "review_materials", "batch_approvals"):
         result.pop(field, None)
     # A torn journal may end before the last known provider attempt. Retain
     # attempts with independent provenance even when the last event was lost.
@@ -183,6 +200,13 @@ def counts(tasks):
     completed = sum(t["status"] == "completed" for t in tasks)
     summary = (f"委任 {len(tasks)} 件 / レビュー {detail['reviews']} 件 / "
                f"差し戻し {detail['returned']} 件 / 完了 {completed} 件")
+    # A repeated reply in one batch is another attempt, not another batch.
+    batches = {(n, a.get("round"), b["set_id"], b["index"])
+               for n, task in enumerate(tasks) for a in task["attempts"]
+               if (b := a.get("review_batch")) and b["total"] > 1}
+    if batches:
+        rounds = len({key[:2] for key in batches})
+        summary += f" / 分割監査 {rounds} ラウンド（{len(batches)} 組）"
     for key, label in (("parent_reviews", "親の作業の監査"), ("review_coverage", "監査範囲の不一致"),
                        ("incomplete", "確認不足"), ("rechecks", "再監査"), ("repairs", "修正")):
         if detail[key]:

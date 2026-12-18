@@ -148,6 +148,8 @@ def _public(message):
         number = message.get("review_round")
         if type(number) is int and 0 <= number <= 99:
             row["review_round"] = number
+        if group := inbox.review_group(message):
+            row.update(review_group=group[0], review_groups=group[1])
     elif kind == "review":
         name = message.get("review_id")
         if isinstance(name, str) and re.fullmatch(r"review-[0-9a-f]{32}", name):

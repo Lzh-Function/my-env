@@ -1,6 +1,7 @@
 """Assertions executed inside real capsules, rather than inferred from plans."""
 
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -161,7 +162,23 @@ def check_orchestrator(agent, hooks):
     key = audit["task_id"]
     call("task-wait", key, "--timeout", "20")
     result = call("task-result", key)
+    assert result["status"] == "needs_input" and call("parent")["review_due"], result
+    # The plots did not exist at submission. Identical exports still have distinct paths to check.
+    plots = Path("/workspace/plots")
+    plots.mkdir()
+    (plots / "records_long.csv").write_text("model,score\nexample,1.0\n")
+    pixel = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACHRFWHRDYXB0aW9uAI9yJgAAAAAK"
+                             "SURBVHicY2AEAAADAAJL9d3qAAAAAElFTkSuQmCC")
+    for n in range(9):
+        (plots / f"fig_task_{n}.png").write_bytes(pixel)
+    call("task-control", key, "reply", "--message", "Check generated plots", "--evidence", "plots/records_long.csv",
+         "--evidence", "plots/fig_task_*.png")
+    call("task-wait", key, "--timeout", "30")
+    result = call("task-result", key)
     assert result["phase"] == "review" and result["status"] == "verified", result
+    assert result["paths"] == ["direct.txt"] and result["round"] == 1
+    assert [a["outcome"] for a in result["attempts"]] == ["needs_input", "batch_approved", "verified"]
+    assert len({a["session_id"] for a in result["attempts"]}) == 3
     assert call("parent")["review_due"]
     call("task-control", key, "confirm", "--message", "Read independent audit and checked content")
     assert not call("parent")["review_due"]

@@ -6,7 +6,7 @@ from agent_cli import ProviderError
 from review_schema import STRING, STRINGS, object_schema
 from review_snapshot import canonical, digest
 from routing import require
-from shared_workspace import MAX_BYTES, validate_paths
+from shared_workspace import MAX_BYTES, READ_FILES, validate_paths
 
 SCHEMA = object_schema({
     "status": {"type": "string", "enum": ["done", "needs_input", "blocked", "failed"]},
@@ -29,7 +29,9 @@ inspect before/<path> and source/<path>, report <path> once. Never add a snapsho
 an absolute path, a line number or manifest.json to checked_paths.
 Put observations and supporting citations in summary. Reserve findings for
 unresolved defects requiring a change, with path and line references. Choose request_changes
-for defects. Mark missing evidence incomplete. Set status to needs_input for questions.
+for defects. If you need missing evidence, ask for the exact files in questions,
+set status to needs_input and verdict to incomplete. Missing inputs alone are not defects.
+Set status to needs_input for other questions.
 Approve only after full coverage with no unresolved issues. For approve, both findings
 and questions must be empty arrays.
 """
@@ -49,11 +51,12 @@ def remember(store, manifest, files):
 
 
 def inputs(store, spec, current, files):
-    require(spec["paths"], "Supply exact paths before requesting review")
+    batch = spec.get("review_batch")
+    require(spec["paths"] or batch, "Supply exact paths before requesting review")
     if current != spec["expected"]:
         raise ProviderError("stale", "Files changed before review")
     original, old, remaining, unchanged = spec["original"], {}, MAX_BYTES, []
-    for name in validate_paths(spec["paths"]):
+    for name in validate_paths(spec["paths"], max_files=READ_FILES if spec.get("standalone_review") else 64):
         sha = original["hashes"].get(name)
         if sha is None:
             continue
@@ -70,6 +73,16 @@ def inputs(store, spec, current, files):
         old[name] = data
     target = {"before": original, "after": current, "unchanged": unchanged,
               "review_id": "audit-" + secrets.token_hex(12)}
+    if batch:
+        # Never widen the writer's path list or mix supplemental evidence into
+        # the code preimages. The unique target binds this group to the whole set.
+        hashes = {p: spec["review_materials"]["hashes"][p] for p in batch["paths"]}
+        present = {p for p, sha in current["hashes"].items() if sha is not None}
+        require(hashes.keys().isdisjoint(current["hashes"]) and files.keys() == (present | hashes.keys()),
+                "Unexpected review input")
+        target.update(review_batch=batch,
+                      before=dict(original, uncaptured=original.get("uncaptured", []) + batch["paths"]),
+                      after=dict(current, hashes={**current["hashes"], **hashes}))
     target["target_id"] = digest(canonical(target))
     return target, {"source": files, "before": old}
 
