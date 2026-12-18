@@ -87,9 +87,12 @@ class ParentConcurrency(Configured):
                 path.write_text("changed after verification\n")
                 stale = self.control(key, "confirm")
                 self.assertEqual(stale["status"], "stale")
-                self.assertEqual(stale["next_action"], "inspect changed inputs")
+                self.assertIsNone(stale["next_action"])
                 self.assertIn("No further", stale["recovery"])
                 self.assertEqual(self.wait(child)["status"], "dependency_failed")
+                plan = self.s.call("plan", {"plan_id": "demo"})
+                self.assertGreater(plan["ended_unaccepted"], 0)
+                self.assertEqual(plan["pending_reviews"], 0)
 
     def test_content_changes_and_newly_unsafe_paths_preserve_the_report(self):
         path = self.workspace / "README.md"
@@ -221,6 +224,47 @@ class ParentConcurrency(Configured):
         self.wait(middle, "verified")
         self.control(middle, "confirm", "Confirmed revised findings")
         self.assertEqual(self.wait(last)["status"], "verified")
+
+    def test_a_direct_writer_defers_real_file_checks_and_dependency_hints_until_release(self):
+        import os
+
+        import inbox
+        import parent_context
+        import parent_wait
+
+        (self.runs / "prompt.txt").write_text(inbox.INTERACTIVE_PROMPT)
+        self.s.call("plan", {"plan_id": "demo", "goal": "Check chapter files"})
+        read = self.submit("chapter")["task_id"]
+        self.wait(read, "verified")
+        follow = self.submit("follow", depends_on=[read])["task_id"]
+        with patch.dict(os.environ, AGENTRUN_ROLE="orchestrator"), patch.object(
+                parent_context, "_policy", self.s.coordinator.policy):
+            with self.hold_provider(Delegate) as started:
+                writer = self.submit("writer", capability="implementation", task="mode=write",
+                                     plan_id="independent")["task_id"]
+                started()
+                with self.assertRaisesRegex(ValueError, "busy"):
+                    self.s.call("read", {"path": "README.md"})
+                self.assertIn("deferred", parent_context._overview(self.runs))
+                self.assertIsNone(parent_context.before_finish(self.runs, {}, parked=True))
+                self.assertFalse(parent_wait.snapshot(self.s.live)[1])
+                status = self.s.call("task_status", {"task_id": read})
+                self.assertEqual(status["status"], "verified")
+                self.assertEqual(status["waiting_for"], "workspace")
+                for item in (status, self.s.call("task_result", {"task_id": read}),
+                             self.s.call("task_wait", {"task_ids": [read], "timeout": 1})["tasks"][0],
+                             self.s.call("plan", {"plan_id": "demo"})["tasks"][0]):
+                    self.assertEqual(item["next_action"], "defer_verification")
+                with self.assertRaisesRegex(ValueError, "busy"):
+                    self.control(read, "confirm")
+            self.wait(writer, "verified")
+            self.assertIn("changed", self.s.call("read", {"path": "README.md"})["content"])
+            self.assertEqual(self.s.call("task_status", {"task_id": read})["next_action"], "confirm")
+            self.assertIn(read, parent_context.before_finish(self.runs, {}, parked=True))
+            self.assertIsNone(parent_context.before_finish(self.runs, {}, parked=True))
+            self.assertEqual([item["id"] for item in parent_wait.snapshot(self.s.live)[1]], [follow])
+            self.assertEqual(self.control(read, "confirm")["status"], "stale")
+            self.assertIsNone(parent_context.before_finish(self.runs, {}, parked=True))
 
     def test_only_run_local_reads_are_available_during_direct_edit(self):
         folder = self.runs / "live/processes"

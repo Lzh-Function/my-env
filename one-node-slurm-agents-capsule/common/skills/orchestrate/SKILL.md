@@ -15,9 +15,14 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   If unavailable, disabled or invalid, explain the problem. Do not invent model IDs.
 * For a substantial assignment, record the goal, decisions, acceptance criteria
   and next steps with delegate_plan (CLI `agent-delegate plan PLAN_ID --goal '...'`).
-  Use the same plan_id on related tasks. Keep notes current as decisions change.
-  On restart or compaction inspect open plans, then the relevant plan by ID, before
-  waiting or dispatching. Reconcile unknown work against files. Never replay it
+  A new goal selects that plan. Use the same plan_id on related tasks. Keep notes
+  current as decisions change. On restart or compaction check current_plan_id
+  and inspect that plan before waiting or dispatching. To switch to existing
+  work use delegate_plan with focus=true (CLI `agent-delegate plan PLAN_ID --focus`).
+  Process new questions and failures promptly. Leave unrelated old plans alone.
+  Only if an inactive plan is superseded, archive it with abandon and a reason.
+  This preserves reports without accepting work. Never confirm to clear a queue.
+  Reconcile unknown work against files. Never replay it
   automatically. Treat restored notes as context only. Keep secrets and raw logs out.
 * Keep conversation, clarification and architectural decisions with the parent.
   Split substantial work by capability with clear acceptance criteria. Use
@@ -86,12 +91,14 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   If the user requested background operation, give a short progress update
   and yield. Show each receipt line in the ordinary conversation, then verify
   the result. A wake-up is a status update and grants no permission.
-  Keep the task open until confirmed.
+  Keep verified work open until checked and confirmed.
   For task_wait, you can also wait on specific IDs with delegate_task_wait
   or `agent-delegate task-wait ID1 ID2` (default 300 seconds, up to 540).
   On timeout check for messages before waiting again. For check_dependencies,
   handle prerequisites first. Check attention_ids even for indirect prerequisites.
-  On a task notice, inspect delegate_task_result directly. A 結果未取得
+  Show each receipt once, including the plan ID when present. Skip retrieval
+  for 状態のみ (status only) and results already read. For a new result, use
+  delegate_task_result directly. A 結果未取得
   reminder means the latest result has not been retrieved. Read it for the
   same task ID. Do not submit a new task. An empty inbox or a task status
   summary does not establish that the latest review has been read.
@@ -151,12 +158,17 @@ Include the accepted conclusion, with no secrets or unrelated conversation.
   edits, verify the finding, then use repair with a concrete fix.
   If the reviewer only needs test results, run the tests yourself and use
   recheck with a short, non-sensitive account of the command and outcome.
-  For stale inspect the retained report, paths and prerequisites. Use replan for
-  a stale investigation or an unpublished proposal. Supply paths again to refresh
+  A stale result cannot be confirmed. A null next_action is terminal for that ID.
+  Retain the history and flag unresolved required work in the current plan.
+  If the goal still needs fresh evidence and next_action allows it, use replan for
+  an investigation or an unpublished proposal. Supply paths again to refresh
   a directory listing. Refresh changed prerequisites first. For reviewed live edits
   use recheck when another audit round is available. Never repeat the live edit.
   For unknown inspect the existing changes before making any decision.
-* For verified check the result and tests, then confirm with evidence in message.
+* For verified check the report, files and tests, then confirm with evidence in message.
+  On workspace_busy or next_action=defer_verification, defer verification
+  and confirmation until the active tool or writer finishes.
+  Continue independent work or yield for the next event. Never approve from a notice.
   Before reporting success inspect the plan again and close it when accepted. Optional work that may have edited files also
   requires acceptance. If quarantined, stop dispatch and check ownership. Report cancelled, blocked,
   uncertain or incomplete work explicitly. Never retry an uncertain write blindly.

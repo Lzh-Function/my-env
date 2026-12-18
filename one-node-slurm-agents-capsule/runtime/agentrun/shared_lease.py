@@ -49,6 +49,17 @@ def hooks_ready(run):
     return parent_state(run).get("ready") is True
 
 
+def verification_available(run):
+    """Nonblocking hint only. Actual reads and confirmation always take their own leases."""
+    if not os.path.lexists(run / "orchestration"):
+        return True
+    try:
+        with parent_read(run):
+            return True
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return False
+
+
 @contextlib.contextmanager
 def gate(run, exclusive, *, name="lease", wait=0):
     path = run / "orchestration"

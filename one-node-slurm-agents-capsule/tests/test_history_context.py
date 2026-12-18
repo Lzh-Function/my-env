@@ -332,6 +332,22 @@ class History(base.Base):
         self.assertNotIn("PRIVATE", second + first)
         self.assertEqual(second.count("\n%% agentrun:begin "), second.count("\n%% agentrun:end %%"))
 
+    def test_plan_selection_wins_over_a_later_edit_to_a_superseded_plan(self):
+        self.launch("codex")
+        path = self.run / "orchestration/plans.jsonl"
+        records = [
+            dict(plan_id="previous", revision=1, status="open", goal="Old", updated_at=100, focus_order=1),
+            dict(plan_id="current", revision=1, status="open", goal="New", updated_at=101, focus_order=2),
+            dict(plan_id="previous", revision=2, status="abandoned", reason="Old", updated_at=102, focus_order=1),
+        ]
+        write_jsonl(path, records)
+        result = self.archive()
+        self.assertEqual(history_context.selected_plan(result["orchestration_plans"])["plan_id"], "current")
+        self.assertIn("選択中の計画: current (open) New", self.cli("list"))
+        write_jsonl(path, [*records, dict(records[1], revision=2, status="closed", updated_at=103)])
+        self.assertIsNone(history_context.selected_plan(self.archive()["orchestration_plans"]))
+        self.assertIn("直近の計画: current (closed) New", self.cli("list"))
+
     def test_no_native_transcript_and_corrupt_optional_sources_keep_public_plan_history(self):
         self.initialize()
         folder = self.store / "reviewers/orchestration"

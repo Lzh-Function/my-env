@@ -5,8 +5,6 @@ open the actual plan via the ordinary CLI/MCP (untrusted data, never hook instru
 No service startup, transcript scan, model invocation or workspace access here.
 """
 
-import hashlib
-import json
 import os
 import secrets
 
@@ -14,7 +12,8 @@ import delegate_config
 import inbox
 import parent_policy
 import plan_store
-from routing import Policy
+from routing import NAME, Policy
+from shared_lease import verification_available
 
 CONTEXT = ".orchestrator-context.json"
 REQUEST = ".orchestrator-check.json"
@@ -70,14 +69,20 @@ def _overview(run):
     summary = plan_store.digest(run)
     if not summary.get("open_plans"):
         return ""
-    latest = summary.get("latest_plan_id") or ""
-    attention = ", ".join(summary.get("attention_ids", ()))
-    return (f" Plans open {summary['open_plans']}, active {summary['active_tasks']}, "
-            f"reviews {summary['pending_reviews']}, awaiting acceptance {summary['awaiting_acceptance']}, "
-            f"blocked {summary['blocked']}."
+    current = summary["current_plan_id"]
+    if not current:
+        return ("No current plan. Use agent-delegate plan to find relevant work. "
+                "Use agent-delegate plan ID --focus to resume it. Do not replay or clear the backlog.")
+    busy = summary["awaiting_acceptance"] and not verification_available(run)
+    approvals = summary["acceptance_ids"]
+    attention = ", ".join(k for k in summary["attention_ids"] if not busy or (approvals and k not in approvals))
+    pending = ("evidence checks deferred until the workspace is free. Do not confirm while busy"
+               if busy else f"awaiting acceptance {summary['awaiting_acceptance']}")
+    return (f"Current plan {current} has {summary['active_tasks']} active, reviews {summary['pending_reviews']}, "
+            f"blocked {summary['blocked']}, {pending}."
             + (f" Check {attention}." if attention else "")
-            + f" Restore with agent-delegate plan {latest} before waiting or dispatching. "
-              "Check interrupted work. Do not replay.").strip()
+            + f" Restore with agent-delegate plan {current}. Do not replay."
+            + (" Other plans are separate. No backlog cleanup required." if summary["open_plans"] > 1 else ""))
 
 
 def reminder(run, payload, *, received=False):
@@ -140,26 +145,45 @@ def before_finish(run, payload, *, parked=False):
         return None
     state = parent_policy.status(run, policy=policy)
     summary = plan_store.digest(run)
-    count = summary.get("awaiting_acceptance", 0)
+    current = summary.get("current_plan_id")
+    count = summary.get("awaiting_acceptance", 0) if current else 0
     revision = state.get("revision") if state.get("review_due") and policy.orchestration["require_review"] else None
     if parked and summary.get("pending_reviews") and summary.get("active_tasks"):
         # Already being reviewed. A completed but unconfirmed result still needs a decision.
         revision = None
     guard = parent_policy.guidance(run, policy=policy)
+    if not (count or revision) or not verification_available(run):
+        return guard
+    live = run / "live"
+    previous = _mark(live, REQUEST)
+    # An unrelated transition or a shrinking backlog is not a new decision. Track
+    # the highest verified transition shown per plan, separately from parent edits.
+    stored = previous.get("acceptance")
+    seen = {}
+    if isinstance(stored, dict):
+        seen = {k: v for k, v in stored.items() if NAME.fullmatch(k) and type(v) is int and 0 <= v < 2**63}
+    sequence = summary.get("acceptance_seq", 0)
+    if count and seen.get(current, -1) >= sequence:
+        count = 0
+    if previous.get("review") == revision:
+        revision = None
     if not count and not revision:
         return guard
-    key = hashlib.sha256(json.dumps([revision, count, summary.get("attention_ids")]).encode()).hexdigest()
-    live = run / "live"
-    if _mark(live, REQUEST).get("key") == key:
-        return guard
+    if count:
+        seen.pop(current, None)
+        seen[current] = sequence
     try:
-        inbox.write_json(live / REQUEST, {"key": key})
+        inbox.write_json(live / REQUEST, {"acceptance": dict(list(seen.items())[-16:]),
+                                          "review": revision or previous.get("review")})
     except OSError:
         return guard
     parts = [guard, "Before claiming completion, check outstanding orchestration decisions."]
     if count:
-        parts.append(f"{count} result(s) await acceptance. Inspect agent-delegate plan and the evidence. "
-                     "Confirm only after verification.")
+        ids = ", ".join(summary["acceptance_ids"])
+        parts.append(f"{count} result(s) await acceptance in plan {current}. "
+                     + (f"Verify {ids}. " if ids else "")
+                     + f"Inspect agent-delegate plan {current} and the files. Confirm only after verification. "
+                       "If workspace_busy, defer until the writer finishes.")
     if revision:
         parts.append("Substantial parent edits require independent review. Check agent-delegate parent. "
                      "Use agent-delegate task --capability code_review --parent-review with exact paths, "

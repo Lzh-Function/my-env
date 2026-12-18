@@ -641,11 +641,14 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual({t["route"]["agent"] for t in metadata["orchestration"]}, set(AGENTS))
                 self.assertEqual(metadata["warnings"], [])
                 self.assertEqual([(p["plan_id"], p["status"]) for p in metadata["orchestration_plans"]],
-                                 [("matrix", "open"), ("matrix", "closed")])
+                                 [("matrix", "open"), ("other", "open"), ("matrix", "open"),
+                                  ("other", "abandoned"), ("matrix", "closed")])
                 edits = metadata["orchestration_parent"]
                 self.assertTrue(any("direct.txt" in e.get("added_paths", []) for e in edits))
                 self.assertEqual(edits[-1]["kind"], "cleared")
                 self.assertTrue(any(n.get("process") == "cell64" and n.get("exit_code") == 1
+                                    for n in metadata["orchestration_notifications"]))
+                self.assertTrue(any(n.get("plan_id") == "matrix" and "（計画 matrix）" in n["receipt"]
                                     for n in metadata["orchestration_notifications"]))
                 audit, = [t for t in metadata["orchestration"] if t.get("parent_review")]
                 self.assertEqual(audit["parent_revision"], edits[-1]["revision"])

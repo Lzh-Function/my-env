@@ -105,10 +105,22 @@ def plan_record(plan_id, note, run_id):
         raise ValueError("Invalid plan")
     result = dict(plan_id=name(plan_id), revision=revision, status=state, run_id=run_id,
                   created_at=stamp(note["updated_at"]))
+    order = note.get("focus_order")
+    if type(order) is int and 0 < order < 2**63:
+        result["focus_order"] = order
     for key in PLAN_FIELDS:
         if key in note:
             result[key] = text(note[key], 8192)
     return result
+
+
+def selected_plan(plans):
+    """The last selection as of this conversation, independent of later edits to old plans."""
+    latest = {row["plan_id"]: row for row in plans}
+    marked = (row for row in latest.values() if type(row.get("focus_order")) is int
+              and 0 < row["focus_order"] < 2**63)
+    selected = max(marked, key=lambda row: row["focus_order"], default=None)
+    return selected if selected and selected["status"] == "open" else None
 
 
 def revision(value):

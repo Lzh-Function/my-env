@@ -14,7 +14,9 @@ from pathlib import Path
 
 import inbox
 import parent_process
+import plan_store
 import safe_files
+from shared_lease import verification_available
 
 WORK = ".parent-work"
 REQUEST = ".parent-wait.json"
@@ -37,7 +39,7 @@ def kind(ident):
     return None
 
 
-def publish(live, ident, status, message_id=None, *, depends_on=()):
+def publish(live, ident, status, message_id=None, *, depends_on=(), plan_id=None):
     """Best effort only. Never let notification bookkeeping affect work or workspace ownership."""
     if not kind(ident):
         return
@@ -52,6 +54,8 @@ def publish(live, ident, status, message_id=None, *, depends_on=()):
         pid = os.getpid()
         ticks = int(Path("/proc/self/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
         mark = {"status": status, "at": time.time(), "pid": pid, "ticks": ticks, "message_id": message_id}
+        if plan_id is not None:
+            mark["plan_id"] = plan_id
         if status == "waiting":
             mark["depends_on"] = list(depends_on)
         safe_files.write(live / WORK / ident, json.dumps(mark), live)
@@ -96,8 +100,11 @@ def work(live):
             status, active = "service_lost", False
         deps = mark.get("depends_on")
         dependencies = [key for key in deps if kind(key) == "task"] if isinstance(deps, list) else []
-        yield {"kind": source, "id": ident, "status": status, "active": active, "at": mark["at"],
-               "depends_on": dependencies, "message_id": mark.get("message_id"), "service_alive": alive}
+        item = {"kind": source, "id": ident, "status": status, "active": active, "at": mark["at"],
+                "depends_on": dependencies, "message_id": mark.get("message_id"), "service_alive": alive}
+        if source == "task" and isinstance(mark.get("plan_id"), str) and plan_store.NAME.fullmatch(mark["plan_id"]):
+            item["plan_id"] = mark["plan_id"]
+        yield item
 
 
 def processes(live, settled=None, *, note_seen=False):
@@ -153,12 +160,14 @@ def snapshot(live, settled=None, *, note_seen=False):
     # An already-read prerequisite can still be waiting for the parent's confirmation.
     # Point to the blocked part of the graph even when independent plans are running.
     tracked = {item["id"] for item in active + ready + dependencies if item["kind"] == "task"}
-    ready.extend(item for item in dependencies if tracked.isdisjoint(item["depends_on"]))
+    if dependencies and verification_available(live.parent):
+        ready.extend(item for item in dependencies if tracked.isdisjoint(item["depends_on"]))
+    plan_store.prioritize(live.parent, ready)
     return active, ready
 
 
 def public(items):
-    return [{k: item[k] for k in ("kind", "id", "status", "exit_code", "signal") if item.get(k) is not None}
+    return [{k: item[k] for k in ("kind", "id", "status", "plan_id", "exit_code", "signal") if item.get(k) is not None}
             for item in items]
 
 
@@ -212,13 +221,19 @@ def stop_action(live):
         inbox.write_json(live / REQUEST, {"key": fingerprint, "at": now})
     except OSError:
         return None, 0
-    ids = ", ".join(f"{i['kind']} {i['id']} ({i['status']})" for i in items[:20])
+    ids = ", ".join(f"{i['kind']} {i['id']} ({i['status']})"
+                    + (f" [plan={i['plan_id']}]" if i.get("plan_id") else "") for i in items[:20])
     if ready:
+        if all(item["status"] == "waiting" for item in ready):
+            return ("Waiting on prerequisites. " + ids + ". Check the plan for pending decisions. "
+                    "Do not fetch results for waiting tasks. Verify files before confirming prerequisites. "
+                    "If workspace_busy defer until the writer finishes."), 0
         return ("Background work needs attention. " + ids + ". Check these results now with agent-delegate "
                 "task-result (task), agent-delegate result (delegate), agent-review status (review), "
                 "or procwatch status (process, use agent-delegate process in orchestrator mode). "
                 "For waiting check dependency status. For service_lost inspect state before any retry. "
-                "Never resubmit or approve from a notification. Report the outcome and continue the user's work."), 0
+                "Never resubmit or approve from a notification. Defer verification while the workspace is busy. "
+                "Report the outcome and continue the user's work."), 0
     return ("Automatic delivery is not confirmed. Background work is still running. " + ids
             + ". Continue independent work. If waiting for results, "
             "run `agent-delegate wait-any --timeout 300` alone in the foreground "

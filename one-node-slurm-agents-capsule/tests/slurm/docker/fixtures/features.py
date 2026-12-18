@@ -55,6 +55,11 @@ def check_orchestrator(agent, hooks):
     assert policy["hooks_ready"] and policy["enabled"], policy
     assert policy["orchestration"]["enforcement"] == "balanced"
     assert call("plan", "matrix", "--goal", "Coordinate three readers", "--next", "Review direct edits")["status"] == "open"
+    assert call("plan", "other", "--goal", "Unrelated work")["current"]
+    assert call("plan", "matrix", "--focus")["current"]
+    assert call("plan", "other")["current_plan_id"] == "matrix"
+    assert call("plan", "other", "--abandon", "Superseded")["status"] == "abandoned"
+    assert call("policy")["current_plan_id"] == "matrix"
     assert not call("parent")["review_due"]
     # A sibling PreToolUse can deny a command without any Post. Both guards
     # must agree, even when the client starts the hooks concurrently.
@@ -183,6 +188,7 @@ def check_orchestrator(agent, hooks):
     call("task-control", key, "confirm", "--message", "Read independent audit and checked content")
     assert not call("parent")["review_due"]
     assert call("plan", "matrix", "--close")["status"] == "closed"
+    assert call("plan")["current_plan_id"] is None
     if agent == "codex":
         keys = []
         for name in ("one.txt", "two.txt"):

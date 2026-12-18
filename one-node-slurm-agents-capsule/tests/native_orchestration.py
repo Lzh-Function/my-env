@@ -13,8 +13,10 @@ sys.path.insert(0, "/opt/agentrun")
 import agent_cli
 import delegate
 import inbox
+import parent_context
+import parent_wait
 from orchestrate import LIVE
-from shared_lease import PROBE
+from shared_lease import PROBE, gate
 
 HOME = Path("/home/sandbox")
 RUN = Path("/runs")
@@ -207,6 +209,8 @@ def matrix(config, profiles, policy, selected=None):
             while item["status"] in LIVE:
                 require(time.monotonic() < deadline, "Matrix task timed out")
                 item = service.call("task_status", dict(task_id=key, wait_seconds=20))
+            notices = inbox.take(RUN / "live", "hook-midturn")
+            inbox.track_receipts(RUN / "live", notices)
             result = service.call("task_result", dict(task_id=key))
             attempts = result["attempts"]
             review = next((a["report"] for a in reversed(attempts) if a["phase"] == "review"), None)
@@ -223,11 +227,25 @@ def matrix(config, profiles, policy, selected=None):
             require(result["status"] == "verified", "Task not verified. Inspect status and review counts.")
             require([(a["phase"], a["route"]["agent"]) for a in attempts] == [("work", child), ("review", child)]
                     and len({a["session_id"] for a in attempts}) == 2, "Expected separate work and audit sessions")
+            require(any(m.get("delegation") == key and f"（計画 {pair}）" in inbox.receipt(m) for m in notices),
+                    "Missing plan-specific notification")
+            other = pair + "-other"
+            service.call("plan", dict(plan_id=other, goal="Separate work"))
+            require(not parent_context.before_finish(RUN, {}), "Unrelated plan requested acceptance")
+            service.call("plan", dict(plan_id=pair, focus=True))
+            with gate(RUN, True):
+                require(not parent_context.before_finish(RUN, {}), "Requested acceptance during a write")
+            require(key in (parent_context.before_finish(RUN, {}) or ""), "Missing verification after release")
+            require(not parent_context.before_finish(RUN, {}), "Repeated acceptance request")
             check_code()
             ack = service.call("task_control", dict(task_id=key, operation="confirm", message="Checked double and notes"))
             require(ack["status"] == "completed", "Confirmation failed")
             closed = service.call("plan", dict(plan_id=pair, close=True))
             require(closed["status"] == "closed" and closed["accepted"] == 1, "Expected one accepted result")
+            service.call("plan", dict(plan_id=other, abandon="Fixture complete"))
+            require(not inbox.check_receipts(RUN / "live", "Done"), "Asked to repeat a handled notice")
+            require(parent_wait.stop_action(RUN / "live") == (None, 0), "Result left a wait marker")
+            print("Plan focus, writer deferral and notification checks passed", flush=True)
     finally:
         service.close()
 

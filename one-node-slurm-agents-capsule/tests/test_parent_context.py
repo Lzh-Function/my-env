@@ -13,6 +13,8 @@ import inbox
 import parent_context
 import parent_policy
 import parent_wait
+import plan_store
+import shared_lease
 import test_parent_wait as harness
 from routing import Policy
 
@@ -156,7 +158,6 @@ class Context(unittest.TestCase):
             self.assertFalse(self.hook("codex"))
 
     def test_read_but_unconfirmed_work_is_not_hidden_by_an_independent_process(self):
-        import plan_store
         self.agent("codex")
         self.process()
         index = {"open_plans": 1, "latest_plan_id": "demo", "active_tasks": 0, "pending_reviews": 0,
@@ -170,6 +171,71 @@ class Context(unittest.TestCase):
             self.assertIn("await acceptance", self.hook("codex")["reason"])
             self.assertFalse(self.hook("codex"))
             self.assertFalse((self.live / parent_wait.REQUEST).exists())
+
+    def test_all_parents_defer_checks_while_busy_and_ask_only_for_new_verified_work(self):
+        a, b, waiting = ("t-" + c * 20 for c in "abc")
+        path = self.root / plan_store.INDEX
+        path.parent.mkdir(exist_ok=True)
+        for n, agent in enumerate(("claude", "codex", "antigravity")):
+            with self.subTest(agent=agent):
+                self.agent(agent)
+                plan = "report-" + str(n)
+                index = dict(open_plans=3, latest_plan_id=plan, current_plan_id=plan, active_tasks=1,
+                             pending_reviews=0, awaiting_acceptance=2, blocked=0, total_tasks=5,
+                             attention_ids=[a, b], acceptance_ids=[a, b], acceptance_seq=44,
+                             accepted=0, completed_plans=0, run_tasks=3, last_dispatch_at=time.time())
+                inbox.write_json(path, index)
+                with shared_lease.gate(self.root, True):
+                    self.assertFalse(self.hook(agent))
+                    self.assertFalse(self.hook(agent))
+                    overview = parent_context._overview(self.root)
+                    self.assertIn("deferred", overview)
+                    self.assertNotIn(a, overview)
+                    self.assertNotIn("awaiting acceptance", overview)
+                first = self.hook(agent)["reason"]
+                self.assertIn("plan " + plan, first)
+                self.assertIn(a, first)
+                self.assertIn("Confirm only after verification", first)
+                self.assertFalse(self.hook(agent))
+                # Another result changed status, including a failed confirmation.
+                index.update(acceptance_ids=[b], acceptance_seq=42, awaiting_acceptance=1, blocked=1,
+                             attention_ids=[waiting, b])
+                inbox.write_json(path, index)
+                self.assertFalse(self.hook(agent))
+                index.update(acceptance_seq=53)
+                inbox.write_json(path, index)
+                second = self.hook(agent)["reason"]
+                self.assertIn(b, second)
+                self.assertNotIn(waiting, second)
+                self.assertFalse(self.hook(agent))
+
+    def test_all_parents_deliver_current_questions_first_and_quiet_processed_receipts(self):
+        path = self.root / plan_store.INDEX
+        path.parent.mkdir(exist_ok=True)
+        inbox.write_json(path, dict(open_plans=2, latest_plan_id="work", current_plan_id="work",
+                                    active_tasks=1, pending_reviews=0, awaiting_acceptance=0, blocked=0,
+                                    attention_ids=[], total_tasks=3, accepted=0, completed_plans=0,
+                                    run_tasks=3, last_dispatch_at=time.time()))
+        for agent in ("claude", "codex", "antigravity"):
+            with self.subTest(agent=agent):
+                self.agent(agent)
+                old, ready, urgent = ("t-" + c * 20 for c in "abc")
+                info = inbox.put(self.live, "delegate", "Status update only.", delegation=old, plan_id="past",
+                                 outcome="stale", informational=True)
+                checked = inbox.put(self.live, "delegate", "Awaiting inspection", delegation=ready,
+                                    plan_id="work", outcome="verified")
+                question = inbox.put(self.live, "delegate", "Question", delegation=urgent,
+                                     plan_id="work", outcome="needs_input")
+                event = "PreInvocation" if agent == "antigravity" else "UserPromptSubmit"
+                answer = str(self.hook(agent, event))
+                self.assertLess(answer.index(inbox.receipt(question)), answer.index(inbox.receipt(checked)))
+                self.assertLess(answer.index(inbox.receipt(checked)), answer.index(inbox.receipt(info)))
+                self.assertIn("（計画 past）（状態のみ）", answer)
+                inbox.result_read(self.live, checked["id"])
+                inbox.result_read(self.live, question["id"], resolved=True)
+                self.assertFalse(self.hook(agent))
+                self.assertFalse(self.hook(agent))
+                self.assertNotIn("visible", inbox.notification_progress(self.live)[checked["id"]])
 
 
 if __name__ == "__main__":

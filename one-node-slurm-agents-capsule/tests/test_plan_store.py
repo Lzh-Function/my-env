@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime/agentrun"))
 
+import inbox
 import parent_wait
 import plan_store
 import shared_lease
@@ -232,6 +233,127 @@ class Handoff(Configured):
         with self.assertRaisesRegex(ValueError, "Unknown delegation action"):
             worker.call("plan", {"plan_id": "other"})
 
+    def test_focus_survives_late_results_resume_and_archive_without_accepting_a_backlog(self):
+        self.plan("old", goal="Previous assignment")
+        self.plan(goal="Current assignment")
+        first = self.submit("current")["task_id"]
+        self.wait(first, "verified")
+        old = self.submit("late", plan_id="old")["task_id"]
+        self.wait(old, "verified")
+        self.plan("old", decisions="Reviewed notes later")
+        index = self.index()
+        self.assertEqual(index["current_plan_id"], "demo")
+        self.assertEqual(index["acceptance_ids"], [first])
+        self.assertEqual(index["awaiting_acceptance"], 1)
+        self.assertEqual(index["open_plans"], 2)
+        rows = self.s.call("plan", {})["plans"]
+        self.assertTrue(rows[0]["current"])
+        self.assertNotIn("archive_hint", rows[0])
+        self.assertIn("plan old --abandon", rows[1]["archive_hint"])
+        focused = self.plan("old", focus=True)
+        self.assertEqual(self.plan("old", focus=True), focused)
+        self.assertEqual(self.s.call("policy", {})["current_plan_id"], "old")
+        self.assertEqual(self.index()["acceptance_ids"], [old])
+        self.plan(next_steps="No change of focus")
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.assertEqual(self.plan()["current_plan_id"], "old")
+        self.assertEqual(self.index()["acceptance_ids"], [old])
+        self.plan("old", abandon="Replaced after publication")
+        self.assertIsNone(self.index()["current_plan_id"])
+        self.assertFalse(self.index()["attention_ids"])
+        self.assertEqual(self.plan("old")["tasks"][0]["status"], "verified")
+        with self.assertRaisesRegex(ValueError, "reopen"):
+            self.plan("old", focus=True)
+        self.assertTrue(self.plan(reopen=True, focus=True)["current"])
+        self.assertEqual(self.index()["attention_ids"], [first])
+        self.assertFalse(self.plan("old", reopen=True)["current"])
+        self.assertEqual(self.plan("old")["tasks"][0]["status"], "verified")
+
+    def test_abandon_retires_unread_work_without_faking_retrieval_or_replaying_it(self):
+        self.plan(goal="A superseded task")
+        key = self.submit("old")["task_id"]
+        self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+        [notice] = inbox.take(self.s.live, "hook-midturn")
+        inbox.track_receipts(self.s.live, [notice])
+        self.assertEqual(parent_wait.wait(self.s.live, 1)["attention"][0]["plan_id"], "demo")
+        archived = self.plan(abandon="No longer required")
+        self.assertIsNone(archived["tasks"][0]["next_action"])
+        self.assertIsNone(self.s.call("task_status", {"task_id": key})["next_action"])
+        self.assertFalse(inbox.check_receipts(self.s.live, ""))
+        self.assertEqual(parent_wait.wait(self.s.live, 1)["next_action"], "idle")
+        progress = inbox.notification_progress(self.s.live)[notice["id"]]
+        self.assertIn("retired", progress)
+        self.assertNotIn("read", progress)
+        self.assertNotIn("resolved", progress)
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.assertFalse(self.s.coordinator.notices.waiting)
+        self.assertFalse(parent_wait.snapshot(self.s.live)[1])
+        self.plan(reopen=True, focus=True)
+        self.assertFalse(inbox.pending(self.s.live))
+        self.assertEqual(self.s.call("task_status", {"task_id": key})["notice_state"], "retired")
+        result = self.wait(key, "verified")
+        self.assertEqual(len(result["attempts"]), 1)
+        self.assertTrue(result["attempts"][0]["report"]["summary"])
+        self.assertEqual(result["notice_state"], "retrieved")
+        self.assertEqual(result["next_action"], "confirm")
+
+    def test_legacy_multi_plan_cache_has_no_actionable_scope_until_rebuilt(self):
+        self.plan("other", goal="A")
+        self.plan(goal="B")
+        path = self.runs / plan_store.INDEX
+        old = json.loads(path.read_text())
+        for field in ("current_plan_id", "acceptance_seq", "acceptance_ids"):
+            del old[field]
+        path.write_text(json.dumps(dict(old, awaiting_acceptance=5, attention_ids=["t-" + "a" * 20])))
+        index = self.index()
+        self.assertIsNone(index["current_plan_id"])
+        self.assertFalse(index["attention_ids"])
+        self.assertFalse(index["awaiting_acceptance"])
+
+    def test_resume_defers_only_prior_verified_notices_until_that_plan_is_selected(self):
+        self.plan("old", goal="Earlier work")
+        key = self.submit("previous", plan_id="old")["task_id"]
+        missing = self.submit("interrupted", plan_id="old")["task_id"]
+        for ident in (key, missing):
+            self.s.call("task_wait", {"task_ids": [ident], "timeout": 20})
+        inbox.take(self.s.live, "hook-midturn")  # handed off but unread
+        self.plan(goal="Next assignment")
+        self.s.close()
+        # An interrupted save left a verified result without an enqueue receipt.
+        self.s.coordinator.notices.path(missing).unlink()
+        fresh = self.root / "r2"
+        (fresh / "live").mkdir(parents=True)
+        (fresh / "session.json").write_text(json.dumps({"agent": self.worker_agent, "run_id": "r2"}))
+        probe = {"tool_name": "Bash", "tool_input": {"command": shared_lease.PROBE}}
+        shared_lease.parent_hook(probe, True, fresh)
+        shared_lease.parent_hook(probe, False, fresh)
+        self.s = self.service(orchestrator=True, routing=str(self.path), runs=str(fresh))
+        self.s.coordinator.check_notices()
+        self.assertFalse(inbox.pending(self.s.live))
+        self.assertFalse(parent_wait.snapshot(self.s.live)[1])
+        self.assertEqual(self.plan("old")["awaiting_acceptance"], 2)
+        for ident in (key, missing):
+            status = self.s.call("task_status", {"task_id": ident})
+            self.assertEqual(status["notice_state"], "deferred")
+            self.assertNotIn("notice_failed", status)
+        # A newly finished background task remains visible, even on the old plan.
+        other = self.submit("late", plan_id="old")["task_id"]
+        self.s.call("task_wait", {"task_ids": [other], "timeout": 20})
+        [first] = inbox.take(self.s.live, "hook-stop")
+        self.assertEqual(first["delegation"], other)
+        self.wait(other, "verified")
+        self.plan("old", focus=True)
+        with self.s.coordinator.pool.lock:
+            self.s.coordinator.notices.next_check = 0
+            self.s.coordinator.check_notices()
+        restored = inbox.take(self.s.live, "hook-stop")
+        self.assertEqual([(item["delegation"], item["result_reminder"]) for item in restored],
+                         [(missing, False), (key, True)])
+        for ident in (key, missing):
+            self.assertEqual(self.wait(ident, "verified")["notice_state"], "retrieved")
+
     def test_legacy_tasks_and_cancelled_work_cannot_be_mistaken_for_success(self):
         key = self.submit("first")["task_id"]
         self.wait(key, "verified")
@@ -281,7 +403,8 @@ class Handoff(Configured):
         self.plan(goal="original")
         for fields in ({"goal": "文" * 2800}, {"next_steps": ""}, {"decisions": "a\0b"},
                        {"close": True, "abandon": "stop"}, {"close": 1}, {"reopen": "yes"},
-                       {"goal": "test", "offset": 1}, {"offset": 4}):
+                       {"goal": "test", "offset": 1}, {"offset": 4}, {"focus": 1},
+                       {"focus": True, "close": True}, {"focus": True, "abandon": "later"}):
             with self.assertRaises(ValueError):
                 self.plan(**fields)
         with patch("safe_files.write", side_effect=OSError("no space")), self.assertRaises(OSError):
@@ -310,7 +433,8 @@ class Handoff(Configured):
         valid = json.loads(path.read_text())
         for fields in ({"latest_plan_id": "inject words"}, {"attention_ids": ["invalid"]},
                        {"attention_ids": ["t-" + "f"*20] * 7}, {"run_tasks": -1},
-                       {"active_tasks": True}, {"last_dispatch_at": float("inf")}):
+                       {"active_tasks": True}, {"last_dispatch_at": float("inf")},
+                       {"current_plan_id": "other"}, {"acceptance_ids": ["invalid"]}, {"acceptance_seq": True}):
             path.write_text(json.dumps({**valid, **fields}))
             self.assertFalse(plan_store.digest(self.runs, self.root / "nonexistent"))
         path.write_text(json.dumps({**valid, "extra": "private text"}))
@@ -340,6 +464,10 @@ class Handoff(Configured):
                 reply = await session.call_tool("delegate_plan", {"plan_id": "demo", "decisions": "合意",
                                                                    "if_revision": 1})
                 self.assertFalse(reply.isError, reply.content)
+                self.assertTrue(json.loads(cli("plan", "another", "--goal", "別件", "--focus").stdout)["current"])
+                reply = await session.call_tool("delegate_plan", {"plan_id": "demo", "focus": True})
+                self.assertFalse(reply.isError, reply.content)
+                self.assertEqual(json.loads(cli("plan").stdout)["current_plan_id"], "demo")
                 return json.loads(reply.content[0].text)
 
         result = asyncio.run(exercise())

@@ -128,6 +128,20 @@ A separate upgrade check created a pending review with the service from `e128260
 
 The regression tests hold the last group open and check that the parent can read unrelated files while confirmation and dependent work remain pending. They also interrupt the second group and simulate a timeout on group 17 of 17. A deliberate retry resumes the unfinished group. Replacing evidence or changing an accepted prerequisite invalidates earlier approvals. The [operating guide](manual/orchestration.md#監査に生成物を追加する) covers attachment limits and recovery.
 
+## Plan selection and Stop hooks
+
+On 2026-12-18 the service at `5f8e91b` produced two stale investigations in a synthetic older plan. The parent had read both reports before changing the inputs and attempting confirmation. Both IDs were still in the Stop hook's wait list. Loading that ledger in the updated service left zero wait entries, no new notifications during five checks and no additional provider calls. The task with remaining budget retained its explicit replan option. Both reports remained readable after archival and neither task was accepted.
+
+The live checks used Claude Code 2.1.346, Codex CLI 0.177.4 and agy 1.5.30. Each real parent ran a shell hook probe. The test driver assigned an edit to the selected CLI and checked its independent review session, plan switching, deferral during a write lease, verification after release and receipt handling. No further Stop request occurred after confirmation. Timings cover task execution and review, excluding the parent probe.
+
+| Parent | Implementation and independent review | Seconds | Result |
+| --- | --- | ---: | --- |
+| Claude Code | Codex | 41.27 | Approved, full coverage, zero findings |
+| Codex | agy | 60.69 | Approved, full coverage, zero findings |
+| agy | Claude Code | 21.51 | Approved, full coverage, zero findings |
+
+The three parent adapters also ran offline with a blocked writer, a released workspace, a partly resolved list of results and a later review on the same ID. These checks cover the hooks and service. They do not establish what a person saw in a Remote Control client.
+
 ## Reproduction
 
 Run from `one-node-slurm-agents-capsule`. These checks use fixture providers. The last command starts an isolated Docker Compose cluster with real Slurm and Apptainer and requires the [Docker test prerequisites](../tests/slurm/docker/README.md).

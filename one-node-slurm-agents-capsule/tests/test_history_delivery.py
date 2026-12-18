@@ -130,13 +130,19 @@ class DeliveryTests(Base):
         valid = inbox.put(self.live, "process", SECRET, process="train", exit_code=2)
         malformed = inbox.put(self.live, "delegate", SECRET, outcome=[SECRET], delegation=SECRET,
                               phase=SECRET, review_round=True, capability=SECRET, via=SECRET,
-                              result_reminder=1, wake_requested_at=1, delivered_at=1, notice_of=SECRET)
+                              result_reminder=1, wake_requested_at=1, delivered_at=1, notice_of=SECRET,
+                              plan_id=SECRET, informational=True)
+        fake = inbox.put(self.live, "delegate", SECRET, delegation=TASK, plan_id="valid\n" + SECRET,
+                         outcome="verified", informational=1)
         spoof = inbox.put(self.live, "process", SECRET, process="../" + SECRET, exit_code=True, signal=500)
         for key in (inbox.WAKE_REQUEST, inbox.RECEIPTS, inbox.UNCONFIRMED):
             inbox.write_json(self.live / key, {"ids": [[SECRET]], "seen": [valid["id"]], "at": float("inf")})
         inbox.write_json(self.live / inbox.PROGRESS, {valid["id"]: {
             "visible": 1234, "read": True, "handoff": {}, "activity": 10**600, "resolved": float("nan")}})
         rows = self.snapshot()
+        self.assertNotIn("plan_id", rows[fake["id"]])
+        self.assertNotIn("informational", rows[fake["id"]])
+        self.assertNotIn(SECRET, inbox.receipt(fake))
         for field in ("via", "outcome", "phase", "review_round", "capability", "delegation",
                       "result_reminder", "notice_of", "wake_requested_at", "delivered_at"):
             self.assertNotIn(field, rows[malformed["id"]])

@@ -87,6 +87,7 @@ agentrun assist --agent claude --role orchestrator
 |---|---|---|
 | `delegate_policy` | `agent-delegate policy` | 現行の判断基準とフックの準備状態 |
 | `delegate_plan` | `agent-delegate plan` または `agent-delegate plan PLAN` | 進行中の計画、目的、残作業、依存関係を確認 |
+| `delegate_plan(plan_id="notify", focus=True)` | `agent-delegate plan notify --focus` | 既存の計画を現在の作業として選択 |
 | `delegate_parent` | `agent-delegate parent` | 親が直接編集した対象、レビューの要否、進行中の監査を確認 |
 | `delegate_list` | `agent-delegate list docs/benchmark-plan-tex --recursive` | 作業先のファイルをサイズ付きで列挙 |
 | `delegate_search` | `agent-delegate search '評価対象' docs/benchmark-plan-tex` | ファイル名、行番号、該当箇所を取得 |
@@ -120,6 +121,12 @@ agent-delegate plan notify
 タスクを登録すると、担当、依存関係、実行・監査の状態、確認時の結論が計画に反映されます。親は `--goal`、`--decisions`、`--acceptance`、`--next` に短いメモを残せます。各項目の上限は UTF-8 で8,192バイトです。指定した項目だけを書き換えます。複数の画面で編集するときは `--if-revision N` で更新の競合を防げます。長い一覧は `next_offset` を次の `--offset` に渡します。
 
 同じセッションの再開時や会話の圧縮後は、親が `agent-delegate plan` と個別の計画を開いて現在の状態を確かめます。フックが渡すのは件数や ID などの要約です。メモやレポートを指示として自動挿入しません。Claude Code と Codex は起動・再開・圧縮時のフック、agy はモデル呼び出し前の入力やステップ数の変化を手掛かりにします。agy では圧縮が検知できない場合があります。いずれも長い会話での方針維持を助ける機能で、親が必ず分担を選ぶ保証はありません。
+
+新しい計画を `--goal` で作ると、その計画が一覧の先頭に来ます。`plan` と `policy` の `current_plan_id` で確認できます。既存の計画に戻るときは `agent-delegate plan notify --focus` を使います。選択は再開後も残り、旧計画の照会・メモの更新・遅れて届いた完了通知では切り替わりません。タスクを投入するときは引き続き `--plan-id notify` を付けます。
+
+終了フックが受理を促す範囲は現在の計画です。他の計画でも今回新しく完了した作業や質問、失敗は届きます。前回の別計画に残った `verified` の未取得通知は、その計画を選び直すまで保留します。整理のためだけに古いタスクを受理・再実行する必要はありません。
+
+旧計画の作業がすでに別の計画に置き換わった場合は、一覧の `archive_hint` を参考に、例えば `agent-delegate plan draft --abandon '改訂版に引き継いだ'` とします。実行中のタスクがある間は保管できません。記録と報告を残し、未受理のまま催促を止めます。`agent-delegate plan draft --reopen --focus` で再び選べます。保管も再開も自動では受理・再実行しません。
 
 再開直後は、待機より先に `plan` または `policy` で前回の状態を照合します。中断した処理は `unknown` になることがあり、親が証拠と実ファイルを確認して次の操作を決めます。以前の処理は自動で再実行しません。必要な確認を終えたら `agent-delegate plan notify --close`、未完のまま取り下げる場合は処理の終了後に `--abandon '理由'` を使います。終了済みの一覧は `agent-delegate plan --all`、再度開くには `--reopen` を使います。再度開くだけで委任は始まりません。
 
@@ -207,7 +214,7 @@ agent-delegate wait-any --timeout 300
 画面向けの通知に加え、親にも通常の返答で次のような行を示すよう求めます。時刻は受信箱に通知を置いた時刻です。例えば `verified` なら、親が結果を確認してから `confirm` します。通知だけで作業の採用は決まりません。
 
 ```text
-［委任監査通知 16:08:33］t-3871ec52c1272f58813d verified
+［委任監査通知 16:08:33］t-3871ec52c1272f58813d verified（計画 notify）
 ［プロセス通知 16:08:37］cell64 exit 1
 ```
 
@@ -217,7 +224,11 @@ agent-delegate wait-any --timeout 300
 
 **受信箱が空でも、親が結果を取得したとは限りません。** Orchestrator はタスクごとに最新の結果を追跡します。受信箱が満杯なら空きができてから配達し、通知が消えた場合や、配達から約60～70秒たっても結果が未取得の場合は、同じ結果について1回だけ再通知します。監査をやり直したり、自動で承認したりはしません。
 
-例えば `verified（第2回）（結果未取得）` と出たら、親は同じ ID の `agent-delegate task-result ID` を開きます。`task-status` の `notice_state` は `retrying`（受信箱への登録を再試行中）、`posted`（登録済み）、`reminded`（再通知済み）、`retrieved`（最新の結果を取得済み）のいずれかです。状態一覧や過去の監査レポートを開いても最新の結果は取得済みになりません。取得済みでも、内容の確認や採用は別に必要です。
+例えば `verified（第2回）（結果未取得）` と出たら、親は同じ ID の `agent-delegate task-result ID` を開きます。`task-status` の `notice_state` は `retrying`（受信箱への登録を再試行中）、`posted`（登録済み）、`reminded`（再通知済み）、`retrieved`（最新の結果を取得済み）、`deferred`（旧計画の再選択まで保留）、`informational`（状態の案内のみ）、`retired`（追跡終了）のいずれかです。状態一覧や過去の監査レポートを開いても最新の結果は取得済みになりません。
+
+- 取得済みの報告でも実ファイルの確認は必要です。`workspace_busy` の間は `verified` でも `next_action=defer_verification` が表示され、フックも受理を求めません。親は別の作業を進めるか、終了通知を待てます。書き込みが終わってから検証し、内容が正しければ受理します。
+- `confirm` で入力変更が判明して `stale` になっても、同じ報告の取得記録は残ります。`（状態のみ）` の通知で全文を取り直す必要はありません。再監査で新しい報告が届けば、その報告について改めて取得を確認します。
+- `stale` で `next_action` が `null` なら、その ID での復旧は終了です。終了フックは繰り返し確認を求めません。成果は未受理のまま残り、計画の `ended_unaccepted` に数えます。後続作業に必要な前提が満たされなければ `dependency_failed` として通知します。
 
 新しいフックと常駐の照合処理は更新後に起動・再開したセッションで有効です。実行中の仕事や実験を終えてから該当セッションを再開してください。更新前から動いているサービスには待機用の記録がないことがあります。その場合は `agent-delegate task-wait ID1 ID2` で個別に待てます。過去の通知を一斉に再送することはありません。
 

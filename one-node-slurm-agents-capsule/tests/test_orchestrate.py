@@ -779,6 +779,147 @@ class Recovery(Configured):
             self.s.coordinator.notices.next_check = 0
             self.s.coordinator.check_notices()
 
+    def test_read_report_does_not_become_unread_when_confirm_finds_changed_inputs(self):
+        import inbox
+        import parent_wait
+        key = self.submit("stale-review", capability="implementation", task="mode=write")["task_id"]
+        self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+        [first] = inbox.take(self.s.live, "hook-midturn")
+        inbox.track_receipts(self.s.live, [first])
+        self.assertEqual(self.wait(key)["status"], "verified")
+        (self.workspace / "README.md").write_text("external edit\n")
+        stale = self.control(key, "confirm")
+        self.assertEqual((stale["status"], stale["next_action"], stale["notice_state"]),
+                         ("stale", "recheck", "retrieved"))
+        [changed] = inbox.take(self.s.live, "hook-midturn")
+        self.assertIn("（計画 demo）（状態のみ）", inbox.receipt(changed))
+        self.assertTrue(changed["informational"])
+        self.assertNotIn("結果未取得", inbox.receipt(changed))
+        inbox.track_receipts(self.s.live, [changed])
+        self.assertFalse(inbox.check_receipts(self.s.live, "Continuing the integration."))
+        self.assertNotIn("visible", inbox.notification_progress(self.s.live)[first["id"]])
+        self.assertFalse(parent_wait.snapshot(self.s.live)[1])
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        with patch("task_notice.RESULT_GRACE", 0):
+            self.check_now()
+            self.assertFalse(inbox.pending(self.s.live))
+            self.assertFalse(parent_wait.snapshot(self.s.live)[1])
+            self.control(key, "recheck", "Audit the changed input")
+            self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+            [new] = inbox.take(self.s.live, "hook-midturn")
+            self.assertEqual(new["outcome"], "verified")
+            self.assertFalse(new["informational"])
+            inbox.track_receipts(self.s.live, [new])
+            self.assertEqual(inbox.check_receipts(self.s.live, ""), [inbox.receipt(new)])
+            self.check_now()
+            [again] = inbox.take(self.s.live, "hook-stop")
+            self.assertEqual(again["notice_of"], new["id"])
+            self.assertIn("結果未取得", inbox.receipt(again))
+
+    def test_terminal_stale_without_retrieval_stays_inspectable_without_any_wait_or_reminder(self):
+        import inbox
+        import parent_wait
+        self.policy["execution"].update(max_replans=0)
+        self.update()
+        key = self.submit("terminal")["task_id"]
+        self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+        (self.workspace / "README.md").write_text("new input\n")
+        stale = self.control(key, "confirm")
+        self.assertEqual(stale["notice_state"], "informational")
+        self.assertIsNone(stale["next_action"])
+        [changed] = inbox.take(self.s.live, "hook-stop")
+        self.assertEqual(changed["outcome"], "stale")
+        inbox.track_receipts(self.s.live, [changed])
+        with patch("task_notice.RESULT_GRACE", 0):
+            for _ in range(3):
+                self.check_now()
+                self.assertFalse(inbox.pending(self.s.live))
+                self.assertEqual(parent_wait.stop_action(self.s.live), (None, 0))
+                self.assertFalse(inbox.check_receipts(self.s.live, ""))
+        self.assertNotIn("read", inbox.notification_progress(self.s.live)[changed["id"]])
+        self.assertFalse(self.s.call("task_status", {"plan_id": "demo"})["completed"])
+        result = self.wait(key)
+        self.assertEqual(result["status"], "stale")
+        self.assertEqual(result["notice_state"], "retrieved")
+        self.assertIn("observed", result["attempts"][0]["report"]["summary"])
+
+    def test_upgrade_of_old_stale_receipts_quiets_the_wait_without_fabricating_a_read(self):
+        import inbox
+        import parent_wait
+        keys = []
+        for i, limit in enumerate((0, 3)):
+            self.policy["execution"].update(max_replans=limit)
+            self.update()
+            key = self.submit("old-" + str(i))["task_id"]
+            self.wait(key, "verified")
+            (self.workspace / "README.md").write_text("revision " + str(i))
+            self.assertEqual(self.control(key, "confirm")["status"], "stale")
+            keys.append(key)
+        inbox.take(self.s.live, "hook-stop")
+        self.s.close()
+        # Old services stored a posted or reminded receipt for the stale decision.
+        # There is no longer proof that the report was retrieved before confirmation.
+        store = self.s.store / "orchestration"
+        ledger = store / "tasks.json"
+        data = json.loads(ledger.read_text())
+        for key, state in zip(keys, ("posted", "reminded")):
+            task = data["tasks"][key]
+            task.pop("retrieved_attempt")
+            task.pop("notice_informational")
+            receipt = store / "notices" / (key + ".json")
+            receipt.write_text(json.dumps(dict(json.loads(receipt.read_text()), status=state)))
+            parent_wait.publish(self.s.live, key, "stale")
+        ledger.write_text(json.dumps(data))
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        with patch("task_notice.RESULT_GRACE", 0):
+            self.check_now()
+        self.assertFalse(inbox.pending(self.s.live))
+        self.assertEqual(parent_wait.stop_action(self.s.live), (None, 0))
+        for key, action in zip(keys, (None, "replan")):
+            record = self.s.call("task_status", {"task_id": key})
+            self.assertEqual(record["notice_state"], "informational")
+            self.assertEqual(record["next_action"], action)
+            self.assertEqual(record["status"], "stale")
+            self.assertEqual(record["attempt"], 1)
+
+    def test_confirmation_before_first_delivery_keeps_one_public_line_without_an_obsolete_instruction(self):
+        import inbox
+        for accepted in (False, True):
+            key = self.submit("early-" + str(accepted))["task_id"]
+            self.wait(key, "verified")
+            if accepted:
+                self.control(key, "confirm")
+            [first] = inbox.take(self.s.live, "hook-midturn")
+            self.assertIn(key + " verified（計画 demo）（状態のみ）", inbox.receipt(first))
+            self.assertNotIn("delegate_task_result", first["text"])
+            self.assertEqual("Already confirmed" in first["text"], accepted)
+            inbox.track_receipts(self.s.live, [first])
+            self.assertFalse(inbox.check_receipts(self.s.live, ""))
+            self.assertNotIn("visible", inbox.notification_progress(self.s.live)[first["id"]])
+
+    def test_read_after_reminder_queued_retires_only_that_reminder_before_handoff(self):
+        import history_delivery
+        import inbox
+        key = self.submit("race")["task_id"]
+        self.s.call("task_wait", {"task_ids": [key], "timeout": 20})
+        [first] = inbox.take(self.s.live, "hook-midturn")
+        inbox.track_receipts(self.s.live, [first])
+        with patch("task_notice.RESULT_GRACE", 0):
+            self.check_now()
+        [queued] = inbox.pending(self.s.live)
+        self.wait(key, "verified")
+        user = inbox.put(self.s.live, "user", "continue")
+        self.assertEqual([item["id"] for item in inbox.take(self.s.live, "hook-stop")], [user["id"]])
+        self.assertFalse(inbox.check_receipts(self.s.live, ""))
+        progress = inbox.notification_progress(self.s.live)
+        self.assertIn("read", progress[first["id"]])
+        self.assertNotIn("handoff", progress[queued.stem])
+        rows = {item["id"]: item for item in history_delivery.snapshot(self.runs, set())}
+        self.assertEqual(rows[queued.stem]["state"], "retired")
+        self.assertIn("（計画 demo）", rows[first["id"]]["receipt"])
+        self.assertNotIn("visible_at", rows[first["id"]])
+
     def test_second_review_claimed_without_reading_the_result_is_reminded_once(self):
         import inbox
         key = self.submit("code", capability="implementation", task="mode=write finding long-review")["task_id"]

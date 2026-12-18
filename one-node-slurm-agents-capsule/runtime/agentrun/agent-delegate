@@ -412,6 +412,8 @@ def main():
     plan.add_argument("--all", action="store_true", help="Also list completed and abandoned plans")
     plan.add_argument("--offset", type=int, help="Continue a list or task graph at next_offset")
     plan.add_argument("--if-revision", type=int, help="Reject an update if the handoff notes changed")
+    plan.add_argument("--focus", action="store_true", default=None,
+                      help="Make this open plan current for reminders and resume, without scheduling work")
     plan.add_argument("--goal", help="Record the user goal. Keep secrets and raw logs out of plan fields.")
     plan.add_argument("--decisions", help="Replace the summary of agreed decisions")
     plan.add_argument("--acceptance", help="Replace the plan completion criteria")

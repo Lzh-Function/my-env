@@ -50,7 +50,10 @@ def send(live, item, reminder, notice_of=None):
     command = {"review": "agent-review status", "delegate": "agent-delegate result",
                "task": "agent-delegate task-result"}[item["kind"]]
     fields["review_id" if review else "delegation"] = name
-    text = f"{name} {status}. Inspect {command} {name}. Do not resubmit or approve automatically."
+    if item.get("plan_id"):
+        fields["plan_id"] = item["plan_id"]
+    plan = f" (plan {item['plan_id']})" if item.get("plan_id") else ""
+    text = f"{name} {status}{plan}. Inspect {command} {name}. Do not resubmit or approve automatically."
     return inbox.put(live, "review" if review else "delegate", text, **fields)
 
 

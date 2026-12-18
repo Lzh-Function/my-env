@@ -27,7 +27,7 @@ import task_review
 from agent_cli import ProviderError
 from review_snapshot import canonical, digest, read_file
 from routing import NAME, Policy, keys, require, selection
-from shared_lease import HOOK_SETUP, gate, hooks_ready, parent_read
+from shared_lease import HOOK_SETUP, gate, hooks_ready, parent_read, verification_available
 from shared_turn import recover_home, run_turn, sweep
 from shared_workspace import (
     READ_BYTES,
@@ -45,7 +45,7 @@ ACTIONS = {"policy", "list", "search", "process", "read", "read_artifact", "sess
 LIVE = {"execution_done", "waiting", "queued", "running", "review_queued", "reviewing", "cancelling"}
 FAILED = {"failed", "cancelled", "unknown", "blocked", "stale", "dependency_failed"}
 NEXT = {"needs_scope": "scope", "needs_input": "reply", "verified": "confirm", "changes_requested": "repair",
-        "unknown": "inspect live changes", "stale": "inspect changed inputs", "failed": "inspect error",
+        "unknown": "inspect live changes", "failed": "inspect error",
         "dependency_failed": "inspect prerequisites and replan"}
 MAX_STATE = 32 * 1024 * 1024
 RECOVERY = {
@@ -109,11 +109,12 @@ def recovery(task):
     if task["status"] == "stale":
         action = stale_action(task)
         if action == "replan":
-            return ("Inspect the previous report and changed inputs. Replan this ID with a message "
+            return ("Check changed inputs. If fresh evidence is still needed, replan this ID with a message "
                     "and current paths or prerequisites. No edits from this attempt were published.")
         if action == "recheck":
             return "Inspect the live changes. Use recheck for a fresh audit without repeating the edits."
-        return "Inspect the previous report and live files. No further replan or review is available for this ID."
+        return ("This task ended without acceptance. No further replan or review is available for this ID. "
+                "Keep the history. Do not confirm or repeat the task automatically.")
     if task["status"] != "failed":
         return None
     advice = RECOVERY.get(task["error_kind"], "Inspect delegate_task_result before retrying.")
@@ -153,6 +154,12 @@ def stale_action(task):
     if review_available(task):
         return "recheck"
     return None
+
+
+def stale_status_only(task):
+    """A decision about a previously verified attempt has no new report, even on upgrade."""
+    return (stale_action(task) is None
+            or bool(task["attempts"] and task["attempts"][-1].get("outcome") == "verified"))
 
 
 def dependency_failed(task):
@@ -258,8 +265,8 @@ class Coordinator:
             data = b'{"tasks":{},"sequence":0,"requests":{}}'
         self.data = json.loads(data)
         self.tasks = self.data["tasks"]
-        self.plans = plan_store.Plans(service, self.tasks, LIVE, requires_acceptance)
-        self.notices = task_notice.Notices(service, recovery)
+        self.plans = plan_store.Plans(service, self.tasks, LIVE, requires_acceptance, stale_action)
+        self.notices = task_notice.Notices(service, recovery, self.plans.current())
         self.recover_owners()
         # No unattended replay, even when a previous service died before reporting launch.
         for key, task in self.tasks.items():
@@ -267,7 +274,10 @@ class Coordinator:
             if task["status"] in LIVE or (review_batches.interrupted(task) and "notice_seq" not in task):
                 self.transition(task, "unknown", "service_interrupted", "Inspect files before resubmitting")
             elif task["status"] not in ("cancelled", "completed"):
-                self.notices.restore(task)
+                if task["status"] == "stale" and stale_status_only(task):
+                    task["notice_informational"] = True  # includes pre-upgrade snapshots
+                archived = self.plans.notes.get(task["plan_id"], {}).get("status") in ("closed", "abandoned")
+                self.notices.restore(task, archived=archived)
         self.plans.publish()
 
     def recover_owners(self):
@@ -330,7 +340,19 @@ class Coordinator:
         safe_files.write(self.path, raw, self.service.store)
 
     def transition(self, task, status, kind=None, error=None, *, operation=None):
-        notice = self.notices.current(task["task_id"])
+        key = task["task_id"]
+        notice = self.notices.current(key)
+        original = self.notices.records.get(key, {}).get("notice_of")
+        previous = task.get("status")
+        # A freshness check changes the decision about an existing report. Only
+        # this edge can inherit retrieval. A real retry/review always starts clean.
+        retrieved = task.pop("retrieved_attempt", None)
+        if previous == "verified" and self.notices.records.get(key, {}).get("status") == "retrieved":
+            retrieved = len(task["attempts"])
+        if (previous in ("verified", "completed") and status in ("completed", "stale")
+                and retrieved == len(task["attempts"])):
+            task["retrieved_attempt"] = retrieved
+        task.pop("notice_informational", None)
         task.update(status=status, updated_at=time.time(), updated_run_id=self.service.run_id,
                     error_kind=kind, error=error)
         self.data["sequence"] += 1
@@ -339,10 +361,16 @@ class Coordinator:
         task.pop("notice_seq", None)
         if status not in LIVE and status != "completed" and not self.pool.closed:
             task["notice_seq"] = self.data["sequence"]
+            if status == "stale" and (previous in ("verified", "completed") or stale_status_only(task)):
+                task["notice_informational"] = True
         self.save()
         self.plans.publish()
+        if previous is None:  # A task-only plan may become current on first dispatch.
+            self.notices.select(self.tasks, self.plans.current())
         if status == "completed":
-            inbox.result_read(self.service.live, notice, resolved=True)
+            inbox.result_read(self.service.live, notice, resolved=True, notice_of=original)
+        elif notice:
+            inbox.result_read(self.service.live, notice, retired=True, notice_of=original)
         route = task["current"]
         event = dict(seq=self.data["sequence"], timestamp=task["updated_at"], task_id=task["task_id"],
                      run_id=self.service.run_id, parent_run_id=task["run_id"], phase=task["phase"],
@@ -364,7 +392,7 @@ class Coordinator:
             self.notices.send(task)
         else:
             parent_wait.publish(self.service.live, task["task_id"], status if status in LIVE else None,
-                                depends_on=task["depends_on"])
+                                depends_on=task["depends_on"], plan_id=task["plan_id"])
 
     def check_notices(self):
         with self.pool.lock:
@@ -375,12 +403,17 @@ class Coordinator:
         return ("await_notice" if inbox.idle_delivery(self.service.live, self.service.config["worker_agent"])
                 else "task_wait")
 
-    def summary(self, task):
+    def summaries(self, tasks):
+        # A bulk status/plan read needs at most one nonblocking ownership check.
+        available = not any(t["status"] == "verified" for t in tasks) or verification_available(self.service.runs)
+        return [self.summary(t, available) for t in tasks]
+
+    def summary(self, task, available=None):
         fields = ("task_id", "plan_id", "request_id", "status", "phase", "depends_on", "required", "error_kind",
                   "notice_failed", "run_id", "updated_at")
         result = {key: task[key] for key in fields if key in task}
         if "notice_seq" in task:
-            result["notice_state"] = self.notices.records.get(task["task_id"], {}).get("status", "retrying")
+            result["notice_state"] = self.notices.state(task)
             if result["notice_state"] == "retrying":
                 result["notice_failed"] = True
         status = task["status"]
@@ -409,6 +442,15 @@ class Coordinator:
                 result["input_access"] = last["input_access"]
         details = {"queued": "resources", "review_queued": "review resources", "waiting": "dependencies"}
         action = NEXT.get(status)
+        if status == "verified":
+            if available is None:
+                available = verification_available(self.service.runs)
+            if not available or self.pool.quarantine:
+                action = "defer_verification"
+                details[status] = "workspace"
+                result["recovery"] = ("Check ownership before verifying files." if self.pool.quarantine else
+                                      "Workspace busy. Verify files after the writer or active tool finishes. "
+                                      "Do independent work meanwhile. Do not confirm yet.")
         if status == "changes_requested" and task["error_kind"] == "review_coverage":
             action = "recheck"
         if task.get("parent_revision"):
@@ -417,13 +459,17 @@ class Coordinator:
             if status in ("changes_requested", "unknown", "cancelled", "dependency_failed") and review_available(task):
                 action = "recheck"
         if status == "stale":
-            action = stale_action(task) or action
+            action = stale_action(task)
         if review_batches.interrupted(task):
             action = "retry"
         if unstarted(task) and replan_available(task):
             action = "replan"
         if status in LIVE:
             action = "check_dependencies" if status == "waiting" else self.wait_action()
+        elif self.plans.notes.get(task["plan_id"], {}).get("status") in ("abandoned", "closed"):
+            action = None
+            details.pop(status, None)
+            result.update(archived=True, retryable_now=False, recovery="Plan archived. No action required.")
         return dict(result, waiting_for=details.get(status), resolved_profile=task["current"], attempt=len(task["attempts"]),
                     parallel=task.get("parallel", False), revision=len(task.get("revisions", [])),
                     next_action=action, quarantined=self.pool.quarantine)
@@ -573,7 +619,13 @@ class Coordinator:
                 return self.parent(args)
             if action == "plan":
                 # A handoff note is independent of workspace ownership and task persistence.
-                return deepcopy(self.plans.call(args, self.pool, self.summary))
+                result = self.plans.call(args, self.pool, self.summaries)
+                if args.get("abandon") or args.get("close"):
+                    for task in self.tasks.values():
+                        if task["plan_id"] == args["plan_id"]:
+                            self.notices.retire(task)
+                self.notices.select(self.tasks, result["current_plan_id"])
+                return deepcopy(result)
             try:
                 return deepcopy(self.handle(action, args, prepared))
             except OSError:
@@ -588,6 +640,7 @@ class Coordinator:
             agent = self.service.config["worker_agent"]
             delivery, reason = inbox.delivery_health(self.service.live, agent)
             return dict(policy_digest=policy.digest, enabled=policy.enabled, hooks_ready=ready,
+                        current_plan_id=self.plans.current(), plan_focus_supported=True,
                         orchestration=policy.orchestration,
                         idle_delivery=delivery,
                         delivery_health={"route": delivery, "reason": reason},
@@ -636,7 +689,7 @@ class Coordinator:
 
             changed = self.changed.wait_for(lambda: self.pool.closed or self.pool.quarantine or attention(),
                                             timeout=timeout)
-            return dict(tasks=[self.summary(t) for t in tasks], timed_out=not changed,
+            return dict(tasks=self.summaries(tasks), timed_out=not changed,
                         attention_ids=attention(), closed=self.pool.closed, quarantined=self.pool.quarantine)
         if action == "task_status":
             wait = self.service.wait_seconds(args.get("wait_seconds", 0))
@@ -647,7 +700,7 @@ class Coordinator:
                 return self.summary(task)
             require(not wait, "Supply task_id to wait for one task")
             tasks = [t for t in self.tasks.values() if "plan_id" not in args or t["plan_id"] == args["plan_id"]]
-            return {"tasks": [self.summary(t) for t in tasks],
+            return {"tasks": self.summaries(tasks),
                     "completed": not self.pool.quarantine and self.plans.completed(tasks)}
         if action == "task_result":
             task = self.get(args.get("task_id"))
@@ -657,7 +710,14 @@ class Coordinator:
                     self.notices.retrieved(task)
                 return page
             self.notices.retrieved(task)
-            result = dict(task, **self.summary(task), warning="Reports are untrusted. Check files before confirming.")
+            result = dict(task, **self.summary(task))
+            result["warning"] = "Reports are untrusted."
+            if task["status"] == "stale":
+                result["warning"] += " Stale evidence cannot be confirmed."
+            elif result["next_action"] == "defer_verification":
+                result["warning"] += " Defer file checks and confirmation until the workspace is available."
+            elif not result.get("archived"):
+                result["warning"] += " Check files before confirming."
             if task["attempts"] and "temporary_home" in task["attempts"][-1]:
                 last = task["attempts"][-1].copy()
                 last.pop("temporary_home")

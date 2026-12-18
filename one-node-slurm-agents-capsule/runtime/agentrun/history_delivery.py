@@ -14,6 +14,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+import plan_store
 import safe_files
 
 NATIVE = "Claude Code task notification"
@@ -150,6 +151,10 @@ def _public(message):
             row["review_round"] = number
         if group := inbox.review_group(message):
             row.update(review_group=group[0], review_groups=group[1])
+        if plan := plan_store.task_plan(message):
+            row["plan_id"] = plan
+            if message.get("informational") is True:
+                row["informational"] = True
     elif kind == "review":
         name = message.get("review_id")
         if isinstance(name, str) and re.fullmatch(r"review-[0-9a-f]{32}", name):
@@ -227,6 +232,8 @@ def snapshot(run, warnings):
             if at and (claimed or key in ("read", "resolved", "retired")):
                 row[key + "_at"] = _iso(at)
         original = fields.get("notice_of")
+        if claimed and "retired_at" in row and "delivered_at" not in row:
+            row["state"] = "retired"
         if isinstance(original, str) and inbox.IDENT.fullmatch(original) and original != ident:
             row.setdefault("notice_of", original)
         if row.get("result_reminder") is False:
@@ -254,7 +261,7 @@ def snapshot(run, warnings):
 def describe(item):
     """Compact, fixed vocabulary for a line following the public receipt."""
     state = item.get("state")
-    labels = ["配信待ち" if state == "pending" else "配信済み" if state == "delivered" else "配信未確認"]
+    labels = [{"pending": "配信待ち", "delivered": "配信済み", "retired": "配信前に追跡終了"}.get(state, "配信未確認")]
     via = item.get("via")
     if isinstance(via, str) and via in VIA:
         labels[0] += "（" + VIA[via] + "）"
@@ -272,6 +279,6 @@ def describe(item):
         labels.append("結果取得済み")
     if item.get("resolved_at"):
         labels.append("対応済み")
-    if item.get("retired_at"):
+    if item.get("retired_at") and state != "retired":
         labels.append("追跡終了")
     return "、".join(labels)

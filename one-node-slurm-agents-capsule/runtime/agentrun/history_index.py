@@ -571,8 +571,10 @@ def show(found, words, limit):
         if summary:
             print("    " + summary)
         if conversation.records["plans"]:
-            plan = conversation.records["plans"][-1]
-            print("    直近の計画: " + one_line(f"{plan['plan_id']} ({plan['status']}) " + plan.get("goal", ""), 80))
+            selected = history_context.selected_plan(conversation.records["plans"])
+            plan = selected or conversation.records["plans"][-1]
+            label = "選択中の計画" if selected else "直近の計画"
+            print(f"    {label}: " + one_line(f"{plan['plan_id']} ({plan['status']}) " + plan.get("goal", ""), 80))
         for task_id, number in conversation.report_hits:
             print(f"    報告全文に一致: agentrun history report {latest['archive_id']} {task_id} {number}")
         matches = list(batch_matches(conversation, words))

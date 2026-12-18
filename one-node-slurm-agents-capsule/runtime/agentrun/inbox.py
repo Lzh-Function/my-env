@@ -33,6 +33,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+import plan_store
 import safe_files
 from obsidian_note import zone
 
@@ -244,7 +245,7 @@ def set_aside(path: Path, box: Path) -> None:
 
 
 def take(live: Path, via: str, *, background_only=False) -> list[dict]:
-    """Claim every undelivered message, oldest first; each is moved to delivered/ by this caller only."""
+    """Claim in arrival order. Surface urgent current-plan tasks first within the task slots."""
     box = folder(live)
     done = box / "delivered"
     taken = []
@@ -266,6 +267,21 @@ def take(live: Path, via: str, *, background_only=False) -> list[dict]:
         if message is None:
             set_aside(target, box)
             continue
+        plan = plan_store.task_plan(message)
+        if plan and message.get("id") == target.stem:
+            # A read or a decision can race the hook which would deliver a reminder.
+            # Keep the exact event in history without recording a handoff or a visible reply.
+            fields = notification_progress(live).get(target.stem, {})
+            if "retired" in fields or (message.get("result_reminder") is True
+                                       and ("read" in fields or "resolved" in fields)):
+                result_read(live, target.stem, retired=True)
+                continue
+            if message.get("outcome") == "verified" and ("read" in fields or "resolved" in fields):
+                # Preserve the first public receipt even if an explicit wait won
+                # the race. Its original retrieval instruction is now obsolete.
+                state = ("Already confirmed. No action needed." if "resolved" in fields else
+                         "Report already retrieved. Verify files before confirming. Defer while workspace_busy.")
+                message.update(informational=True, text=f"Task {message['delegation']} verified (plan {plan}). {state}")
         message.update(delivered_at=time.time(), via=via, arrived_at=arrived)  # overwrites any key it had
         message.pop("wake_requested_at", None)
         if message["kind"] in BACKGROUND:
@@ -277,6 +293,7 @@ def take(live: Path, via: str, *, background_only=False) -> list[dict]:
         except OSError:
             pass
         taken.append(message)
+    plan_store.prioritize(live.parent, taken)
     return taken
 
 
@@ -337,6 +354,10 @@ def receipt(message: dict) -> str:
             label = "委任調査"
     if message.get("result_reminder") is True:
         status += "（結果未取得）"
+    if plan := plan_store.task_plan(message):
+        status += f"（計画 {plan}）"
+        if message.get("informational") is True:
+            status += "（状態のみ）"
     return f"［{label}通知 {when}］{name} {status}"
 
 
@@ -357,7 +378,7 @@ def quote_headings(text: str) -> str:
 
 
 def render(messages: list[dict], delegated: bool = False) -> str:
-    """What the agent reads: each message under its heading, oldest first (anything else is left out).
+    """What the agent reads: each message under its heading in delivery order (anything else is left out).
     delegated (see delegation_note_due): each message that speaks for the user ends with DELEGATION_NOTE."""
     parts = []
     for message in messages:
@@ -596,7 +617,7 @@ def acknowledged(live: Path, ids) -> bool:
     return True
 
 
-def result_read(live: Path, message_id, *, resolved=False, retired=False) -> None:
+def result_read(live: Path, message_id, *, resolved=False, retired=False, notice_of=None) -> None:
     """Report retrieval/confirmation only for the service-provided message ID."""
     if not isinstance(message_id, str) or not IDENT.fullmatch(message_id):
         return
@@ -604,6 +625,8 @@ def result_read(live: Path, message_id, *, resolved=False, retired=False) -> Non
     # Presence of a decision alone must not show a retrieval in send --status.
     event = "retired" if retired else "resolved" if resolved else "read"
     update = {event: time.time()}
+    if isinstance(notice_of, str) and IDENT.fullmatch(notice_of) and notice_of != message_id:
+        update["notice_of"] = notice_of
     with receipt_lock(live, timeout=.04) as locked:
         if locked:
             _record(live, {message_id: update})
@@ -713,6 +736,7 @@ def _check_receipts(live, last):
     missing = []
     confirmed = {}
     lines = []
+    progress = notification_progress(live)
     for ident in groups["pending"] + groups["reminded"]:
         item = state(live, ident)
         if not item or "delivered_at" not in item:
@@ -721,6 +745,13 @@ def _check_receipts(live, last):
         if line and line in last:
             groups["seen"].append(ident)
             confirmed[ident] = {"visible": time.time()}
+        elif (item.get("kind") == "delegate" and isinstance(item.get("delegation"), str)
+              and plan_store.TASK.fullmatch(item["delegation"])
+              and (item.get("informational") is True
+                   or any(k in progress.get(ident, {}) for k in ("read", "resolved", "retired", "visible")))):
+            # The last reply may omit lines shown earlier. Never invent visibility
+            # or infer a read of a later round from the task ID.
+            continue
         elif line and ident in groups["pending"]:
             missing.append(ident)
             lines.append(line)
@@ -1073,12 +1104,12 @@ def describe(message: dict, confirmed=(), progress=None) -> str:
         elif "handoff" in phases and "read" not in phases and "resolved" not in phases:
             state += "  親の応答未確認"
     else:
-        state = "待機中"
+        state = "配信前に追跡終了" if "retired" in phases else "待機中"
     if "read" in phases:
         state += "  結果取得済み"
     if "resolved" in phases:
         state += "  対応済み"
-    elif "retired" in phases and "read" not in phases:
+    elif "retired" in phases and "read" not in phases and "delivered_at" in message:
         state += "  追跡終了（取得未確認）"
     if message["kind"] in BACKGROUND:
         return f"  {when}  {receipt(message)}  {state}"
