@@ -255,6 +255,8 @@ class Recorded(runtime.Configured):
         self.assertEqual(history_events.counts([item])["rechecks"], 1)
 
     def test_large_report_repair_and_review_limit_keep_their_underlying_cause(self):
+        self.policy["execution"]["max_review_rounds"] = 2
+        self.update()
         key = self.submit("repair", capability="implementation", task="mode=write finding long-review")["task_id"]
         self.assertEqual(self.wait(key)["status"], "changes_requested")
         self.control(key, "repair", "mode=write")

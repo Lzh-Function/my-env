@@ -54,6 +54,7 @@ def check_orchestrator(agent, hooks):
     policy = call("policy")
     assert policy["hooks_ready"] and policy["enabled"], policy
     assert policy["orchestration"]["enforcement"] == "balanced"
+    assert policy["limits"]["max_review_rounds"] == 20
     assert call("plan", "matrix", "--goal", "Coordinate three readers", "--next", "Review direct edits")["status"] == "open"
     assert call("plan", "other", "--goal", "Unrelated work")["current"]
     assert call("plan", "matrix", "--focus")["current"]
@@ -182,6 +183,7 @@ def check_orchestrator(agent, hooks):
     result = call("task-result", key)
     assert result["phase"] == "review" and result["status"] == "verified", result
     assert result["paths"] == ["direct.txt"] and result["round"] == 1
+    assert result["limits"]["max_review_rounds"] == 20
     assert [a["outcome"] for a in result["attempts"]] == ["needs_input", "batch_approved", "verified"]
     assert len({a["session_id"] for a in result["attempts"]}) == 3
     assert call("parent")["review_due"]

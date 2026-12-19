@@ -7,7 +7,7 @@ from pathlib import Path
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
-LIMITS = {"max_active_tasks": (3, 1, 16), "max_review_rounds": (2, 1, 5), "max_replans": (3, 0, 8),
+LIMITS = {"max_active_tasks": (3, 1, 16), "max_review_rounds": (5, 1, 20), "max_replans": (3, 0, 8),
           "max_retries": (1, 0, 3), "timeout_seconds": (1800, 1, 86400)}
 ORCHESTRATION = {"enforcement": "balanced", "role_reminder": True, "require_review": True,
                  "allow_parent_small_edits": True}

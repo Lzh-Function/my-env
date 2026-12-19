@@ -25,8 +25,10 @@ def interrupted(task):
 
 
 def attempt_available(task):
-    # Successful intermediate groups advance a single audit, not its retry budget.
-    return sum(a.get("outcome") != "batch_approved" for a in task["attempts"]) < 16
+    # Normal work and review decisions already have a round budget. Counting them
+    # again here would prevent replies and retries late in a long audit.
+    progress = {"execution_done", "batch_approved", "changes_requested", "verified"}
+    return sum(a.get("outcome") not in progress for a in task["attempts"]) < 16
 
 
 def reviewed_paths(task, materials=None):

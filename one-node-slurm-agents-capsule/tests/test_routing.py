@@ -41,6 +41,21 @@ class Routing(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.resolve("documentation", "large", "ja", effort="low")
 
+    def test_review_rounds_default_and_range(self):
+        key = "max_review_rounds"
+        self.assertEqual(Policy(HOST_FILE).limits[key], 5)
+        del self.data["execution"][key]
+        self.assertEqual(self.read().limits[key], 5)
+        for value in (1, 2, 6, 20):
+            with self.subTest(value=value):
+                self.data["execution"][key] = value
+                self.assertEqual(self.read().limits[key], value)
+        for value in (0, 21, True, 5.0, "5", None):
+            with self.subTest(value=value):
+                self.data["execution"][key] = value
+                with self.assertRaisesRegex(ValueError, key):
+                    self.read()
+
     def test_hot_reload(self):
         p = self.read()
         self.assertEqual(p.resolve("implementation", "small")["executor"], "parent")

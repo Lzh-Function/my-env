@@ -621,6 +621,7 @@ class ClusterTests(unittest.TestCase):
         self.addCleanup(path.write_bytes, original)
         policy = json.loads(original)
         self.assertTrue(policy["enabled"])
+        policy["execution"]["max_review_rounds"] = 20
         for agent in AGENTS:
             policy["profiles"][agent] = dict(agent=agent, model="fixture-review-model")
         for profile in ("primary", "writer"):

@@ -716,7 +716,33 @@ class Tasks(Configured):
         with self.assertRaises(ValueError):
             self.start(self.s, "claude")
 
+    def test_default_review_limit_is_saved_at_submission_and_counts_the_first_review(self):
+        key = self.submit("default", capability="implementation", task="mode=write finding")["task_id"]
+        first = self.wait(key)
+        self.assertEqual((first["round"], first["status"]), (1, "changes_requested"))
+        self.policy["execution"]["max_review_rounds"] = 1
+        self.update()
+        self.assertEqual(self.s.call("policy", {})["limits"]["max_review_rounds"], 1)
+        self.s.close()
+        self.s = self.service(orchestrator=True, routing=str(self.path))
+        self.assertEqual(self.wait(key)["limits"]["max_review_rounds"], 5)
+        for number in range(2, 6):
+            self.control(key, "repair", f"mode=write attempt {number}")
+            task = self.wait(key)
+            self.assertEqual(task["round"], number)
+            self.assertEqual(task["status"], "changes_requested" if number < 5 else "blocked")
+        self.assertEqual(task["error_kind"], "review_limit")
+        with self.assertRaisesRegex(ValueError, "No review round"):
+            self.control(key, "repair", "Try again")
+        (self.workspace / "README.md").write_text("hello\n")
+        next_key = self.submit("new", capability="implementation", task="mode=write finding")["task_id"]
+        new = self.wait(next_key)
+        self.assertEqual(new["limits"]["max_review_rounds"], 1)
+        self.assertEqual((new["round"], new["status"], new["error_kind"]), (1, "blocked", "review_limit"))
+
     def test_same_provider_review_repair_and_limit(self):
+        self.policy["execution"]["max_review_rounds"] = 2
+        self.update()
         key = self.submit("code", capability="implementation", task="mode=write finding long-review")["task_id"]
         first = self.wait(key)
         self.assertEqual(first["status"], "changes_requested", first)

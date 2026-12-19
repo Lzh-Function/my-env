@@ -96,7 +96,7 @@
   "execution": {
     "max_active_tasks": 3,
     "max_replans": 3,
-    "max_review_rounds": 2,
+    "max_review_rounds": 5,
     "max_retries": 1,
     "timeout_seconds": 1800
   }

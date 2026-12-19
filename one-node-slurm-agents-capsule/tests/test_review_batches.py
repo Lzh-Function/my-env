@@ -148,6 +148,8 @@ class Evidence(fixtures.Configured):
                               ["README.md", "metrics.csv", self.plots[0]])
 
     def test_uncovered_second_group_cannot_be_approved_or_reset_the_round_budget(self):
+        self.policy["execution"]["max_review_rounds"] = 2
+        self.update()
         self.reviewer("""    if manifest['review_batch']['index'] == 2:
         result['checked_paths'].remove('overview-08.png')""")
         key = self.implementation(evidence_paths=self.proof)
@@ -163,6 +165,43 @@ class Evidence(fixtures.Configured):
         self.assertEqual([a["round"] for a in end["attempts"]], [0, 1, 1, 2, 2])
         with self.assertRaises(ValueError):
             self.act(key, "recheck", evidence_paths=self.proof, request_id="another")
+
+    def test_final_round_question_and_timeout_can_be_resolved_without_an_extra_round(self):
+        self.policy["execution"]["max_review_rounds"] = 20
+        self.update()
+        self.reviewer("""    if 'pass 20' in prompt and 'fixed' not in prompt:
+        result.update(status='needs_input', verdict='incomplete', findings=[], questions=['What changed?'])""")
+        key = self.submit("extended", capability="implementation", task="mode=write finding")["task_id"]
+        for number in range(1, 20):
+            task = self.wait(key)
+            self.assertEqual((task["status"], task["round"]), ("changes_requested", number))
+            self.control(key, "recheck", f"Review pass {number + 1}")
+        task = self.wait(key)
+        self.assertEqual((task["status"], task["round"]), ("needs_input", 20))
+        with patch("orchestrate.run_turn", side_effect=TimeoutError("late timeout")):
+            self.control(key, "reply", "The issue is fixed")
+            failed = self.wait(key)
+        self.assertEqual(failed["error_kind"], "timeout")
+        self.assertTrue(failed["retryable_now"])
+        self.control(key, "retry")
+        final = self.wait(key)
+        self.assertEqual((final["status"], final["round"]), ("verified", 20))
+        self.assertEqual([a["phase"] for a in final["attempts"]].count("work"), 1)
+        with self.assertRaisesRegex(ValueError, "No review round"):
+            self.control(key, "recheck", "Review pass 21")
+        self.assertEqual(self.control(key, "confirm")["status"], "completed")
+
+    def test_repeated_timeouts_still_exhaust_the_retry_budget(self):
+        with patch("orchestrate.run_turn", side_effect=TimeoutError("no progress")):
+            key = self.submit("timeouts")["task_id"]
+            for number in range(1, 16):
+                self.assertTrue(self.wait(key)["retryable_now"])
+                self.act(key, "retry", request_id=f"retry-{number}")
+            task = self.wait(key)
+            self.assertFalse(task["retryable_now"])
+            self.assertEqual(len(task["attempts"]), 16)
+            with self.assertRaisesRegex(ValueError, "Attempt limit reached"):
+                self.act(key, "retry", request_id="exhausted")
 
     def test_approved_groups_do_not_use_the_retry_budget(self):
         for index in range(129):
