@@ -22,6 +22,7 @@ agentrun auth login --agent NAME|--all [--run RUN_DIR]
 agentrun auth import --agent NAME|--all [--run RUN_DIR]
 agentrun auth status [--agent NAME]
 agentrun auth reset --agent NAME
+agentrun claude-trust [status|reset] [--repo PATH]  # Claude Code の作業フォルダの信頼を確認・解除する
 agentrun dry-run MODE [options] PROMPT
 agentrun assist [options] [PROMPT]
 agentrun assist --submit [options] PROMPT

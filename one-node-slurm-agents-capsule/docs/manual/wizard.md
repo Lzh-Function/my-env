@@ -73,7 +73,7 @@ agentrun wizard --agent codex    # 起動用のオプションを付けると、
 | run を選んで見る | run を選び（今いるディレクトリの run と、別の場所から起動した実行中の run）、概要を見たうえで、会話の再開（セッションが終わっていて会話が保存されている run だけ。再開前に設定を表示して確認し、セッションの名前も尋ねます。以前の版で作った run で既定から外れた設定があるときは、[確認がもう 1 回出ます](sessions.md#セッションを再開する)）、ログ（末尾 200 行か追いかけ表示）、`status.json`、成果物の点検、相互監査の一覧と追いかけ表示、会話履歴の保存し直し、バッチの履歴回収（`--submit` で投入し、まだ回収が終わっていない run だけ）、設定のテンプレート登録を行う | `resume`・`logs`・`tail`・`status`・`verify-run`・`reviews`・`history`・`history --watch`・`template save --from`・`list-runs`・`open-run` |
 | 会話履歴 | 一覧（作業リポジトリで絞り込み可）、キーワード検索、会話の名前の変更（新しい順に 40 件から選び、今の名前を直す。空にするとエージェントが付けた名前に戻す）、Markdown への書き出し（書き出し先は次回の既定値になります）、毎日の自動書き出しの登録と解除（cron）、書き出すノートに入れるマシンの名前（host）の登録と解除、最近の会話から委任・監査の報告を選んで表示（最大 40 件） | `history list`・`history search`・`history rename`・`history export-md`・`history schedule`・`history host`・`history report` |
 | テンプレートの管理 | run からの登録、中身の確認、削除（確認あり） | `template` |
-| 認証 | 状態の確認、ログイン、取り込み、保存した認証の削除（確認あり） | `auth status`・`auth login`・`auth import`・`auth reset` |
+| 認証 | 状態の確認、ログイン、取り込み、保存した認証の削除、[Claude Code の作業フォルダの信頼](configuration.md#claude-trust)の確認・解除（削除と解除は確認あり） | `auth status`・`auth login`・`auth import`・`auth reset`・`claude-trust` |
 | 起動内容だけ確認する | 起動と同じ質問に答えたあと、何も起動せずにマウントやコマンドを表示します。結果を見てから「この設定で実際に起動する」「設定を変更する」「wizard を終了する」を選べます。会話の再開は対象外です | `dry-run --show-mounts` |
 | 環境の点検と設定 | 起動に必要なものの点検（エージェントを選択）、エージェント CLI の確認、設定ファイルの検証、テストジョブ（投入か準備のみかを選択）、フックとスキルの設定の同期（確認あり）、[共有フォルダ](overseer.md#overseer)の設定と解除 | `doctor`・`agents`・`validate`・`smoke-test`・`sync-claude`・`sync-codex`・`sync-antigravity`・`shared` |
 | tmux | `agentrun` の tmux に入る（wizard は終わり、端末が tmux に入ります）、今の設定と窓の一覧を見る、対話セッションを [tmux の窓で起動する](sessions.md#tmux)か、起動した端末でそのまま動かすかを切り替える | `attach`・`tmux status`・`tmux on`・`tmux off` |

@@ -14,6 +14,7 @@
   - [`dry-run` に表示されたディレクトリが存在しない](#dry-run-に表示されたディレクトリが存在しない)
   - [`status` が `{}` のまま](#status-が--のまま)
   - [`verify-run` が `artifacts/report.md` で失敗する](#verify-run-が-artifactsreportmd-で失敗する)
+  - [Claude Code で毎回フォルダの信頼を尋ねられる](#claude-code-で毎回フォルダの信頼を尋ねられる)
   - [Codex の信頼設定を保存できない](#codex-の信頼設定を保存できない)
   - [フックが動かない](#フックが動かない)
 - [v1.0.1 から出るメッセージ](#v101-から出るメッセージ)
@@ -123,6 +124,10 @@ agentrun verify-run .agent-runs/latest
 エージェントが必須成果物を作っていない状態です。Slurm ジョブの終了コードが 0 でも、出力要件を満たしていなければ `verify-run` は失敗します。
 
 <a id="codex-trust-persistence-error"></a>
+
+### Claude Code で毎回フォルダの信頼を尋ねられる
+
+承認した対話の終了後に、ホストで `agentrun claude-trust status --repo 作業フォルダ` を実行してください。更新前の承認や、起動側のプロセスが強制終了して保存できなかった承認は、次回の対話でもう一度確認します。`信頼済み` でも確認される場合は、[作業フォルダの信頼](configuration.md#claude-trust)の対象と追加マウントを確認してください。権限のスキップに関する注意画面は別の確認です。
 
 ### Codex の信頼設定を保存できない
 

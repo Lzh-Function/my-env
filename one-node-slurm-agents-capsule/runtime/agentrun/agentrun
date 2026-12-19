@@ -97,6 +97,7 @@ Usage:
   agentrun auth import --agent NAME|--all [--run RUN]  # also updates running sessions
   agentrun auth status [--agent NAME]
   agentrun auth reset --agent NAME
+  agentrun claude-trust [status|reset] [--repo PATH]  # check or forget this workspace's Claude Code approval
 
 Options:
   --role orchestrator  interactive assist only: enable policy-driven delegation for this project
@@ -2126,6 +2127,7 @@ command_validate() {
         agents/antigravity/statusline.sh \
         runtime/apptainer/base-system.def \
         runtime/agentrun/sessions.py \
+        runtime/agentrun/claude_trust.py \
         runtime/agentrun/run_settings.py \
         runtime/agentrun/common_util.py \
         runtime/agentrun/inbox.py \
@@ -2731,12 +2733,16 @@ session_window_wanted() {
     tmux_tool "${args[@]}"
 }
 
+# Only for a fresh launch, before any container could write in its run folder.
+session_agent() {
+    sed -n '/^agent: /{s/^agent: //p;q;}' "$1/capsule.yaml" 2>/dev/null
+}
+
 # What tmux_windows.py names the window by (window_label, like hold resume's windows): the kind
-# (overseer or session), the repository and the agent. The run folder was written by this launch
-# just now, before any container could write in it.
+# (overseer or session), the repository and the agent.
 session_window_args() {
     local run_dir="$1" repo_abs="$2" agent kind=session
-    agent="$(sed -n 's/^agent: //p' "$run_dir/capsule.yaml" 2>/dev/null | head -n 1)"
+    agent="$(session_agent "$run_dir")"
     if [ "${OVERSEER:-0}" -eq 1 ] || [ -f "$run_dir/overseer.json" ]; then kind=overseer; fi
     SESSION_WINDOW_ARGS=(--kind "$kind" --repo "$repo_abs" --agent "${agent:-agent}")
 }
@@ -2930,7 +2936,9 @@ run_interactive_session() {
         agent_started=1
         # ロックを持つlauncher/監視processと、FDを継承しないsrunを分ける。
         # The script runs only as write_plan wrote it (EXEC_SHA256; run_checked.sh).
-        python3 "$ROOT_DIR/runtime/agentrun/interactive-runner.py" "$run_dir" srun "$@" \
+        local -a runner_flags=()
+        if [ "$(session_agent "$run_dir")" = claude ]; then runner_flags=(--claude-repo "$repo_abs"); fi
+        python3 "$ROOT_DIR/runtime/agentrun/interactive-runner.py" ${runner_flags[@]+"${runner_flags[@]}"} "$run_dir" srun "$@" \
             bash "$ROOT_DIR/runtime/agentrun/run_checked.sh" "$EXEC_SHA256" "$run_dir/apptainer_exec.sh" <&0 &
         runner_pid=$!
         wait "$runner_pid" || rc=$?
@@ -3695,6 +3703,7 @@ main() {
         open-run) command_open_run "$@" ;;
         verify-run) command_verify_run "$@" ;;
         auth) command_auth "$@" ;;
+        claude-trust) python3 "$ROOT_DIR/runtime/agentrun/claude_trust.py" "$@" ;;
         attach) tmux_tool attach "$@" ;;
         tmux)
             case "${1:-status}" in

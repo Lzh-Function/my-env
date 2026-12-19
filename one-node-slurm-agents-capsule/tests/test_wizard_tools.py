@@ -159,6 +159,13 @@ class WizardToolTests(unittest.TestCase):
         self.assertIn("認証の状態", output)
         self.assertIn("使えるエージェント:", output)
 
+    def test_claude_trust_status_and_reset_are_separate_from_login(self):
+        output = self.wizard(["2", "5", "5", "", "", "5", "", "y", "", ":cancel"], expected=130)
+        self.assertIn("Claude Code の作業フォルダ", output)
+        self.assertIn("未承認（起動時に確認）", output)
+        self.assertEqual(output.count("信頼を解除しました"), 1)
+        self.assertFalse((Path(self.env["HOME"]) / ".agentrun/auth").exists())
+
     def test_failing_command_keeps_the_wizard_running(self):
         # skill-install with a missing source exits with an error inside its subshell.
         output = self.wizard(["2", "8", "1", str(self.root / "missing"), "", "n", "", ":cancel"], expected=130)

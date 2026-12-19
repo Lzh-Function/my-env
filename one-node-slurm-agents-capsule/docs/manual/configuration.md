@@ -68,6 +68,23 @@ $HOME/.agentrun/auth/claude/.claude.json
 
 Claude Code の設定は実行専用ホーム内の通常ファイルなので、`/effort` などによる設定の保存が可能です。終了時に `saved_settings/settings.json` へ退避し、`resume` で引き継ぎます。`--fresh-config` を指定した再開では、リポジトリの設定から作り直します。
 
+<a id="claude-trust"></a>
+
+##### Claude Code の作業フォルダの信頼
+
+更新後、初めて対話で使う作業フォルダでは、Claude Code が信頼してよいかを尋ねます。内容を確認して承認すると、対話の終了時に `agentrun` がその承認を記録します。以後、同じフォルダなら新規起動、`resume`、`resume-all` でこの確認を省きます。tmux や Orchestrator モードでも同じです。
+
+コンテナではどの作業フォルダも `/workspace` として見えます。`agentrun` はホスト側の `--repo` の実体パスと、フォルダおよび `.git` の識別情報で区別します。取得できる環境では作成時刻も照合します。別のクローンや worktree では改めて確認します。`--bind` で `/workspace` 自体や Claude Code の設定を差し替える場合は、承認の引き継ぎと保存を行いません。
+
+```bash
+agentrun claude-trust status               # 現在のフォルダの状態を確認
+agentrun claude-trust reset --repo ~/work  # 指定したフォルダの承認を解除
+```
+
+どちらも `--repo` を省くと現在のフォルダが対象です。[wizard](wizard.md) の「その他の機能」→「認証」からも確認・解除できます。解除は次の起動から有効です。解除前から開いていた対話を終えても、承認は復活しません。
+
+承認の記録はホストの `~/.agentrun/claude-trust/` に保存します。認証情報や会話は含みません。`auth reset` や `--fresh-config` でも承認は残ります。権限の確認や MCP サーバーの承認はそれぞれ Claude Code の設定に従います。
+
 #### Codex
 
 コンテナパス:

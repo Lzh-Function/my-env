@@ -119,7 +119,7 @@ wizard_tools() {
     local runs='run を選んで、状態・ログ・成果物・相互監査を見る'
     local history='会話履歴（一覧・検索・Obsidian などへの書き出し）'
     local templates='テンプレートの管理（run から登録・中身の確認・削除）'
-    local auth='認証（状態の確認・ログイン・取り込み・リセット）'
+    local auth='認証（状態の確認・ログイン・取り込み・リセット・Claude Code の信頼設定）'
     local dry='起動せずに、起動内容だけ確認する（dry-run）'
     local check='環境の点検と設定（doctor・validate・smoke-test など）'
     local extend='スキル・拡張の追加と目標ファイルの作成'
@@ -672,14 +672,24 @@ wizard_auth_agent() {
 wizard_auth() {
     local status='状態を確認する' login='ログインする（各 CLI のログインを起動します）'
     local import='ホストでログイン済みの認証を取り込む' reset='保存した認証を削除する（リセット）'
+    local trust='Claude Code の作業フォルダの信頼を確認・解除する' repo trust_status
     local choice rc
     local -a WIZARD_AUTH_ARGS=()
     while :; do
         rc=0
-        choice="$(wizard_select '認証 — 取り込んだ認証は、実行中の run にも反映されます' "$status" "$login" "$import" "$reset")" || rc=$?
+        choice="$(wizard_select '認証 — 取り込んだ認証は、実行中の run にも反映されます' "$status" "$login" "$import" "$reset" "$trust")" || rc=$?
         [ "$rc" -eq 0 ] || { [ "$rc" -eq 10 ] && return 0; return "$rc"; }
         case "$choice" in
             "$status") wizard_exec '認証の状態' wizard_cli auth status || rc=$? ;;
+            "$trust")
+                wizard_ask repo 'Claude Code の作業フォルダ' "$PWD" wizard_valid_repo || rc=$?
+                if [ "$rc" -eq 0 ]; then
+                    trust_status="$(wizard_cli claude-trust status --repo "$repo")" || rc=$?
+                    if [ "$rc" -ne 0 ]; then wizard_pause || rc=$?
+                    elif wizard_confirm "$trust_status"$'\nこのフォルダの信頼を解除し、次回の起動時に確認し直しますか？' 0; then
+                        wizard_exec 'Claude Code の信頼を解除' wizard_cli claude-trust reset --repo "$repo" || rc=$?
+                    else rc=$?; fi
+                fi ;;
             "$login")
                 wizard_auth_agent 'どのエージェントにログインしますか？' 'すべて（claude・codex・antigravity）' || rc=$?
                 [ "$rc" -ne 0 ] || wizard_exec 'ログイン' wizard_cli auth login "${WIZARD_AUTH_ARGS[@]}" || rc=$? ;;

@@ -471,6 +471,22 @@ else:
 print("CONFIG_AND_DNS_OK", flush=True)
 scenario = Path("/workspace/.capsule-test.json")
 options = json.loads(scenario.read_text()) if scenario.exists() else {}
+if "claude_trust" in options:
+    assert AGENT == "claude"
+    config = HOME / ".claude.json"
+    prefs = json.loads(config.read_text())
+    project = prefs.setdefault("projects", {}).setdefault("/workspace", {})
+    trusted = project.get("hasTrustDialogAccepted") is True
+    assert trusted == options["claude_trust"], "Wrong trust decision for the fixture checkout"
+    if not trusted:
+        project["hasTrustDialogAccepted"] = True  # simulate the user accepting the CLI's first prompt
+        project["private"] = "must not be copied to the next run"
+        temp = config.with_suffix(".tmp")
+        temp.write_text(json.dumps(prefs))
+        temp.replace(config)
+    else:
+        assert "private" not in project
+    print("CLAUDE_TRUST_RESTORED" if trusted else "CLAUDE_TRUST_PROMPT", flush=True)
 sys.path.insert(0, "/opt/capsule-test")
 from features import check_features
 

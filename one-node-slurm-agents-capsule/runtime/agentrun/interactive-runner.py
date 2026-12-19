@@ -212,12 +212,25 @@ def supervise(run_dir, command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--claude-repo', type=Path)
     parser.add_argument('run_dir', type=Path)
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.command:
         parser.error('srun command is required')
-    return supervise(args.run_dir, args.command)
+    if args.claude_repo is None:
+        return supervise(args.run_dir, args.command)
+
+    import claude_trust
+    try:
+        pending = claude_trust.prepare(args.run_dir, args.claude_repo)
+    except claude_trust.ERRORS:
+        print('一時 HOME の .claude.json を安全に準備できません。Claude Code の認証設定を確認してください。', file=sys.stderr)
+        return 1
+    try:
+        return supervise(args.run_dir, args.command)
+    finally:
+        claude_trust.finish(args.run_dir, pending)
 
 
 if __name__ == '__main__':

@@ -435,6 +435,8 @@ class ClusterTests(unittest.TestCase):
         for agent in AGENTS:
             with self.subTest(agent=agent):
                 repo = self.repo("resume-" + agent)
+                if agent == "claude":
+                    self.options(repo, claude_trust=False)
                 first = self.assist(repo, agent)
                 original = first.until(("AGENT_READY:" + agent + ":").encode())
                 self.assertEqual(first.finish(), 0, first.output)
@@ -443,6 +445,9 @@ class ClusterTests(unittest.TestCase):
                 self.ended(first)
                 self.archived(original)
                 if agent == "claude":
+                    self.assertIn(b"CLAUDE_TRUST_PROMPT", first.output)
+                    self.assertIn("信頼済み", self.cli(repo, "claude-trust", "status").stdout)
+                    self.options(repo, claude_trust=True)
                     self.assertEqual(
                         json.loads(
                             (original / "saved_settings/settings.json").read_text()
@@ -494,6 +499,9 @@ class ClusterTests(unittest.TestCase):
                     / ("config.toml" if agent == "codex" else "settings.json")
                 )
                 if agent == "claude":
+                    self.assertIn(b"CLAUDE_TRUST_RESTORED", resumed.output)
+                    self.cli(repo, "claude-trust", "reset")
+                    self.assertIn("未承認", self.cli(repo, "claude-trust").stdout)
                     self.assertEqual(
                         json.loads(initial.read_text())["effortLevel"], "medium"
                     )
@@ -1419,6 +1427,12 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
                                                                "--from", old[0]).stdout)
 
     def test_stop_all_records_and_stops_everything_then_resume_all_brings_the_session_back(self):
+        self.stop_and_resume_all("codex")
+
+    def test_claude_trust_survives_stop_all_and_resume_all(self):
+        self.stop_and_resume_all("claude")
+
+    def stop_and_resume_all(self, agent):
         repo = self.repo("stop-all")
         records = Path.home() / ".agentrun/stop-all"
         before = set(records.glob("*.json")) if records.is_dir() else set()
@@ -1436,9 +1450,10 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         # A session in a job of its own (it runs until it is stopped), and a hold job that waits for the
         # node it uses (a hold job takes the whole node): stop-all releases a waiting hold job too.
         # The session ends on SIGTERM, so stopping it does not wait for Slurm's KillWait.
-        self.options(repo, hold=True, ends_on_term=True)
-        first = self.assist(repo, limit="00:08:00")
-        cut = first.until(b"AGENT_READY:codex:")
+        trust = {"claude_trust": False} if agent == "claude" else {}
+        self.options(repo, hold=True, ends_on_term=True, **trust)
+        first = self.assist(repo, agent, limit="00:08:00")
+        cut = first.until(f"AGENT_READY:{agent}:".encode())
         job = (cut / "live/slurm_job_id.txt").read_text().strip()
         self.assertIn(f"agentrun-{cut.name}"[:120], command(["squeue", "-h", "-j", job, "-o", "%j"]).stdout)
         # stop-all takes only sessions the launcher registered as it started them (no container sees
@@ -1476,19 +1491,25 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         # After the shutdown: the session comes back in a window of agentrun's tmux session, in a
         # job of its own, keeping its conversation while switching from worker to orchestrator.
         self.assertEqual(json.loads((cut / "launch.json").read_text()).get("role", "worker"), "worker")
-        self.options(repo, hold=True, ends_on_term=True, expected_role="orchestrator")
+        if agent == "claude":
+            self.assertIn(b"CLAUDE_TRUST_PROMPT", first.output)
+            self.assertIn("信頼済み", self.cli(repo, "claude-trust").stdout)
+            trust["claude_trust"] = True
+        self.options(repo, hold=True, ends_on_term=True, expected_role="orchestrator", **trust)
         result = self.cli(repo, "resume-all", "--role", "orchestrator", "--yes", "--no-attach")
         self.assertIn("[role: orchestrator]", result.stdout)
-        window = window_name(repo, "codex")
+        window = window_name(repo, agent)
         self.assertIn("専用のジョブで動いていた対話セッション 1 件", result.stdout)
         self.assertIn(f"[{window}]", result.stdout)
         self.assertIn("tmux のセッション agentrun に 1 個の窓を作りました", result.stdout)
         self.assertEqual(command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.strip(), "")
         windows = command(["tmux", "list-windows", "-t", "=agentrun", "-F", "#{window_name}"]).stdout.splitlines()
         self.assertEqual(windows, ["shell", window])
-        pane = self.wait(lambda: (lambda text: text if "RESUME_OK:codex:" in text else None)(
+        pane = self.wait(lambda: (lambda text: text if f"RESUME_OK:{agent}:" in text else None)(
             command(["tmux", "capture-pane", "-p", "-S", "-200", "-t", f"=agentrun:{window}"]).stdout), 120)
         self.assertIn("再開: " + cut.name, pane)
+        if agent == "claude":
+            self.assertIn("CLAUDE_TRUST_RESTORED", pane)
         resumed = (repo / ".agent-runs/latest").resolve()
         self.assertNotEqual(resumed, cut)
         self.assertEqual(json.loads((resumed / "launch.json").read_text())["role"], "orchestrator")
@@ -1699,6 +1720,7 @@ SECONDS = {
     "test_sessions_cut_off_by_a_hold_job_resume_in_a_new_one_in_tmux": 11,
     # Not measured on a CI runner yet: a session is stopped, cleans up and resumes in a tmux window.
     "test_stop_all_records_and_stops_everything_then_resume_all_brings_the_session_back": 35,
+    "test_claude_trust_survives_stop_all_and_resume_all": 35,
     "test_an_interactive_session_starts_in_a_window_of_agentruns_tmux_session": 12,
     "test_interactive_helpers_leave_terminal_quiet_after_exit": 11,
 }
