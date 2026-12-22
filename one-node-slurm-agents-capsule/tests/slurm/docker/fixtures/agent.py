@@ -281,12 +281,15 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
         emit_result(str(uuid.uuid4()), report)
         raise SystemExit(0)
     if raw.startswith("Propose scoped text edits."):
+        assert "parent_runs" in raw and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
         files = json.loads(Path("manifest.json").read_text())["hashes"]
         name, = files
         assert name in ("one.txt", "two.txt")
         assert Path("source", name).read_text() == "draft\n"
         assert not Path("source/code.py").exists()
-        emit_result(str(uuid.uuid4()), dict(status="done", summary="updated", questions=[],
+        jobs = [dict(command="printf checked", resources="CPU", reason="Review run",
+                     expected_outputs=["checked"])] if name == "one.txt" else []
+        emit_result(str(uuid.uuid4()), dict(status="done", summary="updated", questions=[], parent_runs=jobs,
                                            edits=[dict(path=name, old="draft", new="完成")]))
         raise SystemExit(0)
     if raw.startswith("Read-only investigation."):

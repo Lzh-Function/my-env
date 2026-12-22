@@ -640,7 +640,7 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(session.finish(), 0, session.output)
                 self.ended(session)
                 events = (run / "orchestration/events.jsonl").read_text().splitlines()
-                count = 7 if agent == "codex" else 4
+                count = 7
                 self.assertEqual(sum(json.loads(line)["status"] == "completed" for line in events), count)
                 saved, markdown = self.archived(run)
                 metadata = json.loads(Path(saved["markdown"]).with_name("metadata.json").read_text())
@@ -648,6 +648,11 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(markdown.count("\n## Orchestration: "), count)
                 self.assertEqual([t["status"] for t in metadata["orchestration"]], ["completed"] * count)
                 self.assertEqual({t["route"]["agent"] for t in metadata["orchestration"]}, set(AGENTS))
+                attempts = [a for t in metadata["orchestration"] for a in t["attempts"]]
+                self.assertEqual([a["extended_seconds"] for a in attempts if "extended_seconds" in a], [60])
+                self.assertEqual([a["parent_run_count"] for a in attempts if "parent_run_count" in a], [1])
+                self.assertTrue(any(n.get("parent_run_count") == 1 and "親への実行提案 1件" in n["receipt"]
+                                    for n in metadata["orchestration_notifications"]))
                 self.assertEqual(metadata["warnings"], [])
                 self.assertEqual([(p["plan_id"], p["status"]) for p in metadata["orchestration_plans"]],
                                  [("matrix", "open"), ("other", "open"), ("matrix", "open"),

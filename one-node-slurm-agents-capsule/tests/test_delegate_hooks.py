@@ -182,6 +182,17 @@ class GuardTests(Base):
                 self.assertIn(words, answer["reason"])
                 self.assertIn(answer["reason"], result.stderr)
 
+    def test_orchestrator_writer_returns_long_jobs_to_parent_without_changing_gpu_visibility(self):
+        for command in ("procwatch start x -- python train.py", "unset CUDA_VISIBLE_DEVICES",
+                        "env CUDA_VISIBLE_DEVICES=1 python smoke.py", "export NVIDIA_VISIBLE_DEVICES=all"):
+            with self.subTest(command=command):
+                outcome = self.guard(bash(command), AGENTRUN_ORCHESTRATOR_CHILD="1")
+                self.assertEqual(outcome.returncode, 2)
+                self.assertIn("parent_runs", outcome.stderr)
+        self.assertEqual(self.guard(bash("timeout 120 uv run python test.py --smoke"),
+                                    AGENTRUN_ORCHESTRATOR_CHILD="1").returncode, 0)
+        self.assertEqual(self.guard(bash("CUDA_VISIBLE_DEVICES=0 python smoke.py")).returncode, 0)
+
     def test_canary_is_recorded_and_the_rest_of_the_line_still_checked(self):
         result = self.guard(bash(f"true {CANARY}"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
@@ -1308,7 +1319,7 @@ class InboxKindTests(unittest.TestCase):
     def test_every_heading_is_in_the_shared_rules(self):
         rules = (ROOT / "common/AGENTS.md").read_text()
         section = rules.split("## Messages from Outside the Session", 1)[1].split("\n#", 1)[0]
-        for heading in inbox.HEADINGS.values():
+        for heading in inbox.HEADING_KINDS:
             self.assertIn(f"`［{heading} …］`", section)
         self.assertIn("agent-delegate result ID", section)
         self.assertIn(f"`{inbox.DELEGATION_NOTE_MARK}`", section)

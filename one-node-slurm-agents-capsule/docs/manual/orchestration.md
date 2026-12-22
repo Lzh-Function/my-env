@@ -33,6 +33,47 @@ agentrun assist --agent claude --role orchestrator
 
 以前の上限が5回だった版から更新する場合、既定の5回は旧版の委任サービスでも読み込めます。6回以上に設定する前に、旧版のサービスが動いているセッションを更新後の版で再開してください。旧版は6以上の値を設定エラーとして扱います。
 
+### 子の実行時間と無出力通知を調整する
+
+`ROUTING.json` の `execution` で変更できます。省略時の値も `agentrun routing check` の `limits` に表示されます。設定は新規タスクの受付時に記録します。
+
+| 設定 | 既定値 | 指定範囲と動作 |
+|---|---|---|
+| `timeout_seconds` | 21600（6時間） | 0〜86400秒。実装・調査・監査それぞれの CLI 呼び出し1回に適用。0でこの時間制限だけを解除 |
+| `lease_timeout_seconds` | 120 | 1〜1800秒。作業場所を取得する際の待ち時間。入力取得・直接編集・並行編集の反映ごとに適用 |
+| `idle_notice_seconds` | 1800（30分） | 1〜86400秒。子の CLI の標準出力に変化がないとき、親に稼働状況を1回通知 |
+| `gpu` | `true` | `false` にすると直接編集する子も CPU のみ。起動時にも無効化の設定を確認 |
+
+待ち行列や作業場所の取得待ちは CLI の実行時間に含みません。自動監査・分割監査の各組・再試行にはそれぞれ新しい実行枠があります。制限を解除しても Slurm のジョブ終了、ディスク不足、キャンセル、ガードの異常による停止は有効です。
+
+`［委任先の稼働状況の通知 …］` は、子が実行中で、思考や前面コマンドの間に出力が途切れている可能性を示します。監視はローカルで行い、同じ無出力期間中は定期的に親モデルを呼びません。出力が再開するか処理が終われば未配信の通知を取り下げます。親は `task-status` で状態を一度確認します。実行中の `execution` に試行番号 `attempt`、経過秒数 `elapsed_seconds`、残り秒数 `remaining_seconds`（制限解除時は `null`）、無出力秒数 `idle_seconds` が出ます。
+
+たとえば、試行番号が2なら、親はその試行だけを1時間延長できます。
+
+```bash
+agent-delegate task-status ID
+agent-delegate task-control ID extend --attempt 2 --seconds 3600 --request-id extra-1
+```
+
+MCP では `delegate_task_control(task_id=ID, operation="extend", attempt=2, seconds=3600, request_id="extra-1")` です。延長後の合計は最大24時間です。同じ要求の再送は同じ ID、新たな延長には別の ID を使います。終了した試行、別の試行、制限解除済みの試行は延長できません。Slurm の割り当て時間は変わりません。
+
+### GPU での動作確認と長時間の計算を分ける
+
+**子は実装・軽いデバッグ・小規模テストを担当します。** シェルのある直接編集の子は、割り当てに空きがあれば GPU 1枚を `cuda:0` として使えます。例は小さな入力での1バッチの確認です。タスク単位で無効にするには `agent-delegate task --no-gpu` または MCP の `gpu=false` を使います。読み取り専用の調査・監査と `parallel=true` の並行編集はシェルを持たず、GPU も使いません。
+
+[Slurm のジョブ内のデバイス番号](https://slurm.schedmd.com/gres.html)に従い、子の起動時に CUDA が認識した GPU の UUID を [nvidia-smi](https://docs.nvidia.com/deploy/nvidia-smi/index.html) の使用メモリ・計算プロセスと照合します。使用中のデバイスを除き、空きメモリの多い順に選びます。同じホストの同じネットワーク名前空間で動く同一ユーザーの子同士は、使用中の1枚を予約して重複を避けます。起動後に親や別プログラムが始める計算との競合までは防げません。確実に親用に残すときは子の GPU を無効にします。
+
+直接編集の試行には `gpu_status` が記録されます。`available` は選択済み、`busy` は空きなし、`not_allocated` は割り当て情報なし、`unverified` は使用状況や割り当てを照合できない場合、`disabled` は無効です。GPU が使えなければ CPU で可能な作業を続け、残る GPU 検証は親に引き渡します。
+
+**本学習・全件評価・全シード実験などは親が担当します。** `long_running` は親に割り当てる分類です。子は `procwatch` を起動できません。任意のスクリプトの所要時間は事前に判定できないため、親は依頼時に実装・短い確認と本実行を分けてください。
+
+1. 子は作業報告の `parent_runs` に、実行コマンド・必要な資源と所要時間の見込み・想定する出力・理由を記入します。提案だけで実行は始まりません。
+2. 親は `inspect_parent_runs` が出たら `agent-delegate task-result ID` を取得します。`parent_runs.attempt` が元の作業報告の試行番号です。監査後もこの番号で探せます。大きな報告でも短い提案はプレビューで読めます。提案が入りきらないときは、`report_ref` の `--report-attempt N --offset 0` と続く `next_offset` で原文を読みます。コマンドを途中で切った提案は表示しません。
+3. 親はコード・テスト結果・ユーザーの依頼範囲・既存のプロセス・残り時間と資源を確認し、実行するかを計画に記録します。実装の受理と実験の成功は分けて記録してください。
+4. 親が許可済みの手順を確認し、`procwatch start NAME -- COMMAND` で起動します。終了通知を受けたら `agent-delegate process NAME` で終了コードとログを読み、出力ファイルも照合します。procwatch が利用できない場合は親がその制約を伝えます。
+
+更新前に起動した常駐サービスでは、CLI の上限が作業場所の取得待ちにも適用されます。旧版は `timeout_seconds=0` や新しい設定キーを受け付けません。これらを設定する前に、委任と実験の終了を待ってから対象のセッションを更新後の版で再開してください。受付済みのタスクの実行上限は変わりません。
+
 ### 親が担当する範囲を調整する
 
 `ROUTING.json` の `orchestration` は対話中の Orchestrator 用の設定です。ブロック全体を省略した場合も次の初期値を使います。
@@ -115,6 +156,7 @@ agentrun assist --agent claude --role orchestrator
 | `delegate_task_result` | `agent-delegate task-result ID` | 報告、質問、監査、試行履歴 |
 | `delegate_task_result` | `agent-delegate task-result ID --report-attempt 1 --offset 0` | 1回目の報告の全文を先頭から分割取得 |
 | `delegate_task_control` | `agent-delegate task-control ID cancel` | 個別停止、回答、差し戻し、確認 |
+| `delegate_task_control` | `agent-delegate task-control ID extend --attempt 2 --seconds 3600` | 実行中の試行だけを延長 |
 | `delegate_task_control` | `agent-delegate task-control ID replan --depends-on ID2 --size large --message '調査結果を受けて前提を追加'` | 作業計画を更新 |
 
 同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。起動前に失敗して再試行するときも、未使用の前提ファイルが変わっていれば `stale` で止まります。

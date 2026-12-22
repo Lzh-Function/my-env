@@ -56,8 +56,13 @@ HEADINGS = {
     "delegate": "委任した作業の終了の通知",  # written by agent-delegate's service from its own fields only
     "review": "相互監査の通知",
 }
+# A quiet CLI is still running. Keep this in the delegate channel but never label it as a completion.
+IDLE_HEADING = "委任先の稼働状況の通知"
+HEADING_KINDS = {heading: kind for kind, heading in HEADINGS.items()}
+HEADING_KINDS[IDLE_HEADING] = "delegate"
 # Delivered messages start with one of these; history counts them as not typed by the user.
-PREFIXES = tuple("［" + heading for heading in HEADINGS.values())
+PREFIXES = tuple("［" + heading for heading in HEADING_KINDS)
+BACKGROUND_PREFIXES = tuple("［" + heading for heading, kind in HEADING_KINDS.items() if kind in BACKGROUND)
 # The kinds that speak for the user (common/AGENTS.md: requests, and a group chat's ユーザー lines).
 FROM_USER = ("overseer", "user", "group")
 # Ends such a message when a delegated agent, which can write this inbox, was running at delivery.
@@ -308,6 +313,23 @@ def review_group(message):
     return None
 
 
+def task_details(message):
+    """The only extra task fields safe to project into a public receipt and history."""
+    details = {}
+    if message.get("kind") == "delegate":
+        silent = message.get("idle_seconds")
+        if message.get("outcome") == "running" and type(silent) is int and 0 < silent <= 3600 * 24 * 365:
+            details["idle_seconds"] = silent
+        count = message.get("parent_run_count")
+        if message.get("outcome") == "verified" and type(count) is int and 0 < count <= 1000:
+            details["parent_run_count"] = count
+    return details
+
+
+def message_heading(message):
+    return IDLE_HEADING if "idle_seconds" in task_details(message) else HEADINGS[message["kind"]]
+
+
 def receipt(message: dict) -> str:
     """One public line. No free text, titles, paths, reviewer answers or tool output from the writable inbox."""
     kind = message.get("kind")
@@ -352,6 +374,11 @@ def receipt(message: dict) -> str:
                 status += f"（{group[0]}/{group[1]}組目）"
         elif message.get("capability") == "investigation":
             label = "委任調査"
+        details = task_details(message)
+        if silent := details.get("idle_seconds"):
+            status += f"（{silent}秒間 CLI 出力なし）"
+        if count := details.get("parent_run_count"):
+            status += f"（親への実行提案 {count}件）"
     if message.get("result_reminder") is True:
         status += "（結果未取得）"
     if plan := plan_store.task_plan(message):
@@ -385,7 +412,7 @@ def render(messages: list[dict], delegated: bool = False) -> str:
         message = checked(message)
         if message is None:
             continue
-        heading = HEADINGS[message["kind"]]
+        heading = message_heading(message)
         when = stamp(message["created_at"]) if "created_at" in message else ""
         part = f"［{heading} {when}］".replace(" ］", "］") + "\n" + quote_headings(message["text"])
         if message.get("via") == "terminal" and message["kind"] in BACKGROUND:
@@ -630,6 +657,22 @@ def result_read(live: Path, message_id, *, resolved=False, retired=False, notice
     with receipt_lock(live, timeout=.04) as locked:
         if locked:
             _record(live, {message_id: update})
+
+
+def retire_idle(live: Path, ident: str) -> None:
+    """Withdraw a pending idle notice without waking the parent or losing its history."""
+    result_read(live, ident, retired=True)
+    box = folder(live)
+    done = box / "delivered"
+    message = state(live, ident)
+    if not message or "delivered_at" in message or "idle_seconds" not in task_details(message):
+        return
+    try:
+        done.mkdir(exist_ok=True)
+        # Same claim as take(). If another reader got there first it checks the retirement mark.
+        os.rename(box / (ident + ".json"), done / (ident + ".json"))
+    except OSError:
+        pass
 
 
 def process_read(live: Path, record: dict, status: str) -> None:
@@ -1114,7 +1157,7 @@ def describe(message: dict, confirmed=(), progress=None) -> str:
     if message["kind"] in BACKGROUND:
         return f"  {when}  {receipt(message)}  {state}"
     first = message["text"].splitlines()[0].replace("\t", " ") if message["text"] else ""
-    return f"  {when}  {HEADINGS[message['kind']]}  {state}  {first[:60]}"
+    return f"  {when}  {message_heading(message)}  {state}  {first[:60]}"
 
 
 def send_command(argv: list[str]) -> int:

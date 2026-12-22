@@ -31,7 +31,8 @@ PEER = {"codex": "claude", "claude": "codex", "antigravity": "codex"}
 
 def check_orchestrator(agent, hooks):
     rules = {"claude": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md"}
-    assert "# Interactive role: orchestrator" in (Path.home() / rules[agent]).read_text()
+    instructions = (Path.home() / rules[agent]).read_text()
+    assert "# Interactive role: orchestrator" in instructions and "parent_runs" in instructions
 
     def hook_call(event, hook, command, *, denied=False):
         args = [str(hooks / "worker_hook.py")]
@@ -55,6 +56,10 @@ def check_orchestrator(agent, hooks):
     assert policy["hooks_ready"] and policy["enabled"], policy
     assert policy["orchestration"]["enforcement"] == "balanced"
     assert policy["limits"]["max_review_rounds"] == 20
+    assert policy["limits"]["timeout_seconds"] == 21600 and policy["limits"]["gpu"]
+    assert policy["limits"]["lease_timeout_seconds"] == 120
+    assert policy["limits"]["idle_notice_seconds"] == 1800
+    assert call("task", "--capability", "long_running", "--task", "Full training")["executor"] == "parent"
     assert call("plan", "matrix", "--goal", "Coordinate three readers", "--next", "Review direct edits")["status"] == "open"
     assert call("plan", "other", "--goal", "Unrelated work")["current"]
     assert call("plan", "matrix", "--focus")["current"]
@@ -112,6 +117,8 @@ def check_orchestrator(agent, hooks):
                 assert time.monotonic() < deadline, call("task-result", key)
                 time.sleep(.05)
             try:
+                extended = call("task-control", key, "extend", "--attempt", "1", "--seconds", "60")
+                assert extended["execution"]["timeout_seconds"] == 21660
                 command = "ls docs/plan && printf checked > parent-marker.txt"
                 hook_call("PreToolUse", "block_dangerous_command.py", command)
                 execute(["bash", "-c", command], cwd="/workspace")
@@ -191,34 +198,44 @@ def check_orchestrator(agent, hooks):
     assert not call("parent")["review_due"]
     assert call("plan", "matrix", "--close")["status"] == "closed"
     assert call("plan")["current_plan_id"] is None
-    if agent == "codex":
-        keys = []
-        for name in ("one.txt", "two.txt"):
-            Path("/workspace", name).write_text("draft\n")
-            item = call("task", "--capability", "documentation", "--language", "ja", "--task", "Finish draft",
-                        "--path", name, "--parallel", "--plan-id", "edits")
-            keys.append(item["task_id"])
-        follow = call("task", "--capability", "investigation", "--task", "Read code.py", "--path", "code.py",
-                      "--plan-id", "edits", "--depends-on", keys[0])
-        changed = call("task-control", follow["task_id"], "replan", "--message", "Wait for both files", "--size", "small",
-                       "--depends-on", keys[0], "--depends-on", keys[1])
-        assert changed["revision"] == 1 and changed["resolved_profile"]["effort"] == "low"
 
-        def verify(key):
-            for _ in range(3):
-                result = call("task-status", key, "--wait-seconds", "20")
-                if result["status"] == "verified":
-                    return
-            raise AssertionError(result)
+    keys = []
+    for name in ("one.txt", "two.txt"):
+        Path("/workspace", name).write_text("draft\n")
+        item = call("task", "--capability", "documentation", "--language", "ja", "--task", "Finish draft",
+                    "--path", name, "--parallel", "--plan-id", "edits")
+        keys.append(item["task_id"])
+    follow = call("task", "--capability", "investigation", "--task", "Read code.py", "--path", "code.py",
+                  "--plan-id", "edits", "--depends-on", keys[0])
+    changed = call("task-control", follow["task_id"], "replan", "--message", "Wait for both files", "--size", "small",
+                   "--depends-on", keys[0], "--depends-on", keys[1])
+    assert changed["revision"] == 1 and changed["resolved_profile"]["effort"] == "low"
 
-        for key in keys:
-            verify(key)
-        assert all(Path("/workspace", name).read_text() == "完成\n" for name in ("one.txt", "two.txt"))
-        for key in keys:
-            call("task-control", key, "confirm", "--message", "Checked")
-        verify(follow["task_id"])
-        call("task-control", follow["task_id"], "confirm", "--message", "Checked")
-        assert call("task-status", "--plan-id", "edits")["completed"]
+    def verify(key):
+        for _ in range(3):
+            result = call("task-status", key, "--wait-seconds", "20")
+            if result["status"] == "verified":
+                return
+        raise AssertionError(result)
+
+    for key in keys:
+        verify(key)
+    handoff = call("task-result", keys[0])
+    assert handoff["parent_runs"] == {"count": 1, "attempt": 1}
+    proposal, = handoff["attempts"][0]["report"]["parent_runs"]
+    assert proposal["command"] == "printf checked"
+    assert not Path("/runs/live/processes/parent-test.json").exists()
+    # Only the parent starts the independently checked test command.
+    execute(["procwatch", "start", "parent-test", "--", "printf", "checked"])
+    execute(["procwatch", "wait", "parent-test", "--timeout", "10"])
+    checked = call("process", "parent-test")
+    assert checked["exit_code"] == 0 and checked["content"] == "checked", checked
+    assert all(Path("/workspace", name).read_text() == "完成\n" for name in ("one.txt", "two.txt"))
+    for key in keys:
+        call("task-control", key, "confirm", "--message", "Checked")
+    verify(follow["task_id"])
+    call("task-control", follow["task_id"], "confirm", "--message", "Checked")
+    assert call("task-status", "--plan-id", "edits")["completed"]
 
 
 def check_features(agent, options):

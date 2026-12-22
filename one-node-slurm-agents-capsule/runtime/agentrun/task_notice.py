@@ -119,10 +119,12 @@ class Notices:
         if task.get("error_kind"):
             text += " (" + task["error_kind"] + ")"
         group = {}
+        if status == "verified" and task.get("parent_runs"):
+            group["parent_run_count"] = task["parent_runs"]["count"]
         if phase == "review" and task.get("review_materials"):
             progress = review_batches.progress(task)
             if progress["total"] > 1:
-                group = dict(review_group=progress["index"], review_groups=progress["total"])
+                group.update(review_group=progress["index"], review_groups=progress["total"])
                 text += f" (review group {progress['index']}/{progress['total']})"
         advice = self.recovery(task)
         if informational:

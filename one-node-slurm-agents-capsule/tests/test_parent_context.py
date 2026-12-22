@@ -78,6 +78,8 @@ class Context(unittest.TestCase):
                 answer = self.hook(agent, "UserPromptSubmit", prompt="new confidential instruction")
                 self.assertIn("Orchestrator", str(answer))
                 self.assertIn("Private details", str(answer))
+                self.assertIn("parent_runs", str(answer))
+                self.assertIn("procwatch", str(answer))
                 self.assertFalse(parent_policy.status(self.root, policy=Policy(self.path))["direct"])
                 self.assertEqual(inbox.delivered(self.live)[-1]["id"], msg["id"])
                 self.assertNotIn("confidential", (self.live / parent_context.CONTEXT).read_text())

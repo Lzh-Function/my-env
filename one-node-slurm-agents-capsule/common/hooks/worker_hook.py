@@ -125,7 +125,7 @@ def translate(payload):
         if isinstance(prompt, str) and prompt:
             translated["prompt_key"] = hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()
             translated["injected"] = prompt.lstrip().startswith(("［プロセス終了の通知", "［相互監査の通知",
-                                                                 "［委任した作業の終了の通知"))
+                                                                 "［委任した作業の終了の通知", "［委任先の稼働状況の通知"))
     if payload.get("hookEventName") == "Stop":
         # Claude Code and Codex hand Stop hooks the reply; agy only says where its log is.
         translated["last_assistant_message"] = last_reply(payload.get("transcriptPath"))

@@ -61,7 +61,7 @@ def _prompt(payload):
     # existing assignment. It cannot grant a new direct-work exception.
     prompt = payload.get("prompt")
     return (isinstance(prompt, str) and prompt.strip()
-            and not prompt.lstrip().startswith(tuple("［" + inbox.HEADINGS[k] for k in inbox.BACKGROUND))
+            and not prompt.lstrip().startswith(inbox.BACKGROUND_PREFIXES)
             and "agentrun has a background update." not in prompt)
 
 
@@ -123,7 +123,8 @@ def reminder(run, payload, *, received=False):
     state = parent_policy.status(run, policy=policy)
     parts = [
         ("Orchestrator. Keep decisions, integration and testing. Read delegate_policy before dispatch. "
-         "Delegate substantial execution by capability. Use agent-delegate plan for ongoing work."),
+         "Delegate substantive implementation with short tests. Inspect parent_runs. "
+         "Keep long jobs in parent procwatch. Use agent-delegate plan for ongoing work."),
         "Routing changed. Recheck policy." if changed and previous else None,
         _overview(run),
         ("Parent edits need independent review. Check agent-delegate parent."

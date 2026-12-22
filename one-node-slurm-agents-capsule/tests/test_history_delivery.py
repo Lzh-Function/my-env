@@ -44,6 +44,22 @@ class DeliveryTests(Base):
         self.assertNotIn(SECRET, json.dumps(rows, ensure_ascii=False))
         return {row["id"]: row for row in rows}
 
+    def test_idle_and_parent_runs_keep_separate_receipts_without_copying_commands(self):
+        quiet = inbox.put(self.live, "delegate", SECRET, delegation=TASK, phase="work", outcome="running",
+                          idle_seconds=1800, parent_run_count=5, informational=True)
+        done = inbox.put(self.live, "delegate", SECRET, delegation=TASK, phase="review", outcome="verified",
+                         idle_seconds=1, parent_run_count=2, parent_runs=[SECRET])
+        rows = self.snapshot()
+        self.assertIn("1800秒間 CLI 出力なし", rows[quiet["id"]]["receipt"])
+        self.assertNotIn("parent_run_count", rows[quiet["id"]])
+        self.assertIn("親への実行提案 2件", rows[done["id"]]["receipt"])
+        self.assertNotIn("idle_seconds", rows[done["id"]])
+        texts = delivery.relay_parts(inbox.render([quiet, done]))
+        self.assertTrue(texts[0].startswith("［委任先の稼働状況の通知 "))
+        self.assertEqual([delivery.relay_kind(t) for t in texts], ["delegate", "delegate"])
+        self.assertEqual({}, inbox.task_details(dict(quiet, idle_seconds=True)))
+        self.assertEqual({}, inbox.task_details(dict(done, parent_run_count=SECRET)))
+
     def test_pending_wake_handoff_response_retrieval_and_decision_are_distinct(self):
         self.assertEqual({}, self.snapshot())
         inbox.put(self.live, "user", SECRET)

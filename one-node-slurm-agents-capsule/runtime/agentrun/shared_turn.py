@@ -16,11 +16,31 @@ import safe_files
 import scoped_edits
 import task_report
 import task_review
-from agent_cli import Delegate, ProviderError, Reviewer
+import task_gpu
+from agent_cli import Delegate, NO_GPU_ENV, ProviderError, Reviewer
 from review import check_model_selection
-from routing import require
+from review_schema import STRING, STRINGS, object_schema
+from routing import LIMITS, require
 from shared_lease import WorkspaceBusy, child_lease, parent_read
 from shared_workspace import evidence, matches, project_instructions
+
+
+PARENT_RUNS = {"type": "array", "items": object_schema({
+    "command": STRING, "resources": STRING, "expected_outputs": STRINGS, "reason": STRING,
+})}
+HANDOFF = """
+The parent owns long runs. Never start full training, full evaluations, multi-seed sweeps,
+servers or other long jobs. Propose them to the parent in parent_runs instead. For each
+give a reproducible command from the repository root, resource needs and estimated time,
+expected outputs and reason. No secrets, background launchers or procwatch. Never list
+a proposed run as executed, or a future output as an artifact. Keep proposals concise.
+Include still-needed runs after a repair. Use [] if none.
+Finish the assigned edits even when full runs are pending. Report any untested parts.
+"""
+
+
+def lease_timeout(spec):
+    return spec.get("lease_timeout") or LIMITS["lease_timeout_seconds"][0]
 
 
 def supply(directory, manifest, sections):
@@ -55,7 +75,6 @@ def writer_options(service, peer, folder, ident, stop):
 
     def tick(elapsed, size, mtime):
         nonlocal first
-        preflight(service)
         if first is None and size > watch.offset and watch.scan(size):
             first = elapsed
         if first is not None and elapsed - first >= service.timings["canary_grace"] and not mark.is_file():
@@ -184,7 +203,7 @@ def publish(service, spec, report, before, files, remember, modes, rules, stop, 
         return
     changes = scoped_edits.prepare(spec["paths"], files, edits)
     repo = service.workspace
-    with child_lease(service.runs, False, stop, scoped=True, timeout=spec["timeout"]):
+    with child_lease(service.runs, False, stop, scoped=True, timeout=lease_timeout(spec)):
         preflight(service)
         safe_files.write(marker, b"", service.runs)
         try:
@@ -224,7 +243,7 @@ def run_turn(service, route, spec, stop, record):
     # A malformed or oversized selection should never start or install a CLI.
     # Acquiring the snapshot first also lets the parent work during model lookup.
     if not direct:
-        with child_lease(service.runs, False, stop, timeout=spec["timeout"]):
+        with child_lease(service.runs, False, stop, timeout=lease_timeout(spec)):
             before, files, remember, modes, rules = capture(service, spec, route, record)
     ident, base = service.new_directory()
     folder = base / "exchange"
@@ -243,12 +262,15 @@ def run_turn(service, route, spec, stop, record):
             service.config["installer"], service.config["cache"], binary=service.binary(provider, stop),
             model=route["model"], effort=route.get("effort"), **({"gpu": False} if direct else {"snapshot_only": True}))
         peer.refresh_lock = service.credential_locks[provider]
-        peer.env.update(AGENTRUN_DELEGATION_ID=ident, CUDA_VISIBLE_DEVICES="")
+        peer.env.update(NO_GPU_ENV, AGENTRUN_DELEGATION_ID=ident)
+        if direct:
+            peer.env["AGENTRUN_ORCHESTRATOR_CHILD"] = "1"
+            peer.env.pop("PROCWATCH_DIR", None)
         try:
             safe_files.write(marker, ident, service.runs)
             check_model_selection(provider, route, peer.list_models(stop))
             if direct:
-                leases.enter_context(child_lease(service.runs, True, stop, timeout=spec["timeout"]))
+                leases.enter_context(child_lease(service.runs, True, stop, timeout=lease_timeout(spec)))
                 marker.replace(owner)
                 marker = owner
                 before, files, remember, modes, rules = capture(service, spec, route, record)
@@ -256,6 +278,16 @@ def run_turn(service, route, spec, stop, record):
                     task_review.remember(service.store, before, files)
                 schema = delegate.REPORT_SCHEMA
                 prompt, options = writer_options(service, peer, folder, ident, stop)
+                gpu = leases.enter_context(task_gpu.assign(peer.env, spec.get("gpu", False)))
+                record(gpu_status=gpu)
+                prompt += ("\nImplement and debug with small foreground checks only. Use a tiny input, one batch "
+                           "or a focused unit test. Bound uncertain checks with timeout 300s. "
+                           "Do not override GPU visibility or use procwatch. ")
+                if gpu == "available":
+                    prompt += "One allocated GPU is visible as cuda:0 for a short smoke test.\n"
+                else:
+                    prompt += (f"GPU unavailable ({gpu}). Continue on CPU. If GPU validation is needed, "
+                               "return that check to the parent in parent_runs.\n")
                 directory = service.workspace
             else:
                 directory = private / "input"
@@ -264,6 +296,7 @@ def run_turn(service, route, spec, stop, record):
             if not scoped:
                 files.clear()
             if writer:
+                schema = object_schema({**schema["properties"], "parent_runs": PARENT_RUNS})
                 prompt += "\nProject rules:\n" + rules
             prompt += "\nAssignment:\n" + spec["task"] + "\nAcceptance:\n" + spec["acceptance"]
             # Large selections already have a line-addressable manifest. Do not
@@ -275,15 +308,35 @@ def run_turn(service, route, spec, stop, record):
                 prompt += "\nScope (exact paths): " + scope
             prompt += (f"\nThe complete structured response can be up to {task_report.LIMIT // 2**20} MiB "
                        "of UTF-8 JSON. Put conclusions first. Cite paths and lines where possible.")
+            if writer:
+                prompt += HANDOFF
             preflight(service)
             if stop.is_set():
                 raise InterruptedError("Cancelled before provider turn")
             record(launched_at=time.time())
-            report, session, elapsed = peer.turn(
-                directory, prompt, schema, folder, None, spec["timeout"], stop,
-                model=route["model"], effort=route.get("effort"), **options)
+            clock = spec.get("clock")
+            writer_tick = options.pop("on_tick", None)
+            next_check = 0
+
+            def tick(elapsed, size, mtime):
+                nonlocal next_check
+                if clock:
+                    clock.tick(size, mtime)
+                if elapsed >= next_check:
+                    preflight(service)
+                    next_check = elapsed + 1
+                if writer_tick:
+                    writer_tick(elapsed, size, mtime)
+
+            with clock or contextlib.nullcontext():
+                report, session, elapsed = peer.turn(
+                    directory, prompt, schema, folder, None, None if clock else spec["timeout"] or None, stop,
+                    model=route["model"], effort=route.get("effort"), on_tick=tick, **options)
             if direct and peer.config_changes():
                 raise ProviderError("guards_inactive", "Delegate changed its guard configuration")
+            if writer and isinstance(report, dict) and "parent_runs" not in report:
+                # An older provider can still return a valid report without proposals.
+                schema = scoped_edits.SCHEMA if scoped else delegate.REPORT_SCHEMA
             task_report.check(report, schema)
             if audit:
                 require(report["target_id"] == target_id, "Wrong review target")

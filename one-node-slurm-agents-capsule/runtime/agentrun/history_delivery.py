@@ -41,7 +41,7 @@ def relay_kind(text):
 
     heading = HEADING.match(text.lstrip())
     if heading:
-        return next((kind for kind, title in inbox.HEADINGS.items() if title == heading[1]), None)
+        return inbox.HEADING_KINDS.get(heading[1])
     return None
 
 
@@ -53,7 +53,7 @@ def relay_parts(text):
         return [text]
     # inbox.render quotes heading-like body lines. Only the reserved headings
     # can start a new message, including in a multi-line command or report.
-    starts = [m.start() for m in HEADING.finditer(text) if m[1] in inbox.HEADINGS.values()]
+    starts = [m.start() for m in HEADING.finditer(text) if m[1] in inbox.HEADING_KINDS]
     if len(starts) < 2:
         return [text]
     return [text[i:j].strip() for i, j in zip(starts, starts[1:] + [len(text)])]
@@ -151,6 +151,7 @@ def _public(message):
             row["review_round"] = number
         if group := inbox.review_group(message):
             row.update(review_group=group[0], review_groups=group[1])
+        row.update(inbox.task_details(message))
         if plan := plan_store.task_plan(message):
             row["plan_id"] = plan
             if message.get("informational") is True:

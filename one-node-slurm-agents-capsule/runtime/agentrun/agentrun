@@ -1318,6 +1318,15 @@ apptainer_command() {
     printf 'export APPTAINERENV_SLURM_CPUS_PER_TASK="${SLURM_CPUS_PER_TASK:-}"\n'
     printf 'export APPTAINERENV_SLURM_MEM_PER_NODE="${SLURM_MEM_PER_NODE:-}"\n'
     printf 'export APPTAINERENV_SLURM_GPUS="${SLURM_GPUS:-}"\n'
+    if [ "${PARENT_ROLE:-worker}" = orchestrator ]; then
+        # Capture the allocation on the compute node, after Slurm has applied step-local masks.
+        printf 'export APPTAINERENV_AGENTRUN_GPU_COUNT=%q\n' "$gpus"
+        if [ "$gpus" -gt 0 ]; then
+            printf 'if [[ -v CUDA_VISIBLE_DEVICES ]]; then export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"; fi\n'
+            printf 'if [[ -v CUDA_DEVICE_ORDER ]]; then export APPTAINERENV_CUDA_DEVICE_ORDER="$CUDA_DEVICE_ORDER"; fi\n'
+            printf 'if [[ -v NVIDIA_VISIBLE_DEVICES ]]; then export APPTAINERENV_NVIDIA_VISIBLE_DEVICES="$NVIDIA_VISIBLE_DEVICES"; fi\n'
+        fi
+    fi
     printf 'export APPTAINERENV_SLURM_JOB_END_TIME="${SLURM_JOB_END_TIME:-}"\n'
     # The session is one step of a job other sessions share; closing it leaves the job running.
     [ -z "${OVERLAP_JOB:-}${HOLD_JOB:-}" ] || printf 'export APPTAINERENV_AGENTRUN_SHARED_JOB=1\n'
@@ -2134,6 +2143,8 @@ command_validate() {
         runtime/agentrun/parent_wait.py \
         runtime/agentrun/parent_context.py \
         runtime/agentrun/parent_policy.py \
+        runtime/agentrun/task_execution.py \
+        runtime/agentrun/task_gpu.py \
         runtime/agentrun/plan_store.py \
         runtime/agentrun/background_watch.py \
         runtime/agentrun/overseer_shared.py \

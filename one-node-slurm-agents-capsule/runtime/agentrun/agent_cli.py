@@ -967,7 +967,7 @@ class Reviewer(ProviderCLI):
             self.input_access.update(snapshot_only=True, shell_enabled=False)
             self.snapshot_root = snapshot
 
-    def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled, model=None, effort=None):
+    def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled, model=None, effort=None, on_tick=None):
         if self.snapshot_only and (session_id is not None or self.snapshot_root is None
                                    or self._snapshot_identity(directory) != self.snapshot_root):
             raise ProviderError("input_reader_unavailable", "A fresh turn requires its prepared snapshot")
@@ -1086,10 +1086,13 @@ class Reviewer(ProviderCLI):
                 "--mcp-config",
                 str(self.runtime / "empty-mcp.json"),
                 "--output-format",
-                "json",
+                "stream-json" if on_tick else "json",
                 "--json-schema",
                 json.dumps(schema),
             ]
+            if on_tick:
+                # Orchestrator readers and audits report activity between tool calls too.
+                command += ["--verbose"]
             if session_id:
                 command += ["--resume", session_id]
             if model:
@@ -1098,7 +1101,7 @@ class Reviewer(ProviderCLI):
                 command += ["--effort", effort]
         cli_prompt = (json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
                       if self.provider == "antigravity" else prompt)
-        elapsed = self.execute(command, directory, turn, cli_prompt, timeout, cancelled)
+        elapsed = self.execute(command, directory, turn, cli_prompt, timeout, cancelled, on_tick)
         raw = (turn / "stdout.jsonl").read_text()
         if self.provider == "codex":
             records = [json.loads(line) for line in raw.splitlines() if line.strip()]
@@ -1156,7 +1159,14 @@ class Reviewer(ProviderCLI):
                 raise ProviderError("invalid_output_or_input", "Antigravity returned no structured result")
             metadata = {key: envelope.get(key) for key in ("model", "usage", "duration_seconds", "num_turns")}
         else:
-            envelope = json.loads(raw)
+            if on_tick:
+                records = (json.loads(line) for line in raw.splitlines() if line.strip())
+                finals = [r for r in records if isinstance(r, dict) and r.get("type") == "result"]
+                if len(finals) != 1:
+                    raise ProviderError("invalid_output_or_input", "Claude returned no unique final result")
+                envelope = finals[0]
+            else:
+                envelope = json.loads(raw)
             if isinstance(envelope.get("session_id"), str) and IDENT.fullmatch(
                 envelope["session_id"]
             ):

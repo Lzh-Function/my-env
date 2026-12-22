@@ -8,7 +8,8 @@
     "allow_parent_small_edits": true
   },
   "classification": {
-    "implementation": "表記のみの局所修正は small、通常の実装は standard、設計変更・並行処理・データ移行・再発不具合など難しい作業は large。独立したテキスト修正は対象を分けて parallel=true でまとめて依頼する。",
+    "implementation": "表記のみの局所修正は small、通常の実装は standard、設計変更・並行処理・データ移行・再発不具合など難しい作業は large。独立したテキスト修正は対象を分けて parallel=true でまとめて依頼する。子の実行は小規模なテストとデバッグまで。",
+    "long_running": "本学習・全件評価・全シード実験など時間のかかる計算は親が担当。子から手順を受け取り、内容を確認したうえで親の procwatch で起動・監視・結果回収する。",
     "code_review": "実装とは別の会話で行う独立したコード監査。",
     "documentation": "日本語は language=ja。用語修正は small、通常の説明書は standard、複数仕様の整合が必要な手順書は large。",
     "conversation": "相談、要件の確認、方針の決定。",
@@ -80,6 +81,14 @@
       "profile": "writer"
     },
     {
+      "id": "parent-run",
+      "enabled": true,
+      "when": {
+        "capability": "long_running"
+      },
+      "executor": "parent"
+    },
+    {
       "id": "investigate",
       "enabled": true,
       "when": {
@@ -98,6 +107,6 @@
     "max_replans": 3,
     "max_review_rounds": 5,
     "max_retries": 1,
-    "timeout_seconds": 1800
+    "timeout_seconds": 21600
   }
 }

@@ -39,6 +39,10 @@ def preview(report):
                   truncated=True)
     if "verdict" in report:
         result["verdict"] = report["verdict"]
+    # Show small handoffs in full even for a multi-megabyte report. A truncated
+    # command is unsafe to interpret. Larger handoffs remain in the paged report.
+    if report.get("parent_runs") and len(canonical(report["parent_runs"])) <= PAGE:
+        result["parent_runs"] = report["parent_runs"]
     for key in ("findings", "questions", "artifacts"):
         if key in report:
             result[key] = [item[:512] for item in report[key][:5]]

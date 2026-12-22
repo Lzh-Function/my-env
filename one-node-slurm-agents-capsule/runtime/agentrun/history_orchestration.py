@@ -32,6 +32,11 @@ def attempt_summary(attempt, number, paths, store, target, warnings):
         item["revision"] = attempt["revision"]
     if attempt.get("error_kind"):
         item["error_kind"] = name(attempt["error_kind"])
+    if attempt.get("gpu_status") in ("available", "busy", "disabled", "not_allocated", "unverified"):
+        item["gpu_status"] = attempt["gpu_status"]
+    for key in ("parent_run_count", "extended_seconds", "idle_notices"):
+        if type(attempt.get(key)) is int and attempt[key] > 0:
+            item[key] = attempt[key]
     elapsed = attempt.get("elapsed")
     if type(elapsed) in (float, int) and math.isfinite(elapsed) and elapsed >= 0:
         item["seconds"] = round(elapsed, 2)

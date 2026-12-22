@@ -8,7 +8,8 @@ from pathlib import Path
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
 LIMITS = {"max_active_tasks": (3, 1, 16), "max_review_rounds": (5, 1, 20), "max_replans": (3, 0, 8),
-          "max_retries": (1, 0, 3), "timeout_seconds": (1800, 1, 86400)}
+          "max_retries": (1, 0, 3), "timeout_seconds": (21600, 0, 86400),
+          "lease_timeout_seconds": (120, 1, 1800), "idle_notice_seconds": (1800, 1, 86400)}
 ORCHESTRATION = {"enforcement": "balanced", "role_reminder": True, "require_review": True,
                  "allow_parent_small_edits": True}
 HOST_FILE = Path(__file__).resolve().parents[2] / "common/skills/delegate/routing.json"
@@ -60,7 +61,9 @@ class Policy:
             require(type(self.orchestration[option]) is bool, "Expected boolean for orchestration." + option)
         self.limits = {}
         execution = data.get("execution", {})
-        keys(execution, " ".join(LIMITS), "execution")
+        keys(execution, " ".join(LIMITS) + " gpu", "execution")
+        self.limits["gpu"] = execution.get("gpu", True)
+        require(type(self.limits["gpu"]) is bool, "Expected boolean for execution.gpu")
         for key, (default, low, high) in LIMITS.items():
             value = execution.get(key, default)
             require(type(value) is int and low <= value <= high, "Invalid " + key)
@@ -125,6 +128,8 @@ class Policy:
                             "Invalid review: " + name)
             if when["capability"] == "code_review":
                 require(rule.get("access") == "read", "code_review needs an independent reader")
+            if when["capability"] == "long_running":
+                require(rule.get("executor") == "parent", "Long-running jobs belong to the parent")
         for rule in self.rules:
             if rule["enabled"] and "review_capability" in rule:
                 audit = self.resolve(rule["review_capability"])
@@ -172,7 +177,7 @@ def main():
     try:
         policy = Policy(args.file)
         result = {"enabled": policy.enabled, "policy_digest": policy.digest, "models": "unverified",
-                  "orchestration": policy.orchestration}
+                  "orchestration": policy.orchestration, "limits": policy.limits}
         if args.command == "explain":
             require(args.capability, "Supply --capability")
             result.update(policy.resolve(args.capability, args.size, args.language, effort=args.effort))

@@ -200,6 +200,9 @@ VARIABLES = {
     "PROCWATCH_NOTIFY_INBOX": "Setting PROCWATCH_NOTIFY_INBOX is not allowed for delegated work: the inbox belongs to "
                               "the requesting agent's session. Wait for your processes with procwatch wait.",
 }
+if os.environ.get("AGENTRUN_ORCHESTRATOR_CHILD") == "1":
+    for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "AGENTRUN_ORCHESTRATOR_CHILD"):
+        VARIABLES[key] = "Keep the assigned GPU visibility. Return any additional GPU checks in parent_runs."
 # Builtins that set the variables they name, with their options that take a value (letters).
 NAME_SETTERS = {"read": "adinNptu", "mapfile": "dnOsuCc", "readarray": "dnOsuCc", "unset": "", "getopts": ""}
 # shopt options that let cd or an alias go where the guard does not see.
@@ -1298,6 +1301,8 @@ def check_procwatch(argv: list[str], cwd: str) -> None:
     session has the procwatch extension), only PROCWATCH_ACTIONS and PROCWATCH_OPTIONS written in full, `--log`
     checked as a write, and the command after `--` (procwatch runs it in the same directory) checked as a line of
     its own."""
+    if os.environ.get("AGENTRUN_ORCHESTRATOR_CHILD") == "1":
+        raise Denied("The parent manages long jobs. Put the proposed command and outputs in parent_runs.")
     expected = procwatch_dir()
     if not expected or os.environ.get("PROCWATCH_DIR") != expected:
         raise Denied("`procwatch` is not available for this delegated work (the session has no procwatch extension, "

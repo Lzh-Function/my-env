@@ -315,6 +315,12 @@ def call(action, params, timeout=None):
     except (OSError, ValueError) as error:
         raise Unavailable("委任サービスとのやり取りに失敗しました: " + str(error)) from error
     if "error" in result:
+        if ((action == "task" and "gpu" in params and result["error"] == "Invalid field in task")
+                or (action == "task_control" and params.get("operation") == "extend"
+                    and result["error"] == "Invalid field in control")):
+            raise ValueError("Request rejected. Check the fields and agent-delegate policy for execution_guidance. "
+                             "If missing, finish active work and procwatch jobs, then resume just this session "
+                             "to load GPU controls and per-attempt extensions.")
         if (action in ("task", "task_control") and "evidence_paths" in params
                 and result["error"] in ("Invalid field in task", "Invalid field in control")):
             raise ValueError("Review evidence was not submitted. Check agent-delegate policy for "
@@ -428,6 +434,8 @@ def main():
     for field in ("acceptance", "size", "language", "plan-id", "request-id", "policy-digest", "override", "reason", "effort"):
         task.add_argument("--" + field)
     task.add_argument("--parallel", action="store_true", default=None, help="Scoped text edits on disjoint files")
+    task.add_argument("--gpu", action=argparse.BooleanOptionalAction,
+                      help="Allow one idle allocated GPU for short tests by a direct writer (default per policy)")
     task.add_argument("--optional", action="store_false", dest="required", default=None)
     task.add_argument("--parent-review", action="store_true", default=None,
                       help="Independent code_review of parent edits in --path and generated --evidence files")
@@ -449,7 +457,10 @@ def main():
     result.add_argument("--offset", type=int, help="Character offset from the previous report page's next_offset")
     control = sub.add_parser("task-control", help="Act on one task")
     control.add_argument("task_id")
-    control.add_argument("operation", choices=("cancel", "reply", "retry", "confirm", "repair", "recheck", "scope", "replan"))
+    control.add_argument("operation", choices=("cancel", "reply", "retry", "confirm", "repair", "recheck", "scope",
+                                              "replan", "extend"))
+    control.add_argument("--attempt", type=int, help="For extend, the running attempt number from task-status")
+    control.add_argument("--seconds", type=int, help="For extend, extra seconds for this CLI attempt only")
     control.add_argument("--message")
     control.add_argument("--path", action="append", dest="paths")
     for entry in (task, control):
