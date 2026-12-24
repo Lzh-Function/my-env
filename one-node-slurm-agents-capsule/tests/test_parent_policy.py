@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -269,6 +270,92 @@ class ParentPolicy(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 2)
         parent.after(self.run, shell("cat b.py"))
         self.assertEqual(parent.status(self.run)["reads"], 17)
+
+    def test_slow_first_edit_keeps_simultaneous_reads_and_its_review_obligation(self):
+        writing = threading.Event()
+        write = parent.safe_files.write
+
+        def slow_first_write(*args, **kwargs):
+            if not writing.is_set():
+                writing.set()
+                time.sleep(.35)
+            write(*args, **kwargs)
+
+        with patch.object(parent.safe_files, "write", slow_first_write), ThreadPoolExecutor(6) as pool:
+            first = pool.submit(parent.after, self.run, changes("a.py", "b.py", "c.py"))
+            self.assertTrue(writing.wait(5))
+            list(pool.map(lambda _: parent.after(self.run, shell("cat private-name.txt")), range(16)))
+            self.assertIn("parent-review", first.result())
+        state = parent.status(self.run)
+        self.assertEqual((state["reads"], state["edits"], state["review_due"]), (16, 1, True))
+        self.assertNotIn("private-name", (self.run / parent.STATE).read_text())
+        self.assertEqual(len((self.run / "orchestration/parent-history.jsonl").read_text().splitlines()), 1)
+
+    def test_other_hook_progress_has_a_deadline_and_stalled_locks_get_no_extra_wait(self):
+        parent.after(self.run, shell("cat a.py"))
+
+        def exercise(progress, unlock, expected):
+            with patch.object(parent, "time") as clock, (self.run / "orchestration/parent-work.lock").open("rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                before = parent.status(self.run)["reads"]
+                elapsed, updates = 0, 0
+
+                def advance(delay):
+                    nonlocal elapsed, updates
+                    elapsed += delay
+                    if progress and elapsed >= .15 + .25 * updates:
+                        # Simulate another process atomically replacing the record under its lock.
+                        state = json.loads((self.run / parent.STATE).read_text())
+                        state["reads"] += 1
+                        parent.safe_files.write(self.run / parent.STATE, json.dumps(state), self.run)
+                        updates += 1
+                    if unlock and elapsed >= .35:
+                        fcntl.flock(stream, fcntl.LOCK_UN)
+
+                clock.monotonic.side_effect = lambda: elapsed
+                clock.sleep.side_effect = advance
+                parent.after(self.run, shell("cat b.py"))
+                self.assertAlmostEqual(elapsed, expected, delta=.02)
+                self.assertEqual(parent.status(self.run)["reads"], before + updates + int(unlock))
+
+        for progress, unlock, expected in ((False, False, .25), (True, True, .35), (True, False, 1)):
+            with self.subTest(progress=progress, unlock=unlock):
+                exercise(progress, unlock, expected)
+
+    def test_separate_cli_hooks_keep_edits_behind_an_unpublished_read(self):
+        commands = [
+            ("claude", edit("one.py")),
+            ("codex", changes("two.py")),
+            ("antigravity", {"name": "write_file", "args": {"Path": "three.py", "Content": "x"}}),
+        ]
+        with ThreadPoolExecutor(3) as pool:
+            with parent._update(self.run, None) as state:
+                state["reads"] += 1
+                jobs = [pool.submit(self.hook, agent, "PostToolUse", tool) for agent, tool in commands]
+                time.sleep(.55)  # no visible record until the first writer releases its lock
+            for job in jobs:
+                result = job.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+        state = parent.status(self.run)
+        self.assertEqual((state["reads"], state["edits"], state["review_due"]), (1, 3, True))
+        self.assertEqual(state["paths"], ["one.py", "three.py", "two.py"])
+        self.assertEqual((self.run / "orchestration/parent-work.writing").read_bytes(), b"")
+
+    def test_work_marker_cannot_extend_scheduler_calls_or_redirect_writes(self):
+        with parent._update(self.run, None), patch.object(parent, "time") as clock:
+            clock.monotonic.side_effect = [0, .26]
+            with self.assertRaisesRegex(ValueError, "record busy"):
+                parent.allow(self.run, "one correction")
+            clock.sleep.assert_not_called()
+        flag = self.run / "orchestration/parent-work.writing"
+        outside = self.run.parent / "other"
+        outside.write_text("untouched")
+        flag.unlink()
+        flag.symlink_to(outside)
+        parent.after(self.run, edit())
+        self.assertEqual(parent.status(self.run)["edits"], 1)
+        self.assertTrue(flag.is_symlink())
+        self.assertEqual(outside.read_text(), "untouched")
 
     def test_untrusted_state_and_symlinks_do_not_change_other_files(self):
         parent.begin(self.run, "synthetic")

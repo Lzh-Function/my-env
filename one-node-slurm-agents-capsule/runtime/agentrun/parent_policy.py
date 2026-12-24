@@ -103,28 +103,58 @@ def _read(run, store):
     return data if fresh["run"] == data["run"] else _fresh(run, data)
 
 
-@contextlib.contextmanager
-def _update(run, store):
-    # Read hooks may arrive together. Never wait indefinitely behind an interrupted hook.
-    root = _root(run, store)
-    directory = safe_files.open_dir(root, ("orchestration",), create=True)
+def _lock_file(directory, name, cleanup):
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    cleanup.callback(os.close, fd)
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unsafe parent work lock")
+    return fd
+
+
+def _try_lock(fd):
     try:
-        fd = os.open("parent-work.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     0o600, dir_fd=directory)
-    finally:
-        os.close(directory)
-    try:
-        info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unsafe parent work lock")
-        deadline = time.monotonic() + .25
-        while True:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _acquire(fd, directory, marker, burst):
+    """Allow up to one second for an active writer. Stop after 250 ms without evidence of one."""
+    deadline = time.monotonic() + (1 if burst else .25)
+    check = previous = None
+    while not _try_lock(fd):
+        now = time.monotonic()
+        if now >= deadline:
+            raise ValueError("Parent work record busy")
+        if burst and (check is None or now >= check):
+            # Atomic replacements show progress including older hooks. A new hook
+            # also holds a zero-byte advisory marker during the first slow write.
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise ValueError("Parent work record busy") from None
-                time.sleep(.005)
+                info = os.stat("parent-work.json", dir_fd=directory, follow_symlinks=False)
+                version = info.st_ino, info.st_ctime_ns
+            except FileNotFoundError:
+                version = None
+            if check is not None and version == previous and (marker is None or _try_lock(marker)):
+                raise ValueError("Parent work record busy")
+            previous, check = version, now + .25
+        time.sleep(.005)
+
+
+@contextlib.contextmanager
+def _update(run, store, *, burst=False):
+    root = _root(run, store)
+    with contextlib.ExitStack() as cleanup:
+        directory = safe_files.open_dir(root, ("orchestration",), create=True)
+        cleanup.callback(os.close, directory)
+        fd = _lock_file(directory, "parent-work.lock", cleanup)
+        marker = None
+        with contextlib.suppress(*ERRORS):
+            marker = _lock_file(directory, "parent-work.writing", cleanup)
+        _acquire(fd, directory, marker, burst)
+        if marker is not None:
+            with contextlib.suppress(OSError):
+                _try_lock(marker)
         state = _read(run, root)
         original = state.copy()
         yield state
@@ -132,8 +162,6 @@ def _update(run, store):
             safe_files.write(root / STATE, json.dumps(state), root)
             with contextlib.suppress(*ERRORS):
                 _record(Path(run), original, state)
-    finally:
-        os.close(fd)
 
 
 def _record(run, old, new):
@@ -396,7 +424,9 @@ def after(run, payload, *, store=None, policy=None):
         current = _policy(policy) if signal else None
         if not current or not current.enabled:
             return None
-        with _update(run, store) as state:
+        # Only tool observations can use the longer burst budget. Administrative
+        # calls can run under the scheduler lock and retain the original bound.
+        with _update(run, store, burst=True) as state:
             if signal[0] == "read":
                 if state["reason"] or state["advised"] or not _delegable(current, "investigation"):
                     return None
