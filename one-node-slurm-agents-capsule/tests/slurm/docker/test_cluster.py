@@ -1313,6 +1313,51 @@ os.execv('/usr/bin/python3',['/usr/bin/python3',*sys.argv[1:]])
         self.assertNotEqual(first.finish(), 0)
         self.ended(first)
 
+    def test_shared_resources_every_parent_and_role(self):
+        registry = Path(tempfile.mkdtemp(dir="/shared/work")) / "extensions.json"
+        registry.write_text(json.dumps({"extensions": ["/opt/agent-procwatch"]}))
+        env = dict(os.environ, AGENTRUN_EXTENSIONS_FILE=str(registry))
+        base = self.repo("resource-base")
+        self.cli(base, "hold", "start", "--time", "00:10:00")
+        job, = command(["squeue", "-h", "--name", "agentrun-hold", "-o", "%A"]).stdout.split()
+
+        def release():
+            command(["scancel", job])
+            self.wait(lambda: not command(["squeue", "-h", "-j", job, "-o", "%T"]).stdout.strip(), 60)
+
+        self.addCleanup(release)
+        for role in ("worker", "orchestrator"):
+            sessions = []
+            for index, agent in enumerate(AGENTS):
+                repo = self.repo("resources-" + agent + "-" + role)
+                self.options(repo, cpus=4, resource_peers=index, expected_role=role)
+                args = ["assist", "--agent", agent, "--repo", str(repo), "--no-gh-broker", "--role", role]
+                session = self.session(repo, args, env=env)
+                session.until(("RESERVATION_OK:" + agent).encode(), seconds=75)
+                sessions.append((agent, session))
+
+            def all_reserved():
+                raw = self.cli(base, "hold", "resources", job, "--json").stdout
+                self.assertNotRegex(raw, r"ticket|other-private|/shared|resources-(codex|claude)")
+                data = json.loads(raw)
+                rows = list(data["steps"].values())
+                if (len(rows) == 3 and all(row["memory_reserved"] == 64 * 2**20 for row in rows)
+                        and 0 < data["memory_reserved"] < 3 * 64 * 2**20
+                        and all(row["processes"] == 1 and row["foreground"] == 0 and row["delegates"] == 0
+                                and (row["memory_used"] or 0) > 0 and row["cpu_cores"] is not None for row in rows)):
+                    return data
+                time.sleep(.6)
+
+            data = self.wait(all_reserved, 30)
+            self.assertEqual({r["agent"] for r in data["steps"].values()}, set(AGENTS))
+            self.assertIn("RAM", self.cli(base, "hold", "resources").stdout)
+            for _, session in sessions:
+                (session.repo / "end-sample").touch()
+            for agent, session in sessions:
+                session.until(("AGENT_READY:" + agent + ":").encode())
+                self.assertEqual(session.finish(), 0, session.output)
+                self.ended(session)
+
     def test_hold_job_keeps_sessions_independent_and_runs_batch_inside(self):
         import re
 
@@ -1709,6 +1754,7 @@ class Runner(unittest.TextTestRunner):
 # about the same length. A test missing here counts as DEFAULT_SECONDS; a stale figure only makes
 # the groups less even, never drops a test.
 SECONDS = {
+    "test_shared_resources_every_parent_and_role": 65,
     "test_orchestrator_matrix": 120,  # Initial estimate from local Docker with Slurm and Apptainer.
     "test_cross_review_every_provider_cli_mcp_and_central_archive": 112,
     "test_scheduler_timeout_restores_terminal_and_allows_resume_for_every_agent": 75,

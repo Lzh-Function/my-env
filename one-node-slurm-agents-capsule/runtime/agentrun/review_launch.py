@@ -15,6 +15,7 @@ import tomllib
 from pathlib import Path
 
 import background_watch
+import resource_client
 from review import Reviews
 from review_snapshot import atomic_json, git, text
 from agent_cli import PROVIDERS, has_credentials
@@ -210,6 +211,8 @@ def main():
         UV_CACHE_DIR=str(args.cache_dir / "uv"),
         PATH=str(runtime_source) + ":" + os.environ["PATH"],
     )
+    if resource_client.announce():
+        env["AGENTRUN_RESOURCE_HOLD"] = "1"
     # --cleanenv drops host variables; recover only the saved review settings.
     launch_file = run / "launch.json"
     if launch_file.is_file():

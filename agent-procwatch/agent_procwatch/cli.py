@@ -1,7 +1,7 @@
 """procwatch: start long-running processes detached, and know for sure when and how they ended.
 
-  procwatch start NAME [--log FILE] -- COMMAND [ARGS...]
-  procwatch run [--name NAME] [--detach-after SECONDS] -- COMMAND [ARGS...]
+  procwatch start NAME [--log FILE] [--ram 8G | --ram-limit 8G] [--gpu auto|N] -- COMMAND [ARGS...]
+  procwatch run [--name NAME] [--detach-after SECONDS] [--ram 8G | --ram-limit 8G] [--gpu auto|N] -- COMMAND [ARGS...]
   procwatch list [--running]
   procwatch status NAME
   procwatch tail NAME [-n LINES]
@@ -29,12 +29,13 @@ import sys
 import time
 from pathlib import Path
 
-from . import store
+from . import resources, store
 from .shellscan import backgrounding, only_procwatch, pretool_denial  # noqa: F401 - keep the original CLI imports
 from .store import describe, finished, status
 
 GUIDE = Path(__file__).with_name("AGENT_GUIDE.md")
 TIMEOUT_EXIT = 124  # like timeout(1): the wait ended before the process did
+LIMIT_EXIT = 125  # an intercepted TERM must not turn a memory stop into a successful run
 PACKAGE_ROOT = str(Path(__file__).resolve().parent.parent)
 
 
@@ -58,8 +59,8 @@ def next_step(name: str) -> str:
     return f"確認は procwatch status {name} ／ 待つ場合は procwatch wait {name} --timeout 540"
 
 
-def start(name: str, command: list[str], log: str | None) -> int:
-    record = launch(name, command, log)
+def start(name: str, command: list[str], log: str | None, request: resources.Request = resources.Request()) -> int:
+    record = launch(name, command, log, request)
     if record.get("error"):
         out(f"{name} を起動できませんでした: {record['error']}")
         mark_seen(record, status(record))
@@ -70,11 +71,29 @@ def start(name: str, command: list[str], log: str | None) -> int:
     return 0
 
 
-def launch(name: str, command: list[str], log: str | None) -> dict:
+def launch(name: str, command: list[str], log: str | None, request: resources.Request = resources.Request()) -> dict:
     """Start the detached supervisor and return the record once the command has a pid (or failed)."""
     store.check_name(name)
     if not command:
         raise ValueError("実行するコマンドを -- のあとに書いてください（例: procwatch start train -- python train.py）")
+    if request.ram_limit:
+        resources.check_monitor()
+    # A denied launch must leave earlier runs and custom logs untouched. In a shared
+    # allocation even an undeclared request checks whether new work can start.
+    with resources.reserve(request.ram_limit or request.ram, request.gpu) as (fds, overrides):
+        _spawn(name, command, log, request, fds, overrides)
+    deadline = time.time() + 10
+    record = store.read(name) or {}
+    while record.get("pid") is None and record.get("exit_code") is None and time.time() < deadline:
+        time.sleep(0.05)
+        record = store.read(name) or {}
+    if record.get("pid") is None and record.get("exit_code") is None:
+        raise RuntimeError(f"{name} を起動できたか確認できません（10 秒待ちました）。procwatch status {name} で確かめてください。")
+    return record
+
+
+def _spawn(name: str, command: list[str], log: str | None, request: resources.Request,
+           fds: tuple[int, ...], overrides: dict[str, str]) -> None:
     previous = store.read(name)
     if previous:
         state = status(previous)
@@ -87,22 +106,28 @@ def launch(name: str, command: list[str], log: str | None) -> dict:
     log_path = Path(log).expanduser().resolve() if log else (directory / f"{name}.log").resolve()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_bytes(b"")
-    store.write({"name": name, "command": command, "cwd": os.getcwd(), "log": str(log_path),
-                 "host": socket.gethostname(), "started_at": store.now_text(), "started_epoch": time.time(),
-                 "seen": False})
+    record = {"name": name, "command": command, "cwd": os.getcwd(), "log": str(log_path),
+              "host": socket.gethostname(), "started_at": store.now_text(), "started_epoch": time.time(),
+              "seen": False}
+    if request.ram or request.ram_limit:
+        record["ram_bytes"] = request.ram_limit or request.ram
+    if request.ram_limit:
+        record["ram_limit_bytes"] = request.ram_limit
+    if request.gpu is not None:
+        record["gpu"] = request.gpu
+    store.write(record)
     env = dict(os.environ, PROCWATCH_DIR=str(directory.resolve()),
                PYTHONPATH=os.pathsep.join(filter(None, [PACKAGE_ROOT, os.environ.get("PYTHONPATH")])))
-    subprocess.Popen([sys.executable, "-m", "agent_procwatch", "_supervise", name], env=env,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True, close_fds=True)
-    deadline = time.time() + 10
-    record = store.read(name) or {}
-    while record.get("pid") is None and record.get("exit_code") is None and time.time() < deadline:
-        time.sleep(0.05)
-        record = store.read(name) or {}
-    if record.get("pid") is None and record.get("exit_code") is None:
-        raise RuntimeError(f"{name} を起動できたか確認できません（10 秒待ちました）。procwatch status {name} で確かめてください。")
-    return record
+    env.update(overrides)
+    monitor = "report" if request.ram or request.ram_limit else "idle"
+    try:
+        subprocess.Popen([sys.executable, "-m", "agent_procwatch", "_supervise", name,
+                          str(request.ram_limit or 0), monitor, *map(str, fds)], env=env, pass_fds=fds,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    except (OSError, ValueError) as error:
+        store.update(name, exit_code=127, error=str(error), ended_at=store.now_text(), ended_epoch=time.time())
+        raise
 
 
 def auto_name(command: list[str]) -> str:
@@ -118,12 +143,13 @@ def auto_name(command: list[str]) -> str:
     return candidate
 
 
-def run(name: str | None, command: list[str], log: str | None, detach_after: float) -> int:
+def run(name: str | None, command: list[str], log: str | None, detach_after: float,
+        request: resources.Request = resources.Request()) -> int:
     """Run in the foreground, showing the output; still running after DETACH_AFTER seconds, leave it to procwatch."""
     if not command:
         raise ValueError("実行するコマンドを -- のあとに書いてください（例: procwatch run -- python eval.py）")
     name = name or auto_name(command)
-    record = launch(name, command, log)
+    record = launch(name, command, log, request)
     if record.get("error"):
         out(f"起動できませんでした: {record['error']}")
         mark_seen(record, status(record))
@@ -182,18 +208,31 @@ def keep_old(record: dict) -> None:
     path.unlink(missing_ok=True)
 
 
-def supervise(name: str) -> int:
+def supervise(name: str, ram_limit: int = 0, fds: tuple[int, ...] = (), report: bool = False) -> int:
     """Run the command, then record how it ended. Runs detached from the agent's tool call."""
+    try:
+        outcome = _execute(name, ram_limit, fds[0] if report and fds else None)
+    finally:
+        # Release before publishing the result or waiting for notification delivery.
+        for fd in fds:
+            os.close(fd)
+    if outcome is None:
+        return 1
+    finish(name, **outcome)
+    return 0
+
+
+def _execute(name: str, ram_limit: int, report_fd: int | None) -> dict | None:
     record = store.read(name)
     if not record:
-        return 1
+        return None
     me = os.getpid()
     store.update(name, supervisor_pid=me, supervisor_ticks=store.start_ticks(me))
     child = None
 
     def forward(signum, _frame):
         # agentrun's cleanup or a plain kill of the supervisor: pass it on, keep waiting to record it.
-        if child is not None:
+        if child is not None and child.returncode is None:
             try:
                 os.killpg(child.pid, signum)
             except ProcessLookupError:
@@ -202,23 +241,23 @@ def supervise(name: str) -> int:
     signal.signal(signal.SIGTERM, forward)
     signal.signal(signal.SIGINT, forward)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     with open(record["log"], "ab", buffering=0) as log:
         try:
             child = subprocess.Popen(record["command"], cwd=record.get("cwd") or None, stdin=subprocess.DEVNULL,
-                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         except OSError as error:
             log.write(f"procwatch: 起動できませんでした: {error}\n".encode())
-            finish(name, exit_code=127, error=str(error))
-            return 0
+            return {"exit_code": 127, "error": str(error)}
         store.update(name, pid=child.pid, pgid=child.pid, pid_ticks=store.start_ticks(child.pid))
-        while True:
-            try:
-                code = child.wait()
-                break
-            except InterruptedError:
-                continue
-    finish(name, **({"signal": -code} if code < 0 else {"exit_code": code}))
-    return 0
+        code, exceeded = resources.wait(child, ram_limit, report_fd)
+        outcome = {"signal": -code} if code < 0 else {"exit_code": code}
+        if exceeded is not None:
+            outcome.update(ram_limit_exceeded=True, ram_observed_bytes=exceeded)
+            if code == 0:
+                outcome.update(exit_code=LIMIT_EXIT, command_exit_code=code)
+            log.write(f"\nprocwatch: --ram-limit 超過で停止（PSS {exceeded} > {ram_limit} bytes）\n".encode())
+        return outcome
 
 
 NOTIFY_GRACE = 3.0  # `procwatch run` marks a result seen within half a second, `procwatch wait` within two
@@ -257,6 +296,8 @@ def finish(name: str, **outcome) -> None:
         how = f"シグナル {record['signal']} で停止しました"
     else:
         how = f"終了しました（exit {record.get('exit_code')}）"
+    if record.get("ram_limit_exceeded"):
+        how += "（--ram-limit 超過）"
     text = f"プロセス {name} が{how}。ログ: {record.get('log')}"
     directory = Path(box)
     try:
@@ -518,8 +559,9 @@ def hooks_show(agent: str | None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] == ["_supervise"] and len(argv) == 2:
-        return supervise(argv[1])
+    if argv[:1] == ["_supervise"] and len(argv) >= 2:
+        return supervise(argv[1], int(argv[2]) if len(argv) > 2 else 0, tuple(map(int, argv[4:])),
+                         report=argv[3:4] == ["report"])
     command: list[str] = []
     if "--" in argv:
         index = argv.index("--")
@@ -530,9 +572,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("start", help="コマンドを切り離して起動し、記録する（コマンドは -- のあと）")
     p.add_argument("name")
     p.add_argument("--log", help="ログの書き出し先（既定: 記録フォルダの NAME.log）")
+    resources.add_arguments(p)
     p = sub.add_parser("run", help="前面で実行し、長引いたら止めずに記録へ引き継ぐ（コマンドは -- のあと）")
     p.add_argument("--name", help="記録の名前（既定: コマンドから作る）")
     p.add_argument("--log", help="ログの書き出し先（既定: 記録フォルダの NAME.log）")
+    resources.add_arguments(p)
     p.add_argument("--detach-after", type=float, default=float(os.environ.get("PROCWATCH_DETACH_AFTER", "100")),
                    help="この秒数を過ぎても終わらなければ引き継ぐ（既定 100。終了コード 124）")
     p = sub.add_parser("list", help="記録したプロセスの一覧")
@@ -559,12 +603,13 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv)
     if command and options.action not in ("start", "run"):
         parser.error("-- のあとのコマンドは start と run だけで使います")
-    if options.action == "start":
-        return start(options.name, command, options.log)
-    if options.action == "run":
+    if options.action in ("start", "run"):
+        request = resources.Request(options.ram, options.gpu, options.ram_limit)
+        if options.action == "start":
+            return start(options.name, command, options.log, request)
         if not math.isfinite(options.detach_after) or options.detach_after <= 0:
             parser.error("--detach-after は 0 より大きくしてください")
-        return run(options.name, command, options.log, options.detach_after)
+        return run(options.name, command, options.log, options.detach_after, request)
     if options.action == "list":
         return show_list(options.running)
     if options.action == "status":

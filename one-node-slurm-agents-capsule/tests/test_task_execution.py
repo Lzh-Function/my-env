@@ -284,16 +284,26 @@ class Execution(Configured):
 
     def test_gpu_mask_applies_to_writer_only_for_all_three_providers(self):
         device = "GPU-12345678-aaaa-4444-aaaa-123456789abc"
-        self.binary.write_text(SCRIPT.replace("if os.environ['AGENTRUN_ROLE']=='reviewer':",
+        # Exercise the real prompt assembly in both the writer and automatic review.
+        # A recent summary is useful even without a reachable reservation service.
+        data = dict(version=1, job="9999999999", ticket="a" * 48, self="3", pressure="normal",
+                    steps={"3": {"agent": "claude"}, "12": {"agent": "codex", "processes": 1,
+                                                           "command": "secret-peer-command"}})
+        check = "assert 'S12 codex' in prompt and '1 procwatch' in prompt and 'secret-peer-command' not in prompt\n"
+        reader = READER_SCRIPT.replace("mode='read'", check + "mode='read'")
+        script = SCRIPT.replace(repr(READER_SCRIPT), repr(reader))
+        self.binary.write_text(script.replace("if os.environ['AGENTRUN_ROLE']=='reviewer':",
             "if os.environ['AGENTRUN_ROLE']=='reviewer':\n"
             "    assert os.environ.get('CUDA_VISIBLE_DEVICES') == ''\n"
             "    assert os.environ.get('NVIDIA_VISIBLE_DEVICES') == 'void'").replace(
-                "if mode in ('bad-report',", f"assert os.environ['CUDA_VISIBLE_DEVICES'] == {device!r}\n"
+                "if mode in ('bad-report',", check + f"assert os.environ['CUDA_VISIBLE_DEVICES'] == {device!r}\n"
                 f"assert os.environ['NVIDIA_VISIBLE_DEVICES'] == {device!r}\n"
                 "assert 'cuda:0' in prompt and 'PROCWATCH_DIR' not in os.environ\nif mode in ('bad-report',"))
-        with patch.dict(os.environ, AGENTRUN_GPU_COUNT="2", CUDA_VISIBLE_DEVICES="1,0", NVIDIA_VISIBLE_DEVICES="all"), \
+        with patch.dict(os.environ, AGENTRUN_SHARED_JOB="1", SLURM_JOB_ID=data["job"], SLURM_STEP_ID=data["self"],
+                        AGENTRUN_GPU_COUNT="2", CUDA_VISIBLE_DEVICES="1,0", NVIDIA_VISIBLE_DEVICES="all"), \
                 patch.object(task_gpu, "candidates", return_value=[device]) as choose:
             for agent, model in MODELS.items():
+                inbox.write_json(self.runs / "live/.agentrun-resources.json", dict(data, at=time.time()))
                 self.policy["profiles"]["primary"] = dict(agent=agent, model=model)
                 self.update()
                 (self.workspace / "README.md").write_text("hello\n")

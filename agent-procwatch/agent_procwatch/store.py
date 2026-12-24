@@ -137,6 +137,8 @@ def describe(record: dict, state: str | None = None) -> str:
         what = f"別のマシン（{record.get('host')}）で開始"
     else:
         what = "行方不明（終了の記録がないまま、プロセスが見つかりません）"
+    if record.get("ram_limit_exceeded"):
+        what += "（--ram-limit 超過）"
     return f"{record['name']}: {what}、経過 {elapsed}、ログ {record.get('log')}"
 
 

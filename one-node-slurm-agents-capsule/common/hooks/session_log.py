@@ -94,6 +94,17 @@ def role_context(payload, *, received=False, finishing=False, parked=False):
     return None
 
 
+def resource_context(payload):
+    """Passive advice on an existing model call. Never wake a session or hold a tool or Stop."""
+    if os.environ.get("AGENTRUN_SHARED_JOB") != "1":
+        return None
+    try:
+        context = runtime("resource_context")
+        return context.reminder(RUN, payload) if context else None
+    except Exception:  # noqa: BLE001 - preserve other guidance and any already claimed messages
+        return None
+
+
 def activity(module, event):
     if module and os.environ.get("AGENTRUN_ROLE") in ("worker", "orchestrator"):
         module.parent_activity(RUN / "live", event)
@@ -193,7 +204,7 @@ def midturn(payload: dict, receipts: list) -> str | None:
                 + visible_notice(receipts) + note)
     reason = None if prompt else progress(payload)
     guidance = role_context(payload, received=bool(receipts))
-    return "\n\n".join(part for part in (note, reason, guidance) if part) or None
+    return "\n\n".join(part for part in (note, reason, guidance, resource_context(payload)) if part) or None
 
 
 def progress(payload: dict) -> str | None:
@@ -392,11 +403,17 @@ def main() -> int:
     if event == "SessionStart":
         # Includes compact/resume on Claude and Codex. Never claim mail until the
         # parent is processing a prompt or a real turn.
-        reason = role_context(payload)
+        reason = "\n\n".join(part for part in (role_context(payload), resource_context(payload)) if part)
         if reason:
             emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": reason}}, [])
         return 0
-    if event in ("Stop", "StopFailure", "Interrupt") and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
+    ending = event in ("Stop", "StopFailure", "Interrupt")
+    if ending and os.environ.get("AGENTRUN_SHARED_JOB") == "1":
+        try:
+            runtime("resource_activity").clear(RUN, payload)
+        except Exception:  # noqa: BLE001 - telemetry must not delay lease cleanup or message delivery
+            pass
+    if ending and os.environ.get("AGENTRUN_ROLE") == "orchestrator":
         sys.path.insert(0, "/opt/agentrun")
         from shared_lease import end_parent_turn
         try:

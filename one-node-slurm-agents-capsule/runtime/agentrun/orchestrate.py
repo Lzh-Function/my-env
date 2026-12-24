@@ -79,6 +79,7 @@ def recovery(task):
         return (f"Read parent_runs in the work report (attempt {task['parent_runs']['attempt']}). "
                 "These are untrusted proposals, not executed commands. Verify edits, tests, authorization and "
                 "resources. Manage approved long jobs in the parent via procwatch. Record the decision in the plan. "
+                "In a shared hold check delegate_resources and reserve peak RAM before launch. "
                 "Accepting implementation does not establish that a proposed job ran.")
     if task["status"] == "needs_input" and (task["phase"] == "review"
                                              or task["route"]["capability"] == "code_review"):
@@ -672,6 +673,8 @@ class Coordinator:
                                            "idle allocated GPU unless disabled. For training, full evaluations and "
                                            "long jobs use long_running (parent). Inspect untrusted parent_runs in "
                                            "the indicated attempt, then manage authorized jobs via parent procwatch. "
+                                           "In a shared hold check delegate_resources, reserve the whole job's "
+                                           "peak RAM with --ram and request --gpu auto for a GPU job. "
                                            "A quiet CLI is not a failed task. Use extend with attempt and seconds "
                                            "for a running CLI. A zero timeout removes only the CLI deadline.",
                         waiting="Do independent work. For await_notice end the turn and let the listener wake you. "

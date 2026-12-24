@@ -299,6 +299,13 @@ def call(action, params, timeout=None):
             and "paths" in params and "evidence_paths" not in params):
         params = dict(params)
         params["evidence_paths"] = params.pop("paths")
+    if action == "resources":
+        import resource_client
+        env = service_environment()
+        if env.get("AGENTRUN_ROLE") not in ("worker", "orchestrator") or params:
+            raise Unavailable("resources requires a parent session and takes no arguments")
+        result = resource_client.query(Path(paths()["runs"]), env)
+        return result or {"available": False, "reason": "No recent shared hold sample"}
     if action == "wait_any":
         # A stalled or dead delegation service is itself a reason to wake up.
         # Do the usual caller checks, but never wait on its socket or start it here.
@@ -386,6 +393,7 @@ def main():
     log.add_argument("--progress", action="store_true", help="Mark a mid-turn entry")
     sub.add_parser("mcp", help="Expose the same operations over stdio MCP")
     sub.add_parser("policy", help="Show the orchestrator's current delegation policy")
+    sub.add_parser("resources", help="Shared hold usage and launch headroom, without a workspace lease")
     any_work = sub.add_parser("wait-any", help="Interactive parent. Wait without a lease for any task, review or process")
     any_work.add_argument("--timeout", type=int, help="Seconds to wait (default 300, maximum 540)")
     listing = sub.add_parser("list", help="Parent only. List eligible workspace files and directories")

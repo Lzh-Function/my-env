@@ -183,7 +183,7 @@ def main() -> int:
         payload = json.loads(raw)
         cmd, paths = _get_targets(payload)
     except json.JSONDecodeError:
-        cmd, paths = raw, []
+        cmd, paths, payload = raw, [], {}
 
     def block(reason: str) -> int:
         print(json.dumps({"decision": "block", "reason": reason}))
@@ -251,6 +251,12 @@ def main() -> int:
             parent_hook(payload, True)
         except Exception as error:
             return block("Shared workspace unavailable: " + str(error))
+    if os.environ.get("AGENTRUN_SHARED_JOB") == "1" and cmd:
+        try:
+            from session_log import runtime
+            runtime("resource_activity").mark(Path(os.environ.get("AGENTRUN_DIR", "/runs")), payload, True)
+        except Exception:
+            pass  # telemetry is optional and the lease may already be held
     return 0
 
 

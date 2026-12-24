@@ -254,6 +254,8 @@ def parent_hook(payload, before, run=None):
     # Only plain control invocations, never pipelines, redirects, expansions or multiple commands.
     # Let the first policy query prove the shell hook pair too. Subsequent
     # control calls must stay available while delegated work holds the workspace.
+    if name == "Bash" and command in ("agent-resources", "agent-resources --json", "agent-delegate resources"):
+        return
     if name == "Bash" and CONTROL.fullmatch(command) and (command != "agent-delegate policy" or hooks_ready(run)):
         return
     if name == "Bash" and args.get("run_in_background"):

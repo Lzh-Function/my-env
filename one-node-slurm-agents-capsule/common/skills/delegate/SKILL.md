@@ -24,7 +24,7 @@ Read the user-maintained [routing policy](routing.md) afresh before each delegat
 - Before a start, `reply` or `retry` and while a turn runs, the runtime checks the free disk space under `/runs` (and `/workspace` for `in_place`). Below 2048 MiB (the session's `AGENTRUN_DELEGATE_MIN_FREE_MB`; 0 turns it off) the request is refused (kind `disk_low`) and a running turn is stopped as `interrupted` with `error.kind` `disk_low`, keeping its patch.
 - Same-agent delegation (for example Claude Code to Claude Code) is allowed.
 - The delegate's first prompt carries the repository's own rules: the root `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` as the snapshot holds them (one copy when they have the same content, each cut at 32 KiB, a symbolic link followed only inside the repository, private paths never), below the delegation rules, which take precedence; it is told to ignore what they say about session logs, inboxes, `/runs`, committing and starting other agents. Your own user-level rules and agentrun's common rules are never passed, so put anything else the delegate must follow into the task. The result's `project_rules` lists the files passed.
-- `gpu=false` (CLI `--no-gpu`) hides the GPUs from the delegate (`CUDA_VISIBLE_DEVICES` empty); by default it sees this session's GPUs, so do not run GPU jobs yourself while it uses them.
+- `gpu=false` (CLI `--no-gpu`) hides the GPUs from the delegate (`CUDA_VISIBLE_DEVICES` empty). By default a legacy delegate sees this session's GPUs. In a shared hold prefer CPU-only checks in the delegate. Run heavy jobs in the parent after checking `delegate_resources` and reserving peak RAM and any needed GPU via procwatch. Legacy delegates cannot make reservations.
 
 ## Working in /workspace itself (`in_place`)
 

@@ -35,6 +35,13 @@ def parent_tool(function):
 
 
 @parent_tool
+def delegate_resources() -> dict:
+    """Parent only. Read shared hold CPU (cores), RAM and GPU usage (bytes) and memory_headroom
+    before launching heavy work. No workspace lease. Use procwatch --ram for a peak reservation."""
+    return client.call("resources", {})
+
+
+@parent_tool
 def delegate_policy() -> dict:
     """Interactive orchestrator only. Read routing and limits. If hooks_ready is false follow hook_setup first."""
     return client.call("policy", {})

@@ -109,6 +109,7 @@ bash runtime/agentrun/setup-nvim.sh
 | バッチ実行 | 指示を渡して任せ、報告書などの成果物を残させる | [バッチで実行する](docs/manual/sessions.md#バッチで実行する) |
 | tmux のタブ | 対話セッションを tmux のタブに並べる。`--name` でタブに名前を付けられる | [tmux の窓で起動する](docs/manual/sessions.md#tmux) |
 | 確保ジョブ | ノードを押さえ、その中で複数のセッションを独立に動かす | [確保ジョブ](docs/manual/sessions.md#hold) |
+| 資源の共有 | `agentrun hold resources` で使用量を確認し、重い処理の RAM と GPU を procwatch で予約する | [メモリと GPU の取り合いを防ぐ](docs/manual/sessions.md#shared-resources) |
 | 再開 | 前の会話の続きから、同じ設定で起動し直す | [セッションを再開する](docs/manual/sessions.md#セッションを再開する) |
 | 全部止める・全部再開する | 動いているセッションを記録して全部止め、あとで全部再開する。クラスタの停止の前後に | [全部止める・全部再開する](docs/manual/sessions.md#stop-all) |
 | ウィザード | 質問に答えながら起動・操作する | [ウィザードで操作する](docs/manual/wizard.md) |

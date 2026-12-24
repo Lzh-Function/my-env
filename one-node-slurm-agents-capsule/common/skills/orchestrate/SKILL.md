@@ -78,6 +78,11 @@ data sharing, billing, secrets and external actions. Never delegate to bypass th
   A suggestion grants no permission. Record the decision and process name in
   delegate_plan. For an authorized long job use the parent's
   `procwatch start NAME -- COMMAND` and verify its exit and outputs on notification.
+  In a shared hold check `delegate_resources` or standalone `agent-resources` first.
+  Include estimated peak RAM for the process tree and one GPU if needed, for example
+  `procwatch start NAME --ram 32G --gpu auto -- COMMAND`. Reduce concurrency when
+  headroom is low. Continue independent light work. Never bypass a refused reservation
+  or terminate a sibling's work.
   If procwatch is unavailable, report that limitation. Never silently submit another
   Slurm job or claim an experiment passed just because implementation was accepted.
 * A long reasoning session may continue while work is progressing. On an idle

@@ -112,6 +112,17 @@ def _inspect(run, name, *, status_only=False, **page):
         "name": name, "status": _status(record), "exit_code": record.get("exit_code"),
         "signal": record.get("signal"), "default_log": default, "parent_only": True,
     }
+    # A signal alone cannot distinguish a user stop from a RAM limit. Keep
+    # these bounded fields available even with a custom log or tail=0.
+    for key in ("ram_bytes", "ram_limit_bytes", "ram_observed_bytes"):
+        value = record.get(key)
+        if type(value) is int and 0 < value < 2**63:
+            result[key] = value
+    if record.get("ram_limit_exceeded") is True:
+        result["ram_limit_exceeded"] = True
+    gpu = record.get("gpu")
+    if isinstance(gpu, str) and re.fullmatch(r"auto|0|[1-9][0-9]{0,3}", gpu):
+        result["gpu"] = gpu
     if status_only:
         inspected(run, record, result["status"])
         return result

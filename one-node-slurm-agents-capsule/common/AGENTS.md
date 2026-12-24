@@ -43,6 +43,11 @@ These rules apply to Claude Code, Codex and Antigravity launched through `agentr
 - `/scratch` and `/cache` are run-local directories that remain on disk until removed. They are newly allocated on resume and provide no automatic cross-run reuse.
 - After the processes using temporary files have finished, remove the disposable files you created for the task. Preserve reusable project environments, caches and files used by running processes.
 
+## Shared hold resources
+
+- In a shared hold, check `agent-resources` or `delegate_resources` before memory-intensive work. The launch headroom accounts for system margin and other reservations. Reduce parallelism or defer large starts if RAM is low. Continue light work and cleanup. Never stop another session's job or poll for idle capacity.
+- In a monitored hold with procwatch, reserve the realistic additional peak including child processes, e.g. `procwatch start train --ram 32G --gpu auto -- python train.py`. Omit `--gpu` for CPU work. Only use `--ram-limit` on explicit user request to stop this job if it exceeds budget. A refused launch is not queued. Adjust the workload or report the shortfall. Keep the reservation on retry.
+
 ## Delegation Policy
 
 - In normal worker sessions, read `/home/sandbox/ai-agent-config/common/skills/delegate/routing.md` afresh before planning each new user task and before choosing a delegate's agent or model. If it cannot be read, report the problem and do not infer permission for automatic delegation.

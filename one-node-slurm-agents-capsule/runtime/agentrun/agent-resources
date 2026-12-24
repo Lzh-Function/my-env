@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Show this capsule's shared hold status without acquiring a workspace lease."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True
+import resource_client
+import resource_policy
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="machine-readable output (memory in bytes)")
+    args = parser.parse_args()
+    data = resource_client.query()
+    if data is None:
+        print("No recent shared hold sample. New sessions can take a few seconds to appear.", file=sys.stderr)
+        return 1
+    print(json.dumps(data) if args.json else resource_policy.render(data))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

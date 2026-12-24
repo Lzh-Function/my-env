@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 
 import parent_discovery
+import resource_client
+import resource_context
 import review_materials
 import safe_files
 import scoped_edits
@@ -284,6 +286,8 @@ def run_turn(service, route, spec, stop, record):
                            "or a focused unit test. Bound uncertain checks with timeout 300s. "
                            "Do not override GPU visibility or use procwatch. ")
                 if gpu == "available":
+                    leases.enter_context(contextlib.closing(resource_client.track_device(
+                        peer.env["CUDA_VISIBLE_DEVICES"], service.runs)))
                     prompt += "One allocated GPU is visible as cuda:0 for a short smoke test.\n"
                 else:
                     prompt += (f"GPU unavailable ({gpu}). Continue on CPU. If GPU validation is needed, "
@@ -298,6 +302,9 @@ def run_turn(service, route, spec, stop, record):
             if writer:
                 schema = object_schema({**schema["properties"], "parent_runs": PARENT_RUNS})
                 prompt += "\nProject rules:\n" + rules
+            hint = resource_context.for_child(service.runs)
+            if hint:
+                prompt += "\n" + hint
             prompt += "\nAssignment:\n" + spec["task"] + "\nAcceptance:\n" + spec["acceptance"]
             # Large selections already have a line-addressable manifest. Do not
             # duplicate a potentially huge path list in the CLI argument vector.

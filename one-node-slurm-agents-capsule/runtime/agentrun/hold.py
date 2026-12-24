@@ -475,6 +475,13 @@ def dispatch(folder, signed=False):
     if signed and key is None:
         print(f"{now_text()} 投入の署名を確かめる鍵が届いていません（{KEY_ENV}）。一括実行の投入は始めません。"
               "対話セッションは使えます", flush=True)
+    hub = None
+    if signed and key:
+        try:
+            import resource_hub
+            hub = resource_hub.start(folder, key)
+        except Exception as error:  # resource telemetry must never bring down a job
+            print("Cannot start resource monitoring:", type(error).__name__, flush=True)
     while not stopping:
         try:
             try:
@@ -510,6 +517,8 @@ def dispatch(folder, signed=False):
         except Exception as error:  # noqa: BLE001 - see the docstring
             print(f"{now_text()} ディスパッチャで想定外のエラーがありました（続けます）: {error!r}", flush=True)
         time.sleep(2)
+    if hub:
+        hub.stop()
     for process, _ in children:
         try:
             process.terminate()
@@ -655,6 +664,25 @@ def print_members(members, record):
             print("  - " + session_line(run, record))
         except (ValueError, OSError, KeyError):
             print("  - " + label(run.name))
+
+
+def show_resources(job, as_json):
+    """Read the last shared snapshot. Login nodes never connect to the compute socket."""
+    import resource_policy as policy
+
+    running = [row for row in holders("RUNNING") if not job or row["job"] == job]
+    if not running:
+        raise ValueError("実行中の確保ジョブがありません")
+    if len(running) > 1:
+        raise ValueError("確保ジョブが複数あります。agentrun hold resources JOBID で指定してください")
+    row, data = running[0], None
+    try:
+        data = policy.public(policy.load(Path(row["workdir"]), "resources.json"), row["job"])
+    except (OSError, ValueError, RecursionError, OverflowError):
+        pass
+    if not data:
+        raise ValueError("最新の計測値がありません。確保直後は数秒待ってください。更新前の確保ジョブは対象外です")
+    print(json.dumps(data) if as_json else policy.render(data))
 
 
 def status():
@@ -1166,6 +1194,9 @@ def main():
     p.add_argument("--time", default="")
     p.add_argument("--no-wait", action="store_true")
     sub.add_parser("status")
+    p = sub.add_parser("resources")
+    p.add_argument("job", nargs="?", default="")
+    p.add_argument("--json", action="store_true")
     sub.add_parser("list")
     p = sub.add_parser("stop")
     p.add_argument("job", nargs="?", default="")
@@ -1202,6 +1233,8 @@ def main():
         return 0 if start(args.partition, args.time, wait=not args.no_wait) else 1
     elif args.action == "status":
         status()
+    elif args.action == "resources":
+        show_resources(args.job, args.json)
     elif args.action == "list":
         for record in holders():
             print(f"{record['job']}\t{record['state']}\t{describe(record)}")

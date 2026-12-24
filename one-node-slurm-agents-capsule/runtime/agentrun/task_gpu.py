@@ -44,11 +44,15 @@ def query(*args, timeout=5):
                           timeout=timeout, text=True, check=True).stdout.splitlines()
 
 
-def candidates(count):
+def candidates(count, ordinal=None):
     visible = query(sys.executable, "-I", str(Path(__file__).resolve()))
     if (not visible or len(visible) > count or len(visible) != len(set(visible))
             or not all(UUID.fullmatch(key) for key in visible)):
         raise ValueError("Cannot verify allocation")
+    if ordinal is not None:
+        if not 0 <= ordinal < len(visible):
+            raise ValueError("GPU ordinal is outside this step")
+        visible = [visible[ordinal]]
     # NVML indices may differ from CUDA ordinals. Query one CUDA UUID at a time,
     # with one overall deadline, without listing any device outside the step.
     deadline = time.monotonic() + 5
@@ -74,39 +78,52 @@ def candidates(count):
     return sorted(free, key=free.get, reverse=True)
 
 
+def device_count():
+    size = os.environ.get("AGENTRUN_GPU_COUNT", os.environ.get("SLURM_GPUS", ""))
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    if (not re.fullmatch(r"[1-9][0-9]{0,3}", size) or mask in ("", "-1")
+            or os.environ.get("NVIDIA_VISIBLE_DEVICES") in ("", "void", "none")):
+        return 0
+    return min(int(size), len(mask.split(",")))
+
+
+def lock_device(key):
+    """Shared by direct writers and procwatch. The last close releases even on a crash."""
+    if not UUID.fullmatch(key):
+        raise ValueError("Invalid device ID")
+    reservation = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        reservation.bind(f"\0agentrun-gpu-{os.getuid()}-{key}")
+        return reservation
+    except BaseException:
+        reservation.close()
+        raise
+
+
 @contextlib.contextmanager
 def assign(env, enabled):
     """CPU fallback for unavailable, busy or unverifiable devices. Release on every exit path."""
     if not enabled:
         yield "disabled"
         return
-    size = os.environ.get("AGENTRUN_GPU_COUNT", os.environ.get("SLURM_GPUS", ""))
-    mask = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    if (not re.fullmatch(r"[1-9][0-9]{0,3}", size) or mask in ("", "-1")
-            or os.environ.get("NVIDIA_VISIBLE_DEVICES") in ("", "void", "none")):
+    count = device_count()
+    if not count:
         yield "not_allocated"
         return
     try:
-        devices = candidates(min(int(size), len(mask.split(","))))
+        devices = candidates(count)
     except (OSError, ValueError, subprocess.SubprocessError):
         yield "unverified"
         return
     for key in devices:
-        # A Linux abstract socket is a host-local reservation between cooperating
-        # capsules in the same network namespace. It disappears even on a crash.
         try:
-            reservation = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        except OSError:
+            reservation = lock_device(key)
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                continue
             yield "unverified"
             return
         with reservation:
-            try:
-                reservation.bind(f"\0agentrun-gpu-{os.getuid()}-{key}")
-            except OSError as error:
-                if error.errno == errno.EADDRINUSE:
-                    continue
-                yield "unverified"
-                return
             env.update(CUDA_VISIBLE_DEVICES=key, NVIDIA_VISIBLE_DEVICES=key)
             # Apptainer --nv mounts the CUDA driver here. Keep project search paths out.
             if "/.singularity.d/libs" in os.environ.get("LD_LIBRARY_PATH", "").split(":"):

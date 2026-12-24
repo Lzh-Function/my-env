@@ -238,9 +238,16 @@ class ProcwatchTest(unittest.TestCase):
         self.assertEqual(json.loads(self.cli("hook", "pretool", stdin=json.dumps(agy)))["decision"], "deny")
         agy["toolCall"]["args"]["CommandLine"] = "ls"
         self.assertEqual(json.loads(self.cli("hook", "pretool", stdin=json.dumps(agy))), {"decision": "allow"})
+        for command in ("procwatch start train --ram 8G --gpu auto -- python train.py",
+                        "procwatch run --ram-limit=4G --gpu 0 -- bash -c 'make && make test'"):
+            self.assertEqual(claude(command).returncode, 0)
+            self.assertEqual(claude(["bash", "-lc", command]).returncode, 0)  # Codex argv
+            agy["toolCall"]["args"]["CommandLine"] = command
+            self.assertEqual(json.loads(self.cli("hook", "pretool", stdin=json.dumps(agy))), {"decision": "allow"})
 
     def test_prompt_and_hook_settings_are_printed(self):
         self.assertIn("procwatch start NAME -- COMMAND", self.cli("prompt"))
+        self.assertIn("--ram-limit", self.cli("prompt"))
         shown = self.cli("hooks", "show", "claude")
         self.assertIn("hook stop --on-stop block", shown)
         self.assertIn("hook pretool", shown)

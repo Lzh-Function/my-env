@@ -1860,6 +1860,10 @@ class Delegations:
             canary = CANARY_PREFIX + secrets.token_hex(16)
             canary_mark = peer.runtime / "canary" / canary
             prompt = self.prompt(state, kind, message, canary, retry, procwatch="PROCWATCH_DIR" in peer.env)
+            import resource_context
+            hint = resource_context.for_child(self.runs)
+            if hint:
+                prompt += "\n" + hint + "\n"
             with self.lock:
                 if cancelled.is_set():
                     raise InterruptedError("Delegation cancelled")

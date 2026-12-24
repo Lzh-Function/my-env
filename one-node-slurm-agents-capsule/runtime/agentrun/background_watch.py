@@ -8,6 +8,7 @@ import time
 import inbox
 import parent_process
 import parent_wait
+import resource_activity
 import safe_files
 import task_notice
 
@@ -120,6 +121,7 @@ class Watch:
 
     def check(self):
         active, ready = parent_wait.snapshot(self.live, self.settled, note_seen=True)
+        resource_activity.publish(self.live, active)
         retrying = False
         known = None
         keep = set()
@@ -180,6 +182,16 @@ class Watch:
             self.retire(key)
         self.report(len(active), len(ready), retrying)
 
+    def observe(self):
+        """A shared batch job has no interactive listener. Only sample its own activity."""
+        while not self.stopping.is_set():
+            try:
+                active, _ = parent_wait.snapshot(self.live, self.settled)
+                resource_activity.publish(self.live, active)
+            except Exception:
+                pass
+            self.stopping.wait(INTERVAL)
+
     def run(self):
         with inbox.listener(self.live, inbox.WATCH_LOCK) as registered:
             if not registered and inbox.listening(self.live, inbox.WATCH_LOCK):
@@ -193,8 +205,9 @@ class Watch:
 
 
 def start(run):
-    if (run / "overseer.json").exists() or not inbox.interactive(run):
+    passive = (run / "overseer.json").exists() or not inbox.interactive(run)
+    if passive and os.environ.get("AGENTRUN_SHARED_JOB") != "1":
         return None
     watch = Watch(run / "live")
-    threading.Thread(target=watch.run, name="agentrun-notifications", daemon=True).start()
+    threading.Thread(target=watch.observe if passive else watch.run, name="agentrun-notifications", daemon=True).start()
     return watch

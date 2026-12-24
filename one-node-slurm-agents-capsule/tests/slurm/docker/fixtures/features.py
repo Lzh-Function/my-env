@@ -238,8 +238,70 @@ def check_orchestrator(agent, hooks):
     assert call("task-status", "--plan-id", "edits")["completed"]
 
 
+def check_shared_resources(agent, hooks, peers):
+    """Use the actual procwatch extension and the hold job outside this PID namespace."""
+    assert os.environ["AGENTRUN_SHARED_JOB"] == "1"
+    assert os.environ["AGENTRUN_RESOURCE_HOLD"] == "1"
+    step = os.environ["SLURM_STEP_ID"]
+    job = os.environ["SLURM_JOB_ID"]
+    deadline = time.monotonic() + 30
+    while not Path("/runs/live/.agentrun-resources.json").is_file():
+        assert time.monotonic() < deadline, "no hold sample"
+        time.sleep(.2)
+
+    def status(*args):
+        raw = execute(args).stdout
+        assert not any(t in raw for t in ("ticket", "GPU-", "/workspace", "other-private", "anon_by_step"))
+        data = json.loads(raw)
+        assert data["self"] == step and data["job"] == job, data
+        assert data["steps"][step]["agent"] == agent, data
+        assert data["memory_headroom"] is not None, data
+        return data
+
+    view = status("agent-resources", "--json")
+    assert len(view["steps"]) >= peers + 1
+    assert sum(row["memory_reserved"] > 0 for row in view["steps"].values()) >= peers
+    event = "PreInvocation" if agent == "antigravity" else "SessionStart"
+    args = [str(hooks / "worker_hook.py")]
+    payload = {"hook_event_name": event}
+    if agent == "antigravity":
+        args.extend(["--antigravity", event])
+        payload = {"hookEventName": event, "invocationNum": 1, "initialNumSteps": 1}
+    hint = execute([*args, str(hooks / "session_log.py")], input=json.dumps(payload)).stdout
+    assert "Shared job snapshot" in hint and "other-private" not in hint, hint
+    if peers:
+        assert "Other steps" in hint and "procwatch" in hint, hint
+    denied = execute(["procwatch", "start", "too-big", "--ram", "1024T", "--", "touch", "do-not-create"],
+                     expected=2)
+    assert "No command started" in denied.stderr and not Path("do-not-create").exists(), denied
+    assert not (Path(os.environ["PROCWATCH_DIR"]) / "too-big.json").exists()
+    execute(["procwatch", "run", "--ram-limit", "32M", "--", "true"])
+    if peers == 2:
+        # Exercise an explicit stop in an isolated group, alongside two other
+        # live sessions whose reservations and processes must remain intact.
+        execute(["procwatch", "run", "--name", "bounded", "--ram-limit", "16M", "--", "python3", "-c",
+                 "import time; owned = bytearray(24*1024*1024); time.sleep(15)"], expected=143)
+        outcome = json.loads((Path(os.environ["PROCWATCH_DIR"]) / "bounded.json").read_text())
+        assert outcome["ram_limit_exceeded"] and outcome["ram_observed_bytes"] > 16 * 2**20
+    execute(["procwatch", "start", "other-private", "--ram", "64M", "--", "python3", "-c",
+             "import time; owned = bytearray(16*1024*1024); time.sleep(180)"])
+    view = status("agent-delegate", "resources")
+    assert view["steps"][step]["memory_reserved"] == 64 * 2**20, view
+    assert view["steps"][step]["processes"] >= 1, view
+    print("RESERVATION_OK:" + agent, flush=True)
+    deadline = time.monotonic() + 140
+    while not Path("/workspace/end-sample").exists():
+        assert time.monotonic() < deadline, "cluster did not finish resource checks"
+        time.sleep(.2)
+    execute(["procwatch", "stop", "other-private"])
+    view = status("agent-resources", "--json")
+    assert view["steps"][step]["memory_reserved"] == 0, view
+
+
 def check_features(agent, options):
     hooks = Path("/home/sandbox/ai-agent-config/common/hooks")
+    if "resource_peers" in options:
+        check_shared_resources(agent, hooks, options["resource_peers"])
     skills = Path("/home/sandbox/ai-agent-config/common/skills")
     assert (skills / "cross-review/SKILL.md").is_file()
     assert (skills / "research-latex/SKILL.md").is_file()

@@ -64,6 +64,19 @@ class ProcessLogs(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "default procwatch"):
                     read_artifact(self.run, self.path)
 
+    def test_parent_sees_the_limit_and_reason_even_without_a_log(self):
+        self.log.unlink()
+        for gpu in ("auto", "0", "12"):
+            fields = dict(ram_bytes=2**31, ram_limit_bytes=2**31, ram_observed_bytes=2**31 + 1024,
+                          ram_limit_exceeded=True, gpu=gpu)
+            self.save(log="/workspace/withheld.log", signal=15, **fields)
+            status = process(self.run, "cell64", tail=0)
+            self.assertEqual({k: status[k] for k in fields}, fields)
+            self.assertNotIn("withheld", json.dumps(status))
+        self.save(exit_code=125, ram_bytes=True, ram_limit_bytes=2**63, ram_observed_bytes=-1,
+                  ram_limit_exceeded="withheld", gpu="0\nwithheld")
+        self.assertFalse(fields.keys() & process(self.run, "cell64", tail=0).keys())
+
     def test_requires_valid_matching_local_record_and_exact_default_path(self):
         for name in ("", "/tmp/cell64", "a" * 65, ".", "_job", "api-key", "session_log", "secret",
                      "cell64/../../config", "cell64\n", "*.log", "ab:log", None):
