@@ -31,6 +31,7 @@ import time
 import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 
 import plan_store
@@ -154,9 +155,7 @@ def put(live: Path, kind: str, text: str, **extra) -> dict:
     original = message.get("notice_of")
     if (kind in BACKGROUND and message.get("result_reminder") is True
             and isinstance(original, str) and IDENT.fullmatch(original)):
-        with receipt_lock(live, timeout=.04) as locked:
-            if locked:
-                _record(live, {ident: {"notice_of": original}})
+        _record_receipts(live, {ident: {"notice_of": original}}, timeout=.04)
     return message
 
 
@@ -249,6 +248,14 @@ def set_aside(path: Path, box: Path) -> None:
         pass
 
 
+def verification_hint(message):
+    if message.get("capability") == "literature":
+        return "Verify cited sources and claims before confirming. No workspace lease needed."
+    if message.get("data_only") is True:
+        return "Check mounted observations and sample limits before confirming. No workspace lease needed."
+    return "Verify files before confirming. On workspace_busy defer until the writer finishes."
+
+
 def take(live: Path, via: str, *, background_only=False) -> list[dict]:
     """Claim in arrival order. Surface urgent current-plan tasks first within the task slots."""
     box = folder(live)
@@ -285,7 +292,7 @@ def take(live: Path, via: str, *, background_only=False) -> list[dict]:
                 # Preserve the first public receipt even if an explicit wait won
                 # the race. Its original retrieval instruction is now obsolete.
                 state = ("Already confirmed. No action needed." if "resolved" in fields else
-                         "Report already retrieved. Verify files before confirming. Defer while workspace_busy.")
+                         "Report already retrieved. " + verification_hint(message))
                 message.update(informational=True, text=f"Task {message['delegation']} verified (plan {plan}). {state}")
         message.update(delivered_at=time.time(), via=via, arrived_at=arrived)  # overwrites any key it had
         message.pop("wake_requested_at", None)
@@ -372,6 +379,10 @@ def receipt(message: dict) -> str:
                 status += f"（第{number}回）"
             if group := review_group(message):
                 status += f"（{group[0]}/{group[1]}組目）"
+        elif message.get("capability") == "literature":
+            label = "委任文献調査"
+        elif message.get("data_only") is True:
+            label = "委任データ調査"
         elif message.get("capability") == "investigation":
             label = "委任調査"
         details = task_details(message)
@@ -565,13 +576,17 @@ WAKE_GRACE = 30
 RECEIPTS = ".claude_receipts.json"
 PROGRESS = ".notification_progress.json"
 PROGRESS_LIMIT = 128
+DEFERRED = ".receipt-pending"
 
 
-def notification_progress(live: Path) -> dict:
-    """Bounded handoff history, indexed by inbox ID. Keep no message bodies or tool inputs."""
+def _progress_file(live, path, *, deferred=False):
+    """The live directory is writable. Keep only known events and exact inbox IDs."""
     try:
-        raw = safe_files.read(live / PROGRESS, live, 65536)
-        marks = json.loads(raw) if len(raw) <= 65536 else {}
+        # The main ledger may be atomically replaced while a reader holds
+        # its old descriptor. Deferred batches are immutable and smaller.
+        limit = 16384 if deferred else 65536
+        raw = safe_files.read(path, live, limit, single_link=deferred)
+        marks = json.loads(raw) if len(raw) <= limit else {}
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(marks, dict):
@@ -588,18 +603,38 @@ def notification_progress(live: Path) -> dict:
     return result
 
 
-def _record(live: Path, updates: dict) -> None:
-    """Called under receipt_lock. Never infer acceptance from delivery or a visible receipt."""
-    if not updates:
-        return
-    marks = notification_progress(live)
-    if all(values.keys() <= marks.get(ident, {}).keys() for ident, values in updates.items()):
-        return  # status/result may be fetched many times; keep the first observation
-    for ident, values in updates.items():
-        fields = marks.pop(ident, {})
-        for field, value in values.items():
-            fields.setdefault(field, value)
-        marks[ident] = fields
+def _deferred(live):
+    """Read pending records first. A concurrent merge writes the ledger before removing them."""
+    if not os.path.lexists(live / DEFERRED):
+        return {}
+    try:
+        fd = safe_files.open_dir(live, (DEFERRED,))
+        try:
+            with os.scandir(fd) as entries:
+                names = [e.name for e in islice(entries, PROGRESS_LIMIT)
+                         if re.fullmatch(r"[0-9]{20}-[0-9a-f]{16}", e.name)]
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return {}
+    return {name: data for name in sorted(names)
+            if (data := _progress_file(live, live / DEFERRED / name, deferred=True))}
+
+
+def _merge_progress(live, batches):
+    marks = _progress_file(live, live / PROGRESS)
+    changed = False
+    for updates in batches:
+        for ident, values in updates.items():
+            if values.keys() <= marks.get(ident, {}).keys():
+                continue
+            changed = True
+            fields = marks.pop(ident, {})
+            for field, value in values.items():
+                fields.setdefault(field, value)
+            marks[ident] = fields
+    if not changed:
+        return marks, False
     # A result may be fetched using the first notice or its one reminder. Connect
     # these exact IDs, never just a process name or a review ID that can be reused.
     for fields in marks.values():
@@ -610,10 +645,63 @@ def _record(live: Path, updates: dict) -> None:
                     original.setdefault(field, fields[field])
                 elif field in original:
                     fields[field] = original[field]
+    return dict(list(marks.items())[-PROGRESS_LIMIT:]), True
+
+
+def notification_progress(live: Path) -> dict:
+    """A reader can see a decision even before the next hook has folded it into the ledger."""
+    return _merge_progress(live, _deferred(live).values())[0]
+
+
+def _record(live, updates):
+    """Under receipt_lock, consume only the writes included in this snapshot."""
+    queue = _deferred(live)
+    if not updates and not queue:
+        return True
+    batches = [*queue.values(), updates]
+    marks, changed = _merge_progress(live, batches)
     try:
-        write_json(live / PROGRESS, dict(list(marks.items())[-PROGRESS_LIMIT:]))
+        if changed:
+            write_json(live / PROGRESS, marks)
+        # Stop already stored its own visible lines. New handoffs and a
+        # competing Stop's matches still need to be added to the ID lists.
+        if (any("handoff" in fields for batch in batches for fields in batch.values())
+                or any("visible" in fields for batch in queue.values() for fields in batch.values())):
+            if not save_receipts(live, _receipt_groups(live, batches)):
+                return False
     except OSError:
-        pass  # diagnostic only; the service's task/result record is authoritative
+        return False
+    if queue:
+        try:
+            fd = safe_files.open_dir(live, (DEFERRED,))
+            try:
+                for name in queue:
+                    os.unlink(name, dir_fd=fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            pass  # An interrupted cleanup can safely merge the same IDs again.
+    return True
+
+
+def _record_receipts(live, updates, *, timeout=.25):
+    if not updates:
+        return
+    with receipt_lock(live, timeout=timeout) as locked:
+        if locked and _record(live, updates):
+            return
+    _defer_receipts(live, updates)
+
+
+def _defer_receipts(live, updates):
+    # A slow Stop hook must not drop a concurrent handoff or allow a queued
+    # reminder to demand a report that the parent has already retrieved.
+    try:
+        name = f"{time.time_ns():020d}-{secrets.token_hex(8)}"
+        batch = dict(list(updates.items())[-PROGRESS_LIMIT:])
+        safe_files.write(live / DEFERRED / name, json.dumps(batch), live)
+    except (OSError, ValueError):
+        pass
 
 
 def parent_activity(live: Path, event: str) -> None:
@@ -623,10 +711,7 @@ def parent_activity(live: Path, event: str) -> None:
     now = time.time()
     updates = {ident: {"activity": now} for ident, fields in notification_progress(live).items()
                if "activity" not in fields and 0 < fields.get("handoff", 0) <= now}
-    if updates:
-        with receipt_lock(live) as locked:
-            if locked:
-                _record(live, updates)
+    _record_receipts(live, updates)
 
 
 def acknowledged(live: Path, ids) -> bool:
@@ -654,9 +739,7 @@ def result_read(live: Path, message_id, *, resolved=False, retired=False, notice
     update = {event: time.time()}
     if isinstance(notice_of, str) and IDENT.fullmatch(notice_of) and notice_of != message_id:
         update["notice_of"] = notice_of
-    with receipt_lock(live, timeout=.04) as locked:
-        if locked:
-            _record(live, {message_id: update})
+    _record_receipts(live, {message_id: update}, timeout=.04)
 
 
 def retire_idle(live: Path, ident: str) -> None:
@@ -695,7 +778,7 @@ def process_read(live: Path, record: dict, status: str) -> None:
         result_read(live, mark.get("id"))
 
 
-def receipt_ids(live: Path) -> dict:
+def _receipt_groups(live, batches):
     """Only inbox IDs, never the response or the notification body. Expire unfinished reminders."""
     mark = read_mark(live, RECEIPTS)
     if not isinstance(mark, dict):
@@ -706,7 +789,24 @@ def receipt_ids(live: Path) -> dict:
         if not isinstance(ids, list) or (key != "seen" and not 0 <= time.time() - moment(mark.get("at")) < 3600):
             ids = []
         result[key] = [s for s in ids if isinstance(s, str) and IDENT.fullmatch(s)]
+    known = set().union(*result.values())
+    seen = set(result["seen"])
+    for updates in batches:
+        for ident, fields in updates.items():
+            if "visible" in fields and ident not in seen:
+                result["seen"].append(ident)
+                seen.add(ident)
+            if ident not in known and "handoff" in fields and 0 <= time.time() - fields["handoff"] < 3600:
+                result["pending"].append(ident)
+                known.add(ident)
+    for group in ("pending", "reminded"):
+        result[group] = [ident for ident in result[group] if ident not in seen][-PENDING_LIMIT:]
+    result["seen"] = result["seen"][-PENDING_LIMIT:]
     return result
+
+
+def receipt_ids(live: Path) -> dict:
+    return _receipt_groups(live, _deferred(live).values())
 
 
 def save_receipts(live: Path, groups: dict) -> bool:
@@ -755,25 +855,24 @@ def track_receipts(live: Path, messages: list[dict]) -> None:
         original = m.get("notice_of")
         if isinstance(original, str) and IDENT.fullmatch(original):
             updates[m["id"]]["notice_of"] = original
-    if updates:
-        with receipt_lock(live) as locked:
-            if locked:
-                groups = receipt_ids(live)
-                groups["pending"].extend(updates)
-                save_receipts(live, groups)
-                _record(live, updates)
+    _record_receipts(live, updates)
 
 
 def check_receipts(live: Path, last: str) -> list[str]:
     """Confirm exact matches at Stop. Ask for each missing line once, then only check the next reply."""
-    if not (live / RECEIPTS).exists():
+    if not (live / RECEIPTS).exists() and not os.path.lexists(live / DEFERRED):
         return []
     with receipt_lock(live) as locked:
-        return _check_receipts(live, last) if locked else []
+        return _check_receipts(live, last, locked)
 
 
-def _check_receipts(live, last):
-    groups = receipt_ids(live)
+def _check_receipts(live, last, locked):
+    # Process one snapshot. Handoffs arriving during this Stop belong to the next check.
+    if not locked and not last:
+        return []
+    if locked and os.path.lexists(live / DEFERRED):
+        _record(live, {})
+    groups = _receipt_groups(live, ()) if locked else receipt_ids(live)
     if not groups["pending"] and not groups["reminded"]:
         return []
     missing = []
@@ -788,19 +887,29 @@ def _check_receipts(live, last):
         if line and line in last:
             groups["seen"].append(ident)
             confirmed[ident] = {"visible": time.time()}
+        elif "visible" in progress.get(ident, {}):
+            continue
         elif (item.get("kind") == "delegate" and isinstance(item.get("delegation"), str)
               and plan_store.TASK.fullmatch(item["delegation"])
               and (item.get("informational") is True
-                   or any(k in progress.get(ident, {}) for k in ("read", "resolved", "retired", "visible")))):
+                   or any(k in progress.get(ident, {}) for k in ("read", "resolved", "retired")))):
             # The last reply may omit lines shown earlier. Never invent visibility
             # or infer a read of a later round from the task ID.
             continue
         elif line and ident in groups["pending"]:
             missing.append(ident)
             lines.append(line)
+    if not locked:
+        # Only a lock holder can request a missing line. Retain exact matches so
+        # a later Stop will not request a line already shown in this reply.
+        if confirmed:
+            _defer_receipts(live, confirmed)
+        return []
     groups.update(pending=[], reminded=missing)
-    _record(live, confirmed)
-    return lines if save_receipts(live, groups) else []  # do not block repeatedly on a failed write
+    saved = save_receipts(live, groups)
+    if confirmed:
+        _record(live, confirmed)
+    return lines if saved else []  # do not block repeatedly on a failed write
 
 
 def wake_lock(live: Path, create=False) -> int:

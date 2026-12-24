@@ -403,6 +403,72 @@ print(client['call']('wait_any', {})['next_action'])
         self.assertFalse(inbox.check_receipts(self.live, "\n".join(map(inbox.receipt, items))))
         self.assertCountEqual(inbox.receipt_ids(self.live)["seen"], [item["id"] for item in items])
 
+    def test_busy_hook_saves_concurrent_handoffs_until_stop_without_bodies_or_duplicate_reminders(self):
+        items = []
+        for i, via in enumerate(("terminal", "hook-prompt", "hook-midturn")):
+            inbox.put(self.live, "process", "private", process=f"job{i}", exit_code=i)
+            items.extend(inbox.take(self.live, via))
+        ids = [item["id"] for item in items]
+        with inbox.receipt_lock(self.live) as held, ThreadPoolExecutor(3) as pool:
+            self.assertTrue(held)
+            list(pool.map(lambda item: inbox.track_receipts(self.live, [item]), items))
+            self.assertCountEqual(inbox.receipt_ids(self.live)["pending"], ids)
+            self.assertEqual(set(inbox.notification_progress(self.live)), set(ids))
+            self.assertFalse((self.live / inbox.RECEIPTS).exists())
+            for path in (self.live / inbox.DEFERRED).iterdir():
+                self.assertNotIn("private", path.read_text())
+                self.assertNotIn("job", path.read_text())
+        self.assertCountEqual(inbox.check_receipts(self.live, ""), list(map(inbox.receipt, items)))
+        self.assertFalse(list((self.live / inbox.DEFERRED).iterdir()))
+        self.assertFalse(inbox.check_receipts(self.live, "\n".join(map(inbox.receipt, items))))
+        self.assertCountEqual(inbox.receipt_ids(self.live)["seen"], ids)
+        self.assertFalse(inbox.check_receipts(self.live, ""))
+        self.assertFalse(inbox.pending(self.live))
+
+    def test_busy_receipt_queue_does_not_follow_links(self):
+        outside = self.root / "other"
+        outside.mkdir()
+        (self.live / inbox.DEFERRED).symlink_to(outside, target_is_directory=True)
+        item = inbox.put(self.live, "process", "private")
+        with inbox.receipt_lock(self.live):
+            inbox.result_read(self.live, item["id"])
+        self.assertFalse(list(outside.iterdir()))
+        self.assertFalse(inbox.notification_progress(self.live))
+        self.assertEqual(inbox.take(self.live, "hook-stop")[0]["id"], item["id"])
+
+    def test_busy_stop_remembers_only_the_lines_already_shown(self):
+        shown = inbox.put(self.live, "process", "private", process="first", exit_code=0)
+        missing = inbox.put(self.live, "process", "private", process="second", exit_code=1)
+        inbox.track_receipts(self.live, inbox.take(self.live, "terminal"))
+        with inbox.receipt_lock(self.live):
+            self.assertFalse(inbox.check_receipts(self.live, "private reply\n" + inbox.receipt(shown)))
+            self.assertEqual(inbox.receipt_ids(self.live)["seen"], [shown["id"]])
+            for path in (self.live / inbox.DEFERRED).iterdir():
+                self.assertNotIn("private", path.read_text())
+        self.assertEqual(inbox.check_receipts(self.live, ""), [inbox.receipt(missing)])
+        self.assertFalse(inbox.check_receipts(self.live, ""))
+        self.assertNotIn("visible", inbox.notification_progress(self.live)[missing["id"]])
+        self.assertNotIn("read", inbox.notification_progress(self.live)[shown["id"]])
+
+    def test_handoff_during_receipt_merge_survives_cleanup(self):
+        for name in ("first", "second", "during"):
+            inbox.put(self.live, "process", "private", process=name, exit_code=0)
+        first, second, during = inbox.take(self.live, "terminal")
+        with inbox.receipt_lock(self.live):
+            inbox.track_receipts(self.live, [first])
+        write = inbox.write_json
+
+        def deliver_mid_write(path, value):
+            if path.name == inbox.PROGRESS:
+                inbox.track_receipts(self.live, [during])
+            write(path, value)
+
+        with patch.object(inbox, "write_json", side_effect=deliver_mid_write):
+            inbox.track_receipts(self.live, [second])
+        self.assertCountEqual(inbox.check_receipts(self.live, ""), list(map(inbox.receipt, (first, second, during))))
+        self.assertFalse(inbox.check_receipts(self.live, ""))
+        self.assertFalse(list((self.live / inbox.DEFERRED).iterdir()))
+
     def test_service_loss_review_and_delegation_failures_wake_the_parent(self):
         for ident, status in ((TASK, "running"), (DELEGATE, "failed"), (REVIEW, "waiting_reply")):
             parent_wait.publish(self.live, ident, status)

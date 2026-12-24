@@ -95,6 +95,7 @@ bash runtime/agentrun/setup-nvim.sh
 | 全部止める・あとで全部再開する | `agentrun stop-all`・`agentrun resume-all` |
 | 会話を探す・書き出す | `agentrun history list`・`agentrun history search 語`・`agentrun history export-md DIR` |
 | [監査中に図表を追加する](docs/manual/orchestration.md#監査に生成物を追加する) | 親がカプセル内で `agent-delegate task-control TASK_ID reply --message '図を確認' --evidence 'results/fig_*.png'`。画像は自動で分割監査 |
+| [公開文献や追加マウントを調べる](docs/manual/orchestration.md#公開文献と手元のデータを調べる) | 公開文献・PDF は `--capability literature`、手元のデータや並列編集の追加資料は `--reference PATH` |
 | [委任や監査の報告を読む](docs/manual/history.md#orchestrator-の履歴) | `agentrun history report RUN_ID TASK_ID 試行番号`（1 から） |
 | 別のエージェントに任せた作業を見る・止める | `agentrun delegations`・`agentrun delegations cancel RUN_ID ID` |
 

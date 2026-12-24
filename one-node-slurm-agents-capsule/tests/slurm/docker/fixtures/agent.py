@@ -249,17 +249,50 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
     if AGENT == "codex":
         assert 'sandbox_mode="read-only"' in ARGS
         assert any(a.startswith("mcp_servers.capsule-input.command=") for a in ARGS)
+        inputs = next(json.loads(a.split("=", 1)[1]) for a in ARGS if a.startswith("mcp_servers.capsule-input.args="))
     elif AGENT == "agy":
         settings = json.loads(Path(option("--settings")).read_text())
+        config = HOME / ".gemini/config/mcp_config.json"
+        inputs = json.loads(config.read_text())["mcpServers"]["capsule-input"]["args"] if config.exists() else []
         assert "command(*)" in settings["permissions"]["deny"], settings
         assert "review_hook.py" in (HOME / ".gemini/config/hooks.json").read_text()
         assert "--json-schema" in ARGS and option("--input-format") == "stream-json"
     else:
-        assert ARGS[ARGS.index("--tools") + 1] == "Read,Glob,Grep"
-        assert "--safe-mode" in ARGS and "--restricted" in ARGS
+        servers = json.loads(Path(option("--mcp-config")).read_text())["mcpServers"]
+        inputs = servers.get("capsule-input", {}).get("args", [])
+        assert ARGS[ARGS.index("--tools") + 1] == ("" if inputs else "Read,Glob,Grep")
+        assert ("--safe-mode" in ARGS) == (not inputs) and "--restricted" in ARGS
     raw = sys.stdin.read()
     if AGENT == "agy":  # one stream-json user event carries the prompt
         raw = json.loads(raw.splitlines()[0])["message"]["content"]
+    if "--grants" in inputs:
+        # Use the generated CLI configuration, actual grant validation, server and receipt.
+        # The only stub here replaces outgoing HTTPS, to keep the cluster fully offline.
+        import asyncio
+        from unittest.mock import patch
+
+        sys.path[:0] = ["/opt/agentrun", "/opt/test-deps/lib/python3.12/site-packages"]
+        import research_web
+        import review_inputs
+
+        server = review_inputs.server(Path.cwd(), inputs[inputs.index("--grants") + 1],
+                                      grant_digest=inputs[inputs.index("--grant-digest") + 1])
+        tools = {t.name for t in asyncio.run(server.list_tools())}
+        assert not Path("source/code.py").exists()
+        if raw.startswith("Public literature research."):
+            assert "web_search" in tools and "read_data" not in tools
+            assert not Path("source").exists() and "/data" not in raw
+            article = "https://doi.org/10.1234/offline"
+            with patch.object(research_web, "_run", return_value={"results": [{"url": article}]}):
+                assert article in str(asyncio.run(server.call_tool("web_search", {"query": "public example"})))
+        else:
+            assert "read_data" in tools and "web_search" not in tools
+            sample = asyncio.run(server.call_tool("read_data", {"path": "/data/measurements.tsv"}))
+            assert "private-test-row" in str(sample)
+            assert not any(p.name == "measurements.tsv" for p in Path.cwd().rglob("*"))
+        emit_result(str(uuid.uuid4()), dict(status="done", summary="Checked research", questions=[],
+                                           commands_run=[], artifacts=[], notes=""))
+        raise SystemExit(0)
     if raw.startswith("You are an independent code reviewer."):
         target = json.loads(Path("manifest.json").read_text())
         assert Path("source/direct.txt").read_text() == "x" * 4150 + "\n"
@@ -287,6 +320,7 @@ if os.environ.get("AGENTRUN_ROLE") == "reviewer":
         assert name in ("one.txt", "two.txt")
         assert Path("source", name).read_text() == "draft\n"
         assert not Path("source/code.py").exists()
+        assert Path("reference/code.py").read_text() == "value = 1\n"
         jobs = [dict(command="printf checked", resources="CPU", reason="Review run",
                      expected_outputs=["checked"])] if name == "one.txt" else []
         emit_result(str(uuid.uuid4()), dict(status="done", summary="updated", questions=[], parent_runs=jobs,

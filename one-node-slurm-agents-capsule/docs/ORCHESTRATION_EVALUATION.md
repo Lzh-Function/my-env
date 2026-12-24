@@ -142,6 +142,40 @@ The live checks used Claude Code 2.1.346, Codex CLI 0.177.4 and agy 1.5.30. Each
 
 The three parent adapters also ran offline with a blocked writer, a released workspace, a partly resolved list of results and a later review on the same ID. These checks cover the hooks and service. They do not establish what a person saw in a Remote Control client.
 
+## Public research and mounted data
+
+The offline research matrix exercises all nine parent and specialist combinations. Each parent
+initializes its native hook, confirms a citation, hands it to a mounted-data reader, then checks
+a scoped proposal and its independent review. The test substitutes the provider response and
+remote index. It uses the real task service, input tool server and data receipts. The Docker
+fixture also launches Slurm and Apptainer with a read-only `/data` mount and checks the archived
+counts. A separate local test samples the end of an 8 GiB sparse file without copying it.
+
+The opt-in `research` smoke below uses an isolated repository, a real parent hook and one real
+specialist. The test harness submits the public assignment, retrieves the result, checks the
+arXiv abstract URL, title and first author against the tool receipt, and confirms the task. The
+printed counts distinguish successful index lookups from direct fetches. The test also checks
+notification delivery, workspace integrity and plan closure. The CLI output and temporary
+login copies are removed on exit. A deployment still needs outbound HTTPS from the compute
+node. A proxy-only site may need to use locally approved evidence instead.
+
+### Live checks on 2026-12-24
+
+Each pair looked up [Attention Is All You Need](https://arxiv.org/abs/1706.03762).
+Each child completed in one attempt with one successful search and one direct fetch.
+The recorded time covers the delegated task, starting after the parent hook probe.
+
+| Parent CLI | Child CLI | Seconds | Source and citation | Notification and acceptance |
+| --- | --- | ---: | --- | --- |
+| Claude Code | Codex | 27.94 | Passed | Passed |
+| Codex | agy | 43.54 | Passed | Passed |
+| agy | Claude Code | 20.59 | Passed | Passed |
+
+The parent hook and specialist used live models. The harness handled task submission and
+acceptance, so this measures transport and evidence delivery. Autonomous task selection and
+network reachability on a particular Slurm site still depend on the deployment. The mounted
+data tests used generated files and fixture providers.
+
 ## Reproduction
 
 Run from `one-node-slurm-agents-capsule`. These checks use fixture providers. The last command starts an isolated Docker Compose cluster with real Slurm and Apptainer and requires the [Docker test prerequisites](../tests/slurm/docker/README.md).
@@ -157,6 +191,7 @@ SLURM_TEST_PARTS=cluster tests/slurm/docker/run.sh ClusterTests.test_orchestrato
 ```sh
 tests/native-orchestration.sh --live matrix
 tests/native-orchestration.sh --live matrix antigravity claude  # one parent/child pair
+tests/native-orchestration.sh --live research claude codex      # one public literature search
 tests/native-orchestration.sh --live parallel
 tests/native-orchestration.sh --live compare
 ```

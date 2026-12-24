@@ -14,6 +14,14 @@ RESULT_GRACE = 60
 QUIET = ("retrieved", "informational", "retired")
 
 
+def _research(task):
+    if task.get("web_research"):
+        return "literature"
+    if task.get("data_only"):
+        return "data_only"
+    return None
+
+
 class Notices:
     """One small receipt per task, keyed to the exact transition. Called under the coordinator lock."""
 
@@ -36,7 +44,7 @@ class Notices:
             mark["notice_of"] = self.current(key)
         self.records[key] = mark
         parent_wait.publish(self.service.live, key, None if status in QUIET else task["status"], message_id,
-                            plan_id=task["plan_id"])
+                            plan_id=task["plan_id"], research=_research(task))
         try:
             safe_files.write(self.path(key), json.dumps(mark), self.service.store)
         except (OSError, safe_files.UnsafePath):
@@ -78,7 +86,7 @@ class Notices:
         status = self.state(task)
         quiet = status in QUIET or status == "deferred"
         parent_wait.publish(self.service.live, key, None if quiet else task["status"], self.current(key),
-                            plan_id=task["plan_id"])
+                            plan_id=task["plan_id"], research=_research(task))
         if status in ("posted", "retrying"):
             self.waiting.add(key)
         else:
@@ -118,7 +126,9 @@ class Notices:
         text = f"Task {key} {phase} {status} (plan {task['plan_id']})"
         if task.get("error_kind"):
             text += " (" + task["error_kind"] + ")"
-        group = {}
+        group = {"capability": task["current"]["capability"]}
+        if task.get("data_only"):
+            group["data_only"] = True
         if status == "verified" and task.get("parent_runs"):
             group["parent_run_count"] = task["parent_runs"]["count"]
         if phase == "review" and task.get("review_materials"):
@@ -137,18 +147,19 @@ class Notices:
                 text += " " + advice
         else:
             text += ". " + (advice or "Check delegate_task_result before proceeding.")
-        if status == "verified":
-            text += " Verify files before confirming. On workspace_busy defer until the writer finishes."
+        if status == "verified" and not informational and (not _research(task) or not advice):
+            text += " " + inbox.verification_hint(group)
         try:
             notice = inbox.put(self.service.live, "delegate", text, delegation=key, phase=phase,
                                plan_id=task["plan_id"], informational=bool(informational),
-                               capability=task["current"]["capability"], outcome=status,
+                               outcome=status,
                                review_round=task["round"], result_reminder=reminder,
                                notice_of=self.current(key) if reminder else None, **group)
         except (inbox.InboxError, OSError):
             # Preserve any original ID while a reminder cannot fit. Retry when space is available.
             if not reminder:
-                parent_wait.publish(self.service.live, key, None if informational else status, plan_id=task["plan_id"])
+                parent_wait.publish(self.service.live, key, None if informational else status,
+                                    plan_id=task["plan_id"], research=_research(task))
             self.waiting.add(key)
             return
         state = "reminded" if reminder else "posted"

@@ -61,7 +61,9 @@ class Policy:
             require(type(self.orchestration[option]) is bool, "Expected boolean for orchestration." + option)
         self.limits = {}
         execution = data.get("execution", {})
-        keys(execution, " ".join(LIMITS) + " gpu", "execution")
+        keys(execution, " ".join(LIMITS) + " gpu web_research", "execution")
+        self.web_research = execution.get("web_research", True)
+        require(type(self.web_research) is bool, "Expected boolean for execution.web_research")
         self.limits["gpu"] = execution.get("gpu", True)
         require(type(self.limits["gpu"]) is bool, "Expected boolean for execution.gpu")
         for key, (default, low, high) in LIMITS.items():
@@ -126,6 +128,8 @@ class Policy:
                 if "review_capability" in rule:
                     require(isinstance(rule["review_capability"], str) and rule.get("access", "write") == "write",
                             "Invalid review: " + name)
+            if when["capability"] == "literature":
+                require(rule.get("access") == "read", "literature needs a read-only public research turn")
             if when["capability"] == "code_review":
                 require(rule.get("access") == "read", "code_review needs an independent reader")
             if when["capability"] == "long_running":
@@ -135,7 +139,21 @@ class Policy:
                 audit = self.resolve(rule["review_capability"])
                 require(audit.get("access") == "read", "Review must route to an independent reader")
 
+    @property
+    def literature_available(self):
+        target = "literature" if "literature" in self.classification else "investigation"
+        return self.enabled and self.web_research and any(
+            rule["enabled"] and rule["when"]["capability"] == target and rule.get("access") == "read"
+            for rule in self.rules)
+
     def resolve(self, capability, size=None, language=None, override=None, reason=None, effort=None):
+        if capability == "literature":
+            require(self.web_research, "Public research is disabled by execution.web_research")
+            if capability not in self.classification:
+                # Existing user policies can keep their own investigation profile and overrides.
+                prior = self.resolve("investigation", size, language, override, reason, effort)
+                require(prior.get("access") == "read", "Define a read-only literature rule")
+                return dict(prior, capability=capability)
         attrs = dict(capability=capability, size=size, language=language)
         require(all(v is None or isinstance(v, str) and NAME.fullmatch(v) for v in attrs.values()),
                 "Invalid classification attributes")
@@ -177,6 +195,7 @@ def main():
     try:
         policy = Policy(args.file)
         result = {"enabled": policy.enabled, "policy_digest": policy.digest, "models": "unverified",
+                  "literature_available": policy.literature_available,
                   "orchestration": policy.orchestration, "limits": policy.limits}
         if args.command == "explain":
             require(args.capability, "Supply --capability")

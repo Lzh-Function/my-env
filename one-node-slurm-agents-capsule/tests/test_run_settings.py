@@ -293,6 +293,20 @@ write_plan experiment "$6" "$1" "$4" "$GPUS" "$TIME_LIMIT" task "$5" "$PARTITION
         self.assertIn("--nv", (resumed / "apptainer_exec.sh").read_text())
         self.assertIn("--gres=gpu:2", (resumed / "submit.sbatch").read_text())
 
+    def test_resume_replaces_a_missing_source_at_the_same_guest_path(self):
+        run = self.prepare()
+        self.cleanup_home(run)
+        replacement = self.root / "moved data"
+        self.data.rename(replacement)
+        missing, output = self.pty_resume(run, "y")
+        self.assertNotEqual(missing, 0)
+        self.assertNotIn("LAUNCH_BOUNDARY", output)
+        rc, output = self.pty_resume(run, "y", "--bind", f"{replacement}:/data/:ro")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("LAUNCH_BOUNDARY", output)
+        data = settings.load((run.parent / "latest").resolve())
+        self.assertEqual(data["binds"], [f"{replacement}:/data/:ro"])
+
     def test_explicit_clearing_allows_resume_when_old_mount_or_secrets_disappear(self):
         run = self.prepare()
         self.cleanup_home(run)

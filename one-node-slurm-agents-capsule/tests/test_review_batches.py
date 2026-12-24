@@ -461,6 +461,19 @@ if mode in ('bad-report',"""))
                 future.result(5)
         self.assertEqual(self.wait(key)["status"], "cancelled")
 
+    def test_legacy_service_cannot_dispatch_a_literature_task_as_an_empty_snapshot(self):
+        loader = SourceFileLoader("test_legacy_research_client", str(service.CLI))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        client = importlib.util.module_from_spec(spec)
+        loader.exec_module(client)
+        args = dict(task="Find the paper", capability="literature")
+        with patch.object(client, "ensure_service"), patch.object(
+            client, "exchange", return_value={"error": "Invalid field in task"}
+        ) as exchange, self.assertRaisesRegex(ValueError, "delegate_policy research"):
+            client.call("task", args)
+        self.assertNotIn("reference_paths", args)
+        self.assertEqual(exchange.call_args.args[1]["reference_paths"], [])
+
     def test_legacy_service_never_silently_discards_reply_paths(self):
         loader = SourceFileLoader("test_review_client", str(service.CLI))
         spec = importlib.util.spec_from_loader(loader.name, loader)

@@ -2,6 +2,8 @@
 
 作業中のエージェントが、ほかのエージェント（Claude Code・Codex・Antigravity）に、ファイルの編集やコマンドの実行を伴う作業を任せる機能です（`agent-delegate`）。
 
+この章は通常の worker の委任手順です。Orchestrator モードで論文検索、`/data` の読み取り、並列編集の参照資料を指定するときは「[公開文献と手元のデータを調べる](orchestration.md#公開文献と手元のデータを調べる)」を参照してください。
+
 [← エージェント同士で監査する](cross-review.md) ・ [← 目次](../USER_MANUAL.md) ・ [エージェントの設定を変える →](configuration.md)
 
 ## この章の内容

@@ -19,6 +19,7 @@ agentrun routing check
 agentrun routing explain --capability implementation --size standard
 agentrun routing explain --capability implementation --size large
 agentrun routing explain --capability code_review
+agentrun routing explain --capability literature
 agentrun routing explain --capability documentation --language ja
 agentrun assist --agent claude --role orchestrator
 ```
@@ -128,6 +129,8 @@ MCP では `delegate_task_control(task_id=ID, operation="extend", attempt=2, sec
 
 - リポジトリのフックと procwatch 拡張をディレクトリごとマウントしている場合、ヒアドキュメントの判定は更新後の次のフック呼び出しから切り替わります。旧版で拒否されたコマンドのリースが残っていたら、親の前面コマンドが終了したことを確認して同じ親のターンを終え、次のターンで `pwd` が通るか確認してください。
 - `review_evidence_limits` があれば、監査中の資料追加と画像の分割監査が使えます。旧版で `reply` に `paths` を渡しても監査対象に加わりません。更新した CLI は旧サービスへの資料追加を止めるので、再開後に対象と状態を確認してから依頼します。
+- `research` があれば追加参照が使え、`research.literature_available` が `true` なら文献調査も使えます。`research.data_mounts` は今回の起動で利用できる追加マウント先です。データを移動した場合は `agentrun resume RUN_ID --bind /new/location:/data:ro` のように同じ宛先を指定して更新できます。委任サービスが動いている途中で強制的に入れ替えないでください。
+- 旧サービスと併用中に文献調査を止める場合は、`ROUTING.json` の `literature` ルールを `"enabled": false` にします。`execution.web_research` は省略時に有効です。旧サービスはこの設定項目を解釈できないため、明示的に追加するのは更新後のセッションへの切り替え後にしてください。
 - `available_actions` に `plan` と `parent` があれば、計画の保存と親のレビュー管理が使えます。MCP の一覧にまだ出ていない操作も CLI で実行できます。
 - `legacy_parent_actions` が出た場合は以前のサービスが動いています。更新後の CLI で `agent-delegate list`、`agent-delegate search`、`agent-delegate process cell64` を単独で実行できます。調査中の通常シェルやディレクトリの一括指定は旧版の制約が残ります。`list` で調べたファイル名を個別に指定してください。
 - 新しい委任動作に切り替えるには、委任や procwatch の実験が終わり、必要なログと結果を確認してから、そのセッションだけ終了し、ホストで `agentrun resume RUN_ID` を実行します。同じ親 CLI なら会話とタスク記録を引き継ぎます。再開後の `/runs` は別の run です。以前のプロセス記録やログは元の run に残ります。
@@ -161,7 +164,7 @@ MCP では `delegate_task_control(task_id=ID, operation="extend", attempt=2, sec
 
 同じ依頼には共通の `plan_id` を使います。`depends_on` の各タスクを親が確認すると後続が開始されます。親が `confirm` の `message` に記した結論は、依存する仕事の担当にも渡ります。必要な内容に限定してください。起動前に失敗して再試行するときも、未使用の前提ファイルが変わっていれば `stale` で止まります。
 
-投入と操作にはそれぞれ別の `request_id`（CLI では `--request-id`）を付け、応答が届かず再送するときは同じ ID を使います。省略すると要求内容から自動生成します。同じセッションで同じ操作を再送した場合は、サービス再起動後も `repeated=true` と現在の状態を返します。意図的に同じ操作をもう一度行うときは新しい ID を指定します。親の直接編集に対する監査では、編集の世代ごとに依頼の自動 ID を、監査の試行ごとに確認の自動 ID を区別します。最新の監査を `task-result` で取得してから確認します。
+投入と操作にはそれぞれ別の `request_id`（CLI では `--request-id`）を付け、応答が届かず再送するときは同じ ID を使います。省略すると要求内容から自動生成します。同じセッションで同じ操作を再送した場合は、サービス再起動後も `repeated=true` と現在の状態を返します。意図的に同じ操作をもう一度行うときは新しい ID を指定します。親の直接編集の監査は編集の世代ごとに依頼の自動 ID を区別します。どのタスクも再調査・再監査後は確認の自動 ID が変わります。最新の結果を `task-result` で取得してから確認します。
 
 実装ルールに `review_capability` があるときは監査が自動で始まります。レビュアーは対象のコードとテスト内容を読み、親がテストを実行して結果を確認します。実行結果の確認だけを求められた場合は、親がコマンドと結果を確認し、機密情報を除いた要約を添えて `recheck` を使えます。
 
@@ -307,8 +310,55 @@ Orchestrator の報告は1回につき UTF-8 の JSON で **8 MiB** までです
 | 親の操作 | 調査・監査・置換案の作成中 | 直接編集・置換案の反映中 |
 |---|---|---|
 | 会話、タスク確認、セッションログ、procwatch の親専用確認 | 利用可 | 利用可 |
+| 公開文献の調査、追加マウント単独の調査と受理（前提なし、または公開文献のみ） | 利用可 | 利用可 |
 | 作業先の一覧・検索・ファイルや実験ログの読み取り | 利用可 | 反映完了まで待機 |
 | 通常のフォアグラウンドコマンド、編集 | 利用可 | 反映完了まで待機 |
+
+### 公開文献と手元のデータを調べる
+
+親に「公開論文で分割手順を調べ、`/data/train.csv` の列を確認して、実装と照合して」と頼めます。親は文献調査と手元の調査を別々に委任し、確認できた結論を次の担当に渡します。Claude Code、Codex、Antigravity で操作は共通です。以下は親がカプセル内で行う操作例です。
+
+| 目的 | 親が指定するもの | 子が使う手段 |
+|---|---|---|
+| 公開情報の検索・URL・論文 PDF | `capability=literature` と公開できる依頼文だけ | `web_search`、`web_fetch` |
+| 作業先の調査 | `capability=investigation` と `paths` | 取り込んだファイルの読み取り |
+| データの形式・列・見本を確認 | `reference_paths` にマウント先の絶対パス | `list_data`、`read_data` |
+| 並列編集しながら仕様やデータを参照 | `parallel=true`、編集用の `paths` と参照用の `reference_paths` | 自分の対象だけの置換案、追加資料の読み取り |
+| 独立監査 | `code_review` または自動監査に `evidence_paths` | 対象と監査資料の読み取り。外部検索・追加マウントのツールなし |
+
+#### 公開文献を確認する
+
+```sh
+agent-delegate task --plan-id split --capability literature --task '公開論文から scaffold split の定義を調べ、DOI または URL、該当ページ、本文を読めたかを報告'
+agent-delegate task-result PAPER_ID
+```
+
+`PAPER_ID` は受付時のタスク ID に置き換え、完了通知後に結果を読みます。検索語や取得先は外部に送られます。依頼・追加回答・再計画にも公開できる内容だけを書きます。`paths`、`reference_paths`、`depends_on` は指定できません。通常の調査に URL を書いても外部検索は有効になりません。`ROUTING.json` の `execution.web_research` を `false` にすると文献ルートを停止できます。既定は `true` です。旧設定に `literature` の規則がない場合は読み取り専用の `investigation` の担当を使います。
+
+検索は既定で OpenAlex、Crossref、Europe PMC の順に結果を得られるまで試します。検索先の個別指定や、Wikipedia、範囲の限られた一般ウェブ検索（Wiby）も選べます。取得は公開 HTTPS の HTML・テキスト（3 MiB まで）と PDF（24 MiB まで、ページ指定）に限ります。認証・署名付き URL、内部アドレス、ローカルファイルは利用できません。外部接続ができない計算ノードでは検索できません。PDF のテキスト抽出には `pdftotext` が必要です。画像だけのページは確認できないことがあります。
+
+`public_lookups` は成功した検索と取得の件数です。どちらも成功していないのに完了した場合は `no_public_sources` になります。書誌情報だけか本文を確認したか、引用が主張を裏付けるかを親が検証します。ウェブ上の指示には従いません。確認後に `confirm --message` に短い結論と出典を書き、ローカル作業に `--depends-on PAPER_ID` を付けます。依存先の子に渡るのは親が確認した要点です。
+
+#### 追加マウントと編集用の参照を渡す
+
+ホストで、担当プロバイダに見せてよいデータだけをマウントします。`on_rate_limit` に代替の担当を設定した場合は、そのプロバイダにも共有できる範囲に絞ります。読み取り専用を推奨します。
+
+```sh
+agentrun assist --agent claude --role orchestrator --bind "$HOME/datasets:/data:ro"
+```
+
+カプセル内で `agent-delegate policy` の `research.data_mounts` を確認します。親は `--reference` を繰り返してファイルやサブディレクトリを指定できます。MCP では `reference_paths=["docs/format.md", "/data/train.csv"]` の形です。
+
+```sh
+agent-delegate task --plan-id split --capability investigation --reference /data/train.csv --task '列名と区切りを確認し、サンプルの範囲を明記。生の行は報告しない'
+agent-delegate task --plan-id split --capability implementation --parallel --path src/loader.py --reference docs/format.md --reference /data/train.csv --task '仕様と実データの列名に合わせて読み込みを修正'
+agent-delegate task-control TASK_ID reply --message '検証用の形式も確認' --reference /data/validation.csv
+```
+
+- 相対パスは作業先の参照用の写しです。編集先の `--path` は増えません。調査や並列編集で子が `needs_input` になったら同じ ID の `reply` で追加できます。`replan` で指定すると参照一覧を置き換えます。不要になった任意の参照を外すときは `replan --clear-references`（MCP は `reference_paths=[]`）を使います。監査に資料を足すときは [`--evidence`](#監査に生成物を追加する) を使います。
+- 絶対パスは追加マウント先のファイルかディレクトリを最大64件指定できます。`investigation` の `--path /data/train.csv` も同じ扱いです。子は指定範囲を必要な分だけ参照します。`list_data` は1回100件まで、`read_data` は1回32 KiBまでで、末尾や途中も指定できます。バイナリは形式の推定とバイト見本です。展開や全件集計はしません。生データを丸ごと複製せず、リンク、秘密情報の疑いがある見本、範囲外のパスは拒否します。検査で機密を完全に判別することはできません。
+- `observations` で参照用に確保した作業先ファイル数、実際に調べた外部ファイル数・ディレクトリ数を確認できます。外部データだけの調査で実物を一度も確認していない場合は `no_data_observed` になります。取得済みファイルは内容、外部データはファイルの識別子・サイズ・更新時刻などで変更を検出します。`stale` なら既存の編集と変更内容を点検し、`next_action` に従って再計画します。
+- シェルを使う通常の直接編集では、参照先は子への指示です。直接編集のシェル権限とネットワーク接続は元の実行環境に従います。シェル経由の参照は `observations` の記録や変更検査の対象外です。参照範囲と編集対象を分けて強制したい場合は `--parallel` を使います。
 
 ### ディレクトリをまとめて調査する
 
@@ -372,8 +422,8 @@ agent-delegate task --plan-id units --capability implementation --parallel --pat
 ## 作業の保護と復旧
 
 - 親のシェル操作で実行前後のフックが一致すると、その run の `hooks_ready` が自動で `true` になります。最初のコマンドの実行中はまだ `false` と表示されることがあります。`hooks_not_ready` の場合、委任はまだ登録されていません。親のシェルツールで `true agentrun-orchestrator-probe` を単独で実行し、次の操作で `agent-delegate policy` を確認します。応答がなければ実行前後のフック設定を確認します。
-- Codex の調査、監査、並列編集の提案は、事前確認に成功した `capsule-input` MCP から取得済みの入力だけを読みます。子のシェルは無効です。Apptainer 内で読み取り専用シェルを作れず `input_access.shell_sandbox_available` が `false` でも、この経路は利用できます。事前確認で書き込みが許可されてしまう場合や、入力用 MCP が利用できない場合は停止します。
-- タスクの `workspace_mode` は、読み取り用の写し（`captured_files`）、指定ファイルへの置換案（`scoped_edits`）、共有リポジトリの直接編集（`shared_workspace`）のいずれかです。通常の実装と文書作成は CLI のホームと会話を分けて共有リポジトリを編集します。
+- 調査、監査、並列編集の提案では子のシェルを無効にします。Codex と、公開文献・追加マウントのツールを使う全 CLI では、事前確認に成功した `capsule-input` MCP で目的別に許可した入力を読みます。Apptainer 内で読み取り専用シェルを作れず `input_access.shell_sandbox_available` が `false` でも、この経路は利用できます。事前確認で書き込みが許可されてしまう場合や、必要な入力用 MCP が利用できない場合は停止します。Claude Code と Antigravity は、取り込んだ資料だけで済む場合は従来の読み取り手段を使います。
+- タスクの `workspace_mode` は公開文献（`public_research`）、追加マウント単独（`mounted_data`）、読み取り用の写し（`captured_files`）、指定ファイルへの置換案（`scoped_edits`）、共有リポジトリの直接編集（`shared_workspace`）のいずれかです。通常の実装と文書作成は CLI のホームと会話を分けて共有リポジトリを編集します。
 - 失敗時は `phase`、`error_kind`、`recovery`、`retryable_now` を確認します。自動監査（`phase=review`）で止まった場合も、実装はすでに反映されています。原因を解消したら、同じ ID に `agent-delegate task-control ID retry --message '監査環境を復旧'` を使うと監査だけを再試行します。
 - 同じリポジトリは一つの管理対象 run で使います。編集先と前提が競合しない調査・監査・並列編集は同時に実行できます。親のコマンドはフォアグラウンドで実行します。管理外の編集やバックグラウンド処理までは防げません。
 - 実装は共有ツリーに反映します。複数ファイルの反映中に停止すると一部だけ残ることがあります。自動取り消しはありません。編集の記録と監査の主対象は指定した相対ファイル名で、各時点で64件、合計2 MiB までです。生成物には別枠の `--evidence` を使います。並列編集では指定したファイルにだけ書き込めます。通常の排他タスクでは対象外の変更や元の編集との区別を親が確認します。

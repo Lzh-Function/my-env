@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """CLI and socket client for delegating work to another agent CLI (claude, codex, agy).
 
-The delegate works in a private copy of the repository (or, with --workspace in_place, in /workspace
-itself); the runtime computes its changes as a patch, which you review and apply (or discard). The service starts on first use and runs until the session
-ends. See `agent-delegate COMMAND --help`.
+Orchestrators use task, task-result and task-control. Inspect policy for public research
+and explicit references. Normal workers use start to request a patch in a private copy
+or work in /workspace with --workspace in_place. Both use the session service.
+See `agent-delegate COMMAND --help`.
 """
 
 import argparse
@@ -293,6 +294,17 @@ def previous_service_read(action, params):
 
 def call(action, params, timeout=None):
     """One request to the service (started first when needed); ValueError carries its error."""
+    # An old running service can see the new, generic read rule as soon as the
+    # host pulls it. Require the new input contract so it fails before dispatch
+    # instead of reporting a literature task with no public tools.
+    if action == "task" and params.get("capability") == "literature":
+        params = dict({"reference_paths": []}, **params)
+    if action == "task_control" and "reference_paths" in params:
+        if params.get("operation") not in ("reply", "replan"):
+            raise ValueError("Use reply to add read-only references or replan to replace them. "
+                             "A retry keeps the original inputs.")
+        if params.get("operation") == "reply" and params["reference_paths"] == []:
+            raise ValueError("Use replan to clear references. A reply can only add inputs.")
     # Older live services accepted paths on reply/recheck but silently dropped
     # them. Use the explicit field so they reject the request before dispatch.
     if (action == "task_control" and params.get("operation") in ("reply", "recheck")
@@ -322,6 +334,11 @@ def call(action, params, timeout=None):
     except (OSError, ValueError) as error:
         raise Unavailable("委任サービスとのやり取りに失敗しました: " + str(error)) from error
     if "error" in result:
+        if (action in ("task", "task_control") and ("reference_paths" in params
+                or params.get("capability") == "literature") and result["error"] in (
+                    "Invalid field in task", "Invalid field in control", "No enabled rule matches this capability and attributes")):
+            raise ValueError("Check delegate_policy research and routing.json. If this service predates research "
+                             "support, finish active jobs before resuming on the updated runtime.")
         if ((action == "task" and "gpu" in params and result["error"] == "Invalid field in task")
                 or (action == "task_control" and params.get("operation") == "extend"
                     and result["error"] == "Invalid field in control")):
@@ -437,8 +454,10 @@ def main():
     operation.add_argument("--abandon", metavar="REASON", help="Archive an unfinished plan without approving tasks")
     operation.add_argument("--reopen", action="store_true", help="Reopen the plan without scheduling work")
     task = sub.add_parser("task", help="Submit work to the interactive orchestrator")
-    for field in ("task", "capability"):
-        task.add_argument("--" + field, required=True)
+    task.add_argument("--task", required=True)
+    task.add_argument("--capability", required=True,
+                      help="Use literature for public search or HTTPS pages/PDFs with no local inputs. "
+                           "Use investigation for workspace or mounted data. Check policy for editing routes.")
     for field in ("acceptance", "size", "language", "plan-id", "request-id", "policy-digest", "override", "reason", "effort"):
         task.add_argument("--" + field)
     task.add_argument("--parallel", action="store_true", default=None, help="Scoped text edits on disjoint files")
@@ -450,7 +469,8 @@ def main():
     task.add_argument("--exclude", nargs=2, action="append", dest="exclusions", metavar=("PATH", "REASON"),
                       help="For --parent-review only, explain excluded artifacts")
     task.add_argument("--path", action="append", dest="paths",
-                      help="Exact workspace file or, for a read-only task, a selected subdirectory")
+                      help="Exact workspace file or, for a reader, a selected subdirectory. For an investigation "
+                           "an absolute path on a data mount also selects a read-only reference.")
     task.add_argument("--depends-on", action="append")
     status = sub.add_parser("task-status", help="List tasks, optionally by plan or ID")
     status.add_argument("task_id", nargs="?")
@@ -472,6 +492,13 @@ def main():
     control.add_argument("--message")
     control.add_argument("--path", action="append", dest="paths")
     for entry in (task, control):
+        refs = entry if entry is task else entry.add_mutually_exclusive_group()
+        refs.add_argument("--reference", action="append", dest="reference_paths", metavar="PATH",
+                          help="Read-only workspace file/subdirectory or mounted data path. Repeat to add "
+                               "context without extra edits. Add with reply or replace with replan.")
+        if entry is control:
+            refs.add_argument("--clear-references", action="store_const", const=[], dest="reference_paths",
+                              help="For replan, drop a previous selection of optional read-only references.")
         entry.add_argument("--evidence", action="append", dest="evidence_paths", metavar="PATH",
                            help="Additional review-only file or quoted filename pattern, e.g. 'figures/task_*.png'. "
                                 "Repeat for a reviewed task, reply, recheck or scope. Images are grouped automatically.")

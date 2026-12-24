@@ -2159,6 +2159,9 @@ command_validate() {
         runtime/agentrun/background_watch.py \
         runtime/agentrun/overseer_shared.py \
         runtime/agentrun/review_inputs.py \
+        runtime/agentrun/input_grants.py \
+        runtime/agentrun/research_data.py \
+        runtime/agentrun/research_web.py \
         runtime/agentrun/review_batches.py \
         runtime/agentrun/review_materials.py \
         runtime/agentrun/history.py \
@@ -2527,7 +2530,7 @@ parse_run_args() {
         esac
     done
     local bind
-    local -a kept_binds=()
+    local -a kept_binds=() destinations=()
     for bind in "${EXTRA_BINDS[@]+"${EXTRA_BINDS[@]}"}"; do
         local src="${bind%%:*}"
         if [ "$src" = "$FUSE_DEVICE" ]; then
@@ -2536,18 +2539,24 @@ parse_run_args() {
             ALLOW_FUSE=1
             continue
         fi
-        [ -e "$src" ] || { printf 'bind mount の元がありません: %s\n' "$src" >&2; exit 2; }
-        # An explicit mount for an inherited destination replaces that mount.
-        local destination="${bind#*:}" i replaced=0 previous
-        if [ "$destination" = "$bind" ]; then destination="$(readlink -f "$src")"
+        # Compare guest names, keeping the original options for resume confirmation.
+        # A bare source is mounted at the path as written, including through symlinks.
+        local destination="${bind#*:}" i replaced=0
+        if [ "$destination" = "$bind" ]; then destination="$(realpath -ms -- "$src")" || exit 2
         else destination="${destination%%:*}"; fi
+        while [[ "$destination" == */ && "$destination" != / ]]; do destination="${destination%/}"; done
         for i in "${!kept_binds[@]}"; do
-            previous="${kept_binds[i]#*:}"
-            if [ "$previous" = "${kept_binds[i]}" ]; then previous="$(readlink -f "$previous")"
-            else previous="${previous%%:*}"; fi
-            if [ "$destination" = "$previous" ]; then kept_binds[i]="$bind"; replaced=1; break; fi
+            if [ "$destination" = "${destinations[i]}" ]; then kept_binds[i]="$bind"; replaced=1; break; fi
         done
-        [ "$replaced" -eq 1 ] || kept_binds+=("$bind")
+        if [ "$replaced" -eq 0 ]; then
+            kept_binds+=("$bind")
+            destinations+=("$destination")
+        fi
+    done
+    # A moved dataset can be replaced on resume even if the old source is gone.
+    for bind in "${kept_binds[@]+"${kept_binds[@]}"}"; do
+        src="${bind%%:*}"
+        [ -e "$src" ] || { printf 'bind mount の元がありません: %s\n' "$src" >&2; exit 2; }
     done
     EXTRA_BINDS=("${kept_binds[@]+"${kept_binds[@]}"}")
     resolve_secrets_file "$secrets_explicit" "$no_secrets"

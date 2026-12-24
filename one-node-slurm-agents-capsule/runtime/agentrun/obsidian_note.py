@@ -328,7 +328,7 @@ def task_block(task, tz, archive_id):
         return " / ".join(literal(route[key]) for key in ("agent", "model", "effort") if key in route)
 
     labels = {"implementation": "実装", "documentation": "文書作成", "investigation": "調査",
-              "code_review": "コードレビュー"}
+              "literature": "公開文献調査", "code_review": "コードレビュー"}
     outcomes = {"approve": "承認", "request_changes": "変更要求", "incomplete": "確認不足",
                 "completed": "完了", "verified": "親の確認待ち", "done": "作業終了",
                 "review_coverage": "監査範囲の不一致", "unresolved_findings": "未解決の指摘",
@@ -387,6 +387,7 @@ def task_block(task, tz, archive_id):
         batch = attempt.get("review_batch")
         if batch:
             details.append(f"追加資料 {batch['index']}/{batch['total']} 組目")
+        details.extend(history_orchestration.research_details(attempt))
         if attempt.get("run_id"):
             details.append(f"run `{attempt['run_id']}`")
         for key, label in (("started_at", "開始"), ("ended_at", "終了")):

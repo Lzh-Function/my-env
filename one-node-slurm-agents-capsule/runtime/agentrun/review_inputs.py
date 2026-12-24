@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only MCP tools scoped to one immutable review input directory."""
+"""Read-only tools for one captured input, optionally extended by a private per-turn grant."""
 
 import argparse
+import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,8 +12,9 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
-from review_snapshot import MAX_FILES, private, safe_file
+from review_snapshot import MAX_FILES, digest, private, safe_file
 from review_snapshot import read_file as read_snapshot_file
+import safe_files
 
 MAX_OUTPUT = 128 * 1024
 # Image inputs larger than this are rejected by the model APIs anyway.
@@ -25,7 +28,7 @@ READ_ONLY = ToolAnnotations(
 )
 
 
-def server(directory):
+def server(directory, grants=None, *, grant_digest=None):
     root = Path(directory).resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Review input root is not a directory")
@@ -200,6 +203,18 @@ def server(directory):
                     matches.append(match)
         return {"matches": matches, "truncated": False}
 
+    if grants is not None:
+        import input_grants
+
+        path = Path(grants).absolute()
+        if path.resolve().is_relative_to(root):
+            raise ValueError("A grant must be outside the captured inputs")
+        raw = safe_files.read(path, path.anchor, 1024 * 1024, single_link=True)
+        if len(raw) > 1024 * 1024 or (grant_digest is not None and digest(raw) != grant_digest):
+            raise ValueError("Input grant changed or exceeds its size limit")
+        # The validated bytes also drive registration. Never reopen the file
+        # between checking the grant and enabling its specific tools.
+        input_grants.register(mcp, path, root, raw=raw)
     return mcp
 
 
@@ -207,12 +222,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--grants", type=Path)
+    parser.add_argument("--grant-digest")
     args = parser.parse_args()
+    if args.grant_digest and not args.grants:
+        parser.error("--grant-digest requires --grants")
+    if args.grants:
+        # Some native clients forward every provider credential to stdio
+        # servers. None is needed by this reader or its PDF subprocesses.
+        for key in tuple(os.environ):
+            if key.startswith(("OPENAI_", "ANTHROPIC_")) or key in {"CODEX_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}:
+                del os.environ[key]
     root = args.directory.resolve(strict=True)
-    service = server(root)
+    service = server(root, args.grants, grant_digest=args.grant_digest)
     if args.check:
         json.loads(read_snapshot_file(root / "manifest.json", (root,)))
         read_snapshot_file(root / "diff.patch", (root,))
+        if args.grants:
+            tools = sorted(tool.name for tool in asyncio.run(service.list_tools()))
+            print(json.dumps({"name": service.name, "tools": tools}))
         print("CAPSULE_REVIEW_INPUTS_READY")
     else:
         service.run(transport="stdio")

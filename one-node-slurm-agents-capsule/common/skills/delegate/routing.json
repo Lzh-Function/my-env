@@ -13,6 +13,7 @@
     "code_review": "実装とは別の会話で行う独立したコード監査。",
     "documentation": "日本語は language=ja。用語修正は small、通常の説明書は standard、複数仕様の整合が必要な手順書は large。",
     "conversation": "相談、要件の確認、方針の決定。",
+    "literature": "公開文献の検索、公開 URL・論文 PDF の確認。公開可能な依頼だけを渡し、ローカル資料との照合は確認後の別タスクで行う。",
     "investigation": "コードを変更せず根拠を調べる。単純な確認は small、通常の調査は standard、複雑な原因分析や矛盾の解消は large。"
   },
   "profiles": {
@@ -87,6 +88,15 @@
         "capability": "long_running"
       },
       "executor": "parent"
+    },
+    {
+      "id": "literature",
+      "enabled": true,
+      "when": {
+        "capability": "literature"
+      },
+      "profile": "primary",
+      "access": "read"
     },
     {
       "id": "investigate",

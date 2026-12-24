@@ -3,6 +3,8 @@
 The original edit scope stays immutable. A group always includes the original
 scope and common references, plus only the images assigned to that group.
 """
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import review_materials
@@ -50,7 +52,8 @@ def selection(task, args):
     scope = op == "scope" and task["status"] == "needs_scope"
     alias = op in ("reply", "recheck") or (op == "scope" and pending)
     if "paths" in args and not alias and op not in ("scope", "replan"):
-        raise ValueError("Additional paths require review reply, scope or recheck")
+        raise ValueError("Additional paths require review reply, scope or recheck. "
+                         "Use reference_paths on reply or replan to change investigation inputs.")
     prior = task.get("review_materials")
     extra = args.get("paths") if alias else None
     if supplied is None and extra is None and not (prior and (scope or op == "recheck")):
@@ -59,7 +62,8 @@ def selection(task, args):
                       and (pending if op != "recheck" else task["status"] in (
                           "changes_requested", "blocked", "stale", "verified", "completed", "unknown",
                           "cancelled", "dependency_failed", "failed"))),
-            "Evidence is for a pending review question, review scope or recheck. Use replan for an investigation.")
+            "Evidence is for a pending review question, review scope or recheck. "
+            "Use reference_paths on reply or replan for an investigation.")
     # Additional evidence cannot silently replace files from the accepted scope.
     names = []
     for paths in (supplied, extra):

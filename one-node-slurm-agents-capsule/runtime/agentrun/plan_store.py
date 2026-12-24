@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import safe_files
+from input_grants import independent
 from review_snapshot import canonical, read_file
 from routing import NAME, keys, require, unique
 
@@ -56,7 +57,8 @@ def prioritize(run, items):
 
 
 def _ids(items):
-    return isinstance(items, list) and len(items) <= 6 and all(TASK.fullmatch(k) for k in items)
+    return (isinstance(items, list) and len(items) <= 6 and all(TASK.fullmatch(k) for k in items)
+            and len(items) == len(set(items)))
 
 
 def digest(run, store=None):
@@ -80,13 +82,33 @@ def digest(run, store=None):
                     or current != name or type(sequence) is not int or not 0 <= sequence < 2**63
                     or not (type(at) in (int, float) and 0 <= at < 10**11)):
                 continue
+            # Older projections contain only file-backed approvals. Keep the
+            # two groups separate so a free-standing investigation cannot hide
+            # an older file decision when a writer eventually releases its lock.
+            research = data.get("independent_count", 0)
+            research_ids = data.get("independent_ids", [])
+            research_seq = data.get("independent_seq", 0)
+            files = data.get("workspace_ids", approvals)
+            file_seq = data.get("workspace_seq", sequence)
+            if (type(research) is not int or not 0 <= research <= counts["awaiting_acceptance"]
+                    or not _ids(research_ids) or not _ids(files)
+                    or any(type(v) is not int or not 0 <= v <= sequence for v in (research_seq, file_seq))
+                    or max(research_seq, file_seq) != sequence
+                    or len(research_ids) != min(research, 6)
+                    or (research and len(files) != min(counts["awaiting_acceptance"] - research, 6))
+                    or not set(files).isdisjoint(research_ids)
+                    or not set(approvals).issubset(files + research_ids)):
+                continue
             if "current_plan_id" not in data and counts["open_plans"] > 1:
                 # A legacy projection combined unrelated plans. Wait for the service to rebuild it.
                 current, ids = None, []
+                research, research_ids, files, approvals = 0, [], [], []
                 counts.update(dict.fromkeys(COUNTS, 0))
             if not local:
                 counts["run_tasks"], at = 0, 0
             return dict(counts, attention_ids=ids, current_plan_id=current, latest_plan_id=name,
+                        independent_count=research, independent_ids=research_ids, independent_seq=research_seq,
+                        workspace_ids=files, workspace_seq=file_seq,
                         acceptance_ids=approvals, acceptance_seq=sequence, last_dispatch_at=at)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             continue
@@ -218,6 +240,14 @@ class Plans:
                         acceptance_ids=[t["task_id"] for t in approvals[:6]],
                         acceptance_seq=max((t.get("notice_seq", 0) for t in approvals), default=0),
                         run_tasks=len(dispatched), last_dispatch_at=max(dispatched, default=0))
+            research = [t for t in approvals if independent(t)]
+            if research:
+                files = [t for t in approvals if not independent(t)]
+                data.update(independent_count=len(research),
+                            independent_ids=[t["task_id"] for t in research[:6]],
+                            independent_seq=max(t.get("notice_seq", 0) for t in research),
+                            workspace_ids=[t["task_id"] for t in files[:6]],
+                            workspace_seq=max((t.get("notice_seq", 0) for t in files), default=0))
             if data != self.previous:
                 for root in (self.service.runs, self.service.store):
                     safe_files.write(root / INDEX, canonical(data), root)

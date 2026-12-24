@@ -14,6 +14,18 @@ LIMIT = 32 * 1024 * 1024  # orchestrate.MAX_STATE
 TASK_ID = re.compile(r"t-[0-9a-f]{20}")
 
 
+def research_details(attempt):
+    """Format bounded counts for both notes and the report picker."""
+    counts = attempt.get("research")
+    if not isinstance(counts, dict):
+        return []
+    fields = (("searches", "公開検索"), ("fetches", "公開資料取得"),
+              ("workspace_files", "参照ファイル"), ("data_files", "マウント内ファイル"),
+              ("data_directories", "マウント内ディレクトリ"))
+    return [f"{label} {counts[key]} 件" for key, label in fields
+            if type(counts.get(key)) is int and 0 < counts[key] < 10**6]
+
+
 def route_summary(route):
     result = {"agent": name(route["agent"]), "model": text(route["model"], 128)}
     for field in ("effort", "size"):
@@ -34,6 +46,15 @@ def attempt_summary(attempt, number, paths, store, target, warnings):
         item["error_kind"] = name(attempt["error_kind"])
     if attempt.get("gpu_status") in ("available", "busy", "disabled", "not_allocated", "unverified"):
         item["gpu_status"] = attempt["gpu_status"]
+    # Grants and access receipts may carry private mount names or query text.
+    # Show only the counts the provider actually used on this attempt.
+    for proof, fields in (("observations", ("workspace_files", "data_files", "data_directories")),
+                          ("web_sources", ("searches", "fetches"))):
+        counts = attempt.get(proof)
+        if isinstance(counts, dict):
+            for key in fields:
+                if type(counts.get(key)) is int and 0 < counts[key] < 10**6:
+                    item.setdefault("research", {})[key] = counts[key]
     for key in ("parent_run_count", "extended_seconds", "idle_notices"):
         if type(attempt.get(key)) is int and attempt[key] > 0:
             item[key] = attempt[key]

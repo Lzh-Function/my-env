@@ -3,8 +3,8 @@
 set -euo pipefail
 provider='^(codex|claude|antigravity)$'
 if [[ ${1:-} != --live ]] || ! [[ ($# == 2 && $2 =~ ^(matrix|compare|parallel)$) ||
-        ($# == 4 && $2 == matrix && $3 =~ $provider && $4 =~ $provider) ]]; then
-    echo "Usage: $0 --live matrix [PARENT CHILD] | --live compare | --live parallel (uses logins and real model quota)" >&2
+        ($# == 4 && $2 =~ ^(matrix|research)$ && $3 =~ $provider && $4 =~ $provider) ]]; then
+    echo "Usage: $0 --live matrix [PARENT CHILD] | --live research PARENT CHILD | --live compare | --live parallel (uses logins and real model quota)" >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."
@@ -75,7 +75,7 @@ PY
     rm -rf -- "$base"
 }
 if [[ $# == 4 ]]; then
-    run_case orchestrator "$3" matrix "$4"
+    run_case orchestrator "$3" "$2" "$4"
 elif [[ $2 == matrix ]]; then
     for parent in codex claude antigravity; do
         run_case orchestrator "$parent" matrix

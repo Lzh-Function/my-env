@@ -5,6 +5,10 @@ description: Hand a task that writes files or runs commands to another agent CLI
 
 # Delegate
 
+This workflow is for normal workers. An interactive Orchestrator uses the
+`orchestrate` skill and `delegate_policy` instead. Its `delegate_task` can
+request public research or explicit read-only references when `research` is available.
+
 Use the capsule's `delegate` MCP tools, or the `agent-delegate` CLI when they are not listed. Both talk to the same service and state, so a delegation started through MCP can be waited for with the CLI. Do not launch provider CLIs or nested `agentrun` jobs yourself. If your client loads tool schemas on demand, load all `mcp__delegate__*` tools at once before the first call.
 
 Delegate only when the user asked for it or it is part of the agreed workflow. To have another agent check your work without changing it, use the `cross-review` skill.

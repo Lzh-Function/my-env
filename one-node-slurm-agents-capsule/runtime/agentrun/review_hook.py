@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for the Antigravity reviewer: allow only reads inside one review input."""
+"""Confine Antigravity to one captured input or its explicitly granted MCP tools."""
 
 import json
 import sys
@@ -17,13 +17,24 @@ PATH_KEYS = ("Path", "file_path", "path", "AbsolutePath", "TargetFile", "SearchP
 LIST_KEYS = ("paths", "files", "ImagePaths")
 
 
-def decide(payload, root, *, snapshot_only=False):
+def decide(payload, root, *, snapshot_only=False, input_tools=()):
     call = payload.get("toolCall")
     if not isinstance(call, dict):
         raise ValueError("toolCall is missing")
     tool, args = call.get("name"), call.get("args", {})
     if tool in ANSWER_TOOLS:
         return
+    if input_tools:
+        if snapshot_only and isinstance(args, dict):
+            # Check the whole name. Eager tools are directly named and older
+            # clients can route the same calls through the lazy dispatcher.
+            if tool in ("mcp_capsule-input_" + name for name in input_tools):
+                return
+            if (tool == "call_mcp_tool" and args.get("ServerName") == "capsule-input"
+                    and args.get("ToolName") in input_tools
+                    and args.keys() <= {"ServerName", "ToolName", "Arguments"}):
+                return
+        raise ValueError("the reviewer may only use its granted capsule-input tools")
     if tool not in READ_TOOLS or not isinstance(args, dict):
         raise ValueError(f"the reviewer may only read its input ({tool})")
     paths = [args[key] for key in PATH_KEYS if key in args]
@@ -66,7 +77,12 @@ def main():
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("hook input must be a JSON object")
-        decide(payload, root, snapshot_only="--snapshot-only" in sys.argv[2:])
+        tools = ()
+        if "--input-tools" in sys.argv[2:]:
+            tools = tuple(sys.argv[sys.argv.index("--input-tools") + 1].split(","))
+            if not all(tools):
+                raise ValueError("empty input tool name")
+        decide(payload, root, snapshot_only="--snapshot-only" in sys.argv[2:], input_tools=tools)
     except Exception as error:  # noqa: BLE001 -- any failure denies the tool call
         result = {"decision": "deny", "reason": "agentrun review policy: " + str(error)}
     print(json.dumps(result, ensure_ascii=False))

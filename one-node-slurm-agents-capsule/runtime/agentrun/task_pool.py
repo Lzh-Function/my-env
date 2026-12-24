@@ -23,7 +23,7 @@ def conflicts(a, b):
 
 class TaskPool:
     """Short critical sections only. Reserved resources include the entire child lifetime.
-    A direct writer is a barrier. Disjoint readers and scoped editors can share a batch.
+    A direct writer is a barrier for workspace users. Public lookups take a provider slot only.
     """
 
     def __init__(self):
@@ -33,26 +33,33 @@ class TaskPool:
         self.closed = False
         self.quarantine = False
 
-    def submit(self, key, route, limit, run, finish, *, scope=(), inputs=()):
+    def submit(self, key, route, limit, run, finish, *, scope=(), inputs=(), independent=False):
         with self.lock:
             if self.closed or key in self.active or any(item[0] == key for item in self.pending):
                 raise ValueError("Pool closed or task already scheduled")
-            self.pending.append((key, dict(route, scope=tuple(scope), inputs=tuple(inputs)), limit, run, finish))
+            if independent and (route["access"] != "read" or inputs or scope):
+                raise ValueError("Independent tasks cannot use workspace files")
+            self.pending.append((key, dict(route, scope=tuple(scope), inputs=tuple(inputs),
+                                          independent=independent), limit, run, finish))
             self.pump()
 
     def pump(self):
         if self.closed or self.quarantine:
             return
         waiting_scopes = []
+        barrier = False
         for item in list(self.pending):
             key, route, limit, run, finish = item
             current = [entry[0] for entry in self.active.values()]
             if len(current) >= limit:
                 break
-            if any(r["access"] == "write" and not r["scope"] for r in current):
-                break
-            if route["access"] == "write" and not route["scope"] and (waiting_scopes or current):
-                break
+            workspace = [r for r in current if not r.get("independent")]
+            if not route.get("independent"):
+                if barrier or any(r["access"] == "write" and not r["scope"] for r in workspace):
+                    continue
+                if route["access"] == "write" and not route["scope"] and (waiting_scopes or workspace):
+                    barrier = True
+                    continue
             # An earlier request still reserves its place on overlapping paths.
             if any(conflicts(route, other) for other in waiting_scopes + current):
                 waiting_scopes.append(route)

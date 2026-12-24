@@ -76,6 +76,32 @@ class OrchestrationTests(base.Base):
         self.assertEqual(item["paths"], paths)
         self.assertNotIn("PRIVATE", json.dumps(item))
 
+    def test_research_counts_are_archived_without_raw_transport_metadata(self):
+        self.codex()
+        web = dict(REVIEWER, capability="literature")
+        data = dict(REVIEWER, capability="investigation")
+        report = dict(status="done", summary="調査完了")
+        literature = dict(route=web, phase="work", report=report,
+                          web_sources=dict(searches=2, fetches=1, sources=["PRIVATE URL"]))
+        local = dict(route=data, phase="work", report=report, support={"grant": "PRIVATE ID"},
+                     observations=dict(workspace_files=1, data_files=3, data_directories=1, directory="PRIVATE"))
+        self.store_tasks(task(paths=[], route=web, attempts=[literature]),
+                         task(key=B, paths=[], route=data, attempts=[local], data_paths=["PRIVATE DATA"]))
+        result = collector.archive(self.run)
+        self.assertEqual(result["warnings"], [])
+        items = self.metadata(result)["orchestration"]
+        attempts = {item["task_id"]: item["attempts"][0]["research"] for item in items}
+        self.assertEqual(attempts[A], dict(searches=2, fetches=1))
+        self.assertEqual(attempts[B], dict(workspace_files=1, data_files=3, data_directories=1))
+        note, = self.export()
+        self.assertIn("公開文献調査", note)
+        choices = self.history_cli("report-choices")
+        for text in ("公開検索 2 件", "公開資料取得 1 件", "参照ファイル 1 件",
+                     "マウント内ファイル 3 件", "マウント内ディレクトリ 1 件"):
+            self.assertIn(text, note)
+            self.assertIn(text, choices)
+        self.assertNotIn("PRIVATE", json.dumps(items) + note + choices)
+
     def test_list_search_review_repair_and_note(self):
         self.codex()
         first = task(parallel=True, revisions=[{"reason": "RAW REPLAN"}])

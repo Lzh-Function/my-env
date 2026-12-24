@@ -26,6 +26,7 @@ ACTIVE = {"queued", "installing", "running", "waiting", "execution_done", "revie
           "cancelling", "prepared"}
 CHECK_SECONDS = 2
 HEARTBEAT = 300
+RESEARCH = ("literature", "data_only")
 
 
 def kind(ident):
@@ -39,7 +40,7 @@ def kind(ident):
     return None
 
 
-def publish(live, ident, status, message_id=None, *, depends_on=(), plan_id=None):
+def publish(live, ident, status, message_id=None, *, depends_on=(), plan_id=None, research=None):
     """Best effort only. Never let notification bookkeeping affect work or workspace ownership."""
     if not kind(ident):
         return
@@ -56,6 +57,8 @@ def publish(live, ident, status, message_id=None, *, depends_on=(), plan_id=None
         mark = {"status": status, "at": time.time(), "pid": pid, "ticks": ticks, "message_id": message_id}
         if plan_id is not None:
             mark["plan_id"] = plan_id
+        if research in RESEARCH:
+            mark["research"] = research
         if status == "waiting":
             mark["depends_on"] = list(depends_on)
         safe_files.write(live / WORK / ident, json.dumps(mark), live)
@@ -104,6 +107,8 @@ def work(live):
                 "depends_on": dependencies, "message_id": mark.get("message_id"), "service_alive": alive}
         if source == "task" and isinstance(mark.get("plan_id"), str) and plan_store.NAME.fullmatch(mark["plan_id"]):
             item["plan_id"] = mark["plan_id"]
+        if source == "task" and mark.get("research") in RESEARCH:
+            item["research"] = mark["research"]
         yield item
 
 
@@ -160,14 +165,23 @@ def snapshot(live, settled=None, *, note_seen=False):
     # An already-read prerequisite can still be waiting for the parent's confirmation.
     # Point to the blocked part of the graph even when independent plans are running.
     tracked = {item["id"] for item in active + ready + dependencies if item["kind"] == "task"}
-    if dependencies and verification_available(live.parent):
-        ready.extend(item for item in dependencies if tracked.isdisjoint(item["depends_on"]))
+    untracked = [item for item in dependencies if tracked.isdisjoint(item["depends_on"])]
+    if untracked and not os.path.lexists(live.parent / "orchestration/quarantine"):
+        research = set(plan_store.digest(live.parent).get("independent_ids", ()))
+        available = verification_available(live.parent)
+        for item in untracked:
+            if not research.isdisjoint(item["depends_on"]):
+                item["pending_research"] = True
+                ready.append(item)
+            elif available:
+                ready.append(item)
     plan_store.prioritize(live.parent, ready)
     return active, ready
 
 
 def public(items):
-    return [{k: item[k] for k in ("kind", "id", "status", "plan_id", "exit_code", "signal") if item.get(k) is not None}
+    return [{k: item[k] for k in ("kind", "id", "status", "plan_id", "research", "exit_code", "signal")
+             if item.get(k) is not None}
             for item in items]
 
 
@@ -205,10 +219,23 @@ def stop_action(live):
     The fallback is a response to a Stop event, never a timer that starts a new turn.
     """
     active, ready = snapshot(live)
+    orchestrator = os.environ.get("AGENTRUN_ROLE") == "orchestrator"
+    if orchestrator:
+        # An explicit wait may return the waiting task. At Stop the plan reminder
+        # already names the exact prerequisite once, even during a file write.
+        ready = [item for item in ready if not item.get("pending_research")]
     if not active and not ready:
         return None, 0
-    if active and not ready and inbox.event_delivery(live):
-        return None, len(active)
+    if active and not ready:
+        if inbox.event_delivery(live):
+            return None, len(active)
+        if orchestrator and plan_store.digest(live.parent).get("independent_count"):
+            # When the listener is down a fallback wait could otherwise delay an
+            # actionable decision by a full heartbeat. Offer it first, once.
+            from parent_context import before_finish
+
+            if decision := before_finish(live.parent, {}, parked=True):
+                return decision, 0
     items = ready or active
     fingerprint = hashlib.sha256(json.dumps([(i["kind"], i["id"], i["status"], i["at"])
                                               for i in items]).encode()).hexdigest()
@@ -222,18 +249,21 @@ def stop_action(live):
     except OSError:
         return None, 0
     ids = ", ".join(f"{i['kind']} {i['id']} ({i['status']})"
+                    + (f" [{i['research']}]" if i.get("research") else "")
                     + (f" [plan={i['plan_id']}]" if i.get("plan_id") else "") for i in items[:20])
     if ready:
         if all(item["status"] == "waiting" for item in ready):
             return ("Waiting on prerequisites. " + ids + ". Check the plan for pending decisions. "
                     "Do not fetch results for waiting tasks. Verify files before confirming prerequisites. "
                     "If workspace_busy defer until the writer finishes."), 0
+        hint = ("Literature and data_only evidence can be checked without a workspace lease. "
+                if any(item.get("research") for item in ready) else "")
         return ("Background work needs attention. " + ids + ". Check these results now with agent-delegate "
                 "task-result (task), agent-delegate result (delegate), agent-review status (review), "
                 "or procwatch status (process, use agent-delegate process in orchestrator mode). "
                 "For waiting check dependency status. For service_lost inspect state before any retry. "
-                "Never resubmit or approve from a notification. Defer verification while the workspace is busy. "
-                "Report the outcome and continue the user's work."), 0
+                "Never resubmit or approve from a notification. Defer workspace file checks while busy. "
+                + hint + "Report the outcome and continue the user's work."), 0
     return ("Automatic delivery is not confirmed. Background work is still running. " + ids
             + ". Continue independent work. If waiting for results, "
             "run `agent-delegate wait-any --timeout 300` alone in the foreground "

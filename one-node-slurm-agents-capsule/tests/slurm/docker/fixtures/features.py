@@ -161,6 +161,28 @@ def check_orchestrator(agent, hooks):
             assert item["input_access"]["shell_enabled"] is False
         assert item["attempts"][0]["report"]["summary"] == peer + " read code.py"
         call("task-control", key, "confirm", "--message", "Checked code.py")
+    assert policy["research"]["data_mounts"] == ["/data"]
+    assert policy["research"]["literature_available"]
+    public = None
+    for capability, extra in (("literature", []), ("investigation", ["--reference", "/data/measurements.tsv"])):
+        if public:
+            extra += ["--depends-on", public]
+        item = call("task", "--capability", capability, "--task", "Inspect public evidence" if not extra else
+                    "Inspect the format", "--override", agent, "--reason", "Offline grants", "--plan-id", "matrix", *extra)
+        key = item["task_id"]
+        assert item["workspace_mode"] == ("mounted_data" if extra else "public_research")
+        call("task-wait", key, "--timeout", "35")
+        result = call("task-result", key)
+        assert result["status"] == "verified", result
+        assert "/shared/work" not in json.dumps(result.get("references", {}))
+        assert "private-test-row" not in json.dumps(result)
+        if extra:
+            assert result["observations"]["data_files"] == 1
+            assert result["depends_on"] == [public]
+        else:
+            assert result["public_lookups"] == {"searches": 1, "fetches": 0}
+            public = key
+        call("task-control", key, "confirm", "--message", "Checked evidence")
     assert call("task-status", "--plan-id", "matrix")["completed"]
     # The real capsule's hook and service must share the same durable store.
     command = "cat > /workspace/direct.txt <<'EOF'\n" + "x" * 4150 + "\nEOF"
@@ -203,7 +225,7 @@ def check_orchestrator(agent, hooks):
     for name in ("one.txt", "two.txt"):
         Path("/workspace", name).write_text("draft\n")
         item = call("task", "--capability", "documentation", "--language", "ja", "--task", "Finish draft",
-                    "--path", name, "--parallel", "--plan-id", "edits")
+                    "--path", name, "--reference", "code.py", "--parallel", "--plan-id", "edits")
         keys.append(item["task_id"])
     follow = call("task", "--capability", "investigation", "--task", "Read code.py", "--path", "code.py",
                   "--plan-id", "edits", "--depends-on", keys[0])

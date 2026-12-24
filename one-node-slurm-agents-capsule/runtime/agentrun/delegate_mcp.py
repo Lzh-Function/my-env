@@ -111,11 +111,15 @@ def delegate_task(task: str, capability: str, paths: list[str] | None = None, ac
                   override: str | None = None, reason: str | None = None, policy_digest: str | None = None,
                   parallel: bool = False, effort: str | None = None, parent_review: bool | None = None,
                   exclusions: dict[str, str] | None = None, evidence_paths: list[str] | None = None,
-                  gpu: bool | None = None) -> dict:
+                  gpu: bool | None = None, reference_paths: list[str] | None = None) -> dict:
     """Queue a task. Classify size as small, standard or large to select effort automatically.
     Delegate implementation and small tests only. A direct writer may use one idle allocated GPU unless gpu=False.
     Keep long_running jobs (training, full sweeps) in the parent. Inspect parent_runs proposals before using procwatch.
+    For public search, URL or PDF reading choose capability="literature". Public brief only. Omit paths and depends_on.
+    Confirm the cited sources before using the result in a separate local task via depends_on.
     Investigations run concurrently on captured files or selected subdirectories, without commands.
+    reference_paths adds context without expanding edit scope. Use relative workspace files/subdirectories
+    or absolute mounted files/subtrees like /data/train (see delegate_policy research.data_mounts).
     Use delegate_list or delegate_search to narrow broad inputs. Parent tools remain available during analysis.
     Use parallel=True for independent bounded text edits on exact paths, without shell access.
     For delegate_parent review_due, use code_review with parent_review=True on exact paths.
@@ -162,11 +166,13 @@ def delegate_task_control(task_id: str, operation: str, message: str | None = No
                           override: str | None = None, size: str | None = None, effort: str | None = None,
                           parallel: bool | None = None, policy_digest: str | None = None,
                           exclusions: dict[str, str] | None = None, evidence_paths: list[str] | None = None,
-                          attempt: int | None = None, seconds: int | None = None) -> dict:
+                          attempt: int | None = None, seconds: int | None = None,
+                          reference_paths: list[str] | None = None) -> dict:
     """Cancel, reply, retry, scope, repair, recheck, replan or confirm. Confirm with evidence.
     Use extend with the running attempt number and positive extra seconds. Does not restart or extend later attempts.
     Include all artifacts in scope or give exclusions mapping omitted extra paths to reasons.
     For a reviewer question, reply on this ID with message and optional evidence_paths (paths is also accepted).
+    For local work use reference_paths to add read-only inputs on reply or replace them on replan.
     Add files or final-name patterns like plots/fig_*.png to reply, scope or recheck. Image groups run automatically.
     Reuse the request_id for retransmission and use a fresh one for each new operation.
     Replan pending work, stale investigations or reviewed findings with a reason in message, optional profile override,

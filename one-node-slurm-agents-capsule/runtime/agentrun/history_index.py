@@ -705,6 +705,9 @@ def report_choices(found, limit):
                 decision = item.get("review_issue") or item.get("error_kind") or item.get("outcome") or item["status"]
                 batch = item.get("review_batch")
                 group = f"追加資料 {batch['index']}/{batch['total']} 組目  " if batch else ""
+                research = history_orchestration.research_details(item)
+                if research:
+                    group += "・".join(research) + "  "
                 label = (f"{one_line(repo, 32)}  {one_line(task['plan_id'], 32)}  {task['task_id']}  #{number}  "
                          f"{group}{item['agent']} {item['phase']} {decision}  {one_line(item['summary'], 36)}")
                 print(f"{conversation.latest['archive_id']}\t{task['task_id']}\t{number}\t{one_line(label, 240)}")

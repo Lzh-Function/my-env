@@ -16,10 +16,12 @@ import tempfile
 import threading
 import time
 import uuid
+from functools import wraps
 from pathlib import Path
 
 import delegate_config
-from review_snapshot import atomic_json
+import safe_files
+from review_snapshot import atomic_json, digest
 
 # Each provider can be the worker; the others review its work.
 PROVIDERS = ("codex", "claude", "antigravity")
@@ -31,6 +33,7 @@ CREDENTIALS = {
                     ".gemini/antigravity-cli/installation_id"),
 }
 REVIEW_HOOK = Path(__file__).resolve().with_name("review_hook.py")
+CAPTURE_TOOLS = ("list_files", "read_file", "search_text", "view_image", "view_pdf_page", "read_pdf_text")
 IDENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 # Model names change with CLI updates, so only check that they are safe arguments.
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$")
@@ -102,6 +105,24 @@ class ProviderError(ValueError):
     def __init__(self, kind, message):
         super().__init__(message)
         self.kind = kind
+
+
+def private_diagnostics(operation):
+    """Keep the failure category without echoing private filenames, tool output or malformed replies."""
+    @wraps(operation)
+    def call(self, *args, **kwargs):
+        if self.durable_exchange is None:
+            return operation(self, *args, **kwargs)
+        try:
+            return operation(self, *args, **kwargs)
+        except InterruptedError:
+            raise InterruptedError("Private CLI operation interrupted") from None
+        except TimeoutError:
+            raise TimeoutError("Private CLI operation timed out") from None
+        except (OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError) as error:
+            kind = getattr(error, "kind", "execution_error")
+            raise ProviderError(kind, f"{self.LABEL} failed ({kind}). Private CLI output is discarded.") from None
+    return call
 
 
 def failure_kind(text):
@@ -478,6 +499,7 @@ class ProviderCLI:
         if None in (self.ROLE, self.LABEL, self.LABEL_JA):
             raise TypeError("ProviderCLI subclasses must set ROLE, LABEL and LABEL_JA")
         self.provider, self.home, self.runtime = provider, Path(home), Path(runtime)
+        self.durable_exchange = None
         self.runtime.mkdir(parents=True, exist_ok=True)
         if not prepare_home(self.home, Path(persisted), provider, Path(worker_home)):
             raise ProviderError(
@@ -520,6 +542,23 @@ class ProviderCLI:
         """Variables this role adds to the CLI environment, taken from the service's own."""
         return {}
 
+    def _warning(self, message, error):
+        detail = str(error) if self.durable_exchange is None else type(error).__name__
+        print(self.LABEL_JA + message + ": " + detail, file=sys.stderr)
+
+    def _remember_metadata(self, metadata):
+        if self.durable_exchange is None:
+            self.last_metadata = dict(json.loads((self.runtime / "cli.json").read_text()), **metadata)
+            return
+        # Shared turns retain only the resolved model and numeric token counts.
+        # Reject arbitrary strings, file paths and untrusted object keys here.
+        model, usage = metadata.get("model"), metadata.get("usage")
+        self.last_metadata = {
+            "model": model if isinstance(model, str) and MODEL_NAME.fullmatch(model) else None,
+            "usage": {k: usage[k] for k in ("input_tokens", "output_tokens", "tokens")
+                      if isinstance(usage, dict) and type(usage.get(k)) is int},
+        }
+
     def _new_credential(self, path, raw, relative):
         """Whether raw, read from path, is a credential worth copying: changed since the last
         synchronization, not empty and, for a JSON file, a complete non-empty object (a partially
@@ -550,7 +589,7 @@ class ProviderCLI:
                     replace_bytes(target, raw)
                 self.credential_baseline[relative] = raw
             except (OSError, ValueError) as error:
-                print(self.LABEL_JA + "の認証の更新に失敗しました: " + str(error), file=sys.stderr)
+                self._warning("の認証の更新に失敗しました", error)
 
     def sync_credentials(self):
         # Publish only refreshed credentials through the existing run-HOME sync.
@@ -579,7 +618,7 @@ class ProviderCLI:
                     replace_bytes(target, raw)
                 self.credential_baseline[relative] = raw
             except (OSError, ValueError) as error:
-                print(self.LABEL_JA + "の認証の同期に失敗しました: " + str(error), file=sys.stderr)
+                self._warning("の認証の同期に失敗しました", error)
 
     def required_flags(self):
         """Flags the installed CLI's --help must list for this role."""
@@ -592,19 +631,44 @@ class ProviderCLI:
             shutil.rmtree(self.temporary, ignore_errors=True)
             (self.home / ".codex/tmp").unlink(missing_ok=True)
 
+    def _scratch(self):
+        # A direct writer can use its own HOME but cannot write adjacent to
+        # it in the coordinator's .team-* directory.
+        return (self.runtime if self.durable_exchange is None else self.home) / "scratch"
+
+    def _probes(self):
+        if self.durable_exchange is None:
+            return self.runtime
+        folder = self.home / "probes"
+        folder.mkdir(exist_ok=True)
+        return folder
+
+    @private_diagnostics
     def execute(self, command, directory, turn, prompt, timeout, cancelled, on_tick=None):
         """Run command in directory with prompt on stdin, recording it under turn; return the elapsed
         seconds. on_tick(elapsed_seconds, stdout_size, stdout_mtime) is called while the process runs
         and may raise to stop it."""
+        if self.durable_exchange is not None and turn.resolve().is_relative_to(self.durable_exchange.resolve()):
+            raise ProviderError("execution_error", "The exchange must be temporary")
         turn.mkdir(parents=True, exist_ok=True)
         (turn / "prompt.txt").write_text(prompt)
         started = time.monotonic()
-        scratch = self.runtime / "scratch" / turn.name
+        scratch = self._scratch() / turn.name
         scratch.mkdir(parents=True, exist_ok=True)
         child_env = dict(self.env, CLAUDE_CODE_TMPDIR=str(scratch))
-        atomic_json(
-            turn / "status.json", {"status": "prepared", "created_at": time.time()}
-        )
+        if self.durable_exchange is not None:
+            child_env["TMPDIR"] = str(scratch)
+
+        def status(record):
+            # A private peer runs its probes, exchange and any repair in
+            # sequence. Publish only its current PID record for crash cleanup.
+            if self.durable_exchange is not None:
+                safe_files.write(self.durable_exchange / "status.json", json.dumps(record),
+                                 self.durable_exchange.parent)
+            else:
+                atomic_json(turn / "status.json", record)
+
+        status({"status": "prepared", "created_at": time.time()})
         with (
             (turn / "stdout.jsonl").open("w") as stdout,
             (turn / "stderr.log").open("w") as stderr,
@@ -631,10 +695,7 @@ class ProviderCLI:
             )
             try:
                 identity = process_identity(self.process.pid)
-                atomic_json(
-                    turn / "status.json",
-                    dict(identity, status="running", created_at=time.time()),
-                )
+                status(dict(identity, status="running", created_at=time.time()))
                 # No provider starts until its identity has been persisted.
                 gate.touch()
                 last_sync = started
@@ -672,8 +733,7 @@ class ProviderCLI:
                 stop(self.process)
                 self.sync_credentials()
                 self.last_exit_code = self.process.returncode
-                atomic_json(
-                    turn / "status.json",
+                status(
                     {
                         "status": "success"
                         if self.process.returncode == 0
@@ -685,6 +745,7 @@ class ProviderCLI:
                 self.process = None
         return time.monotonic() - started
 
+    @private_diagnostics
     def ensure(self, cancelled):
         with self.setup_lock:
             self.adopt_credentials()
@@ -705,7 +766,7 @@ class ProviderCLI:
                             str(self.cache),
                         ],
                         self.home,
-                        self.runtime / "install",
+                        self._probes() / "install",
                         "",
                         800,
                         cancelled,
@@ -731,7 +792,7 @@ class ProviderCLI:
                 else ([self.binary, "--help"],)
             )
             for number, arguments in enumerate(probes):
-                probe = self.runtime / f"probe-help-{number}"
+                probe = self._probes() / f"probe-help-{number}"
                 self.execute(arguments, self.home, probe, "", 15, cancelled)
                 # agy prints its usage to stderr.
                 help_text = (probe / "stdout.jsonl").read_text() + (probe / "stderr.log").read_text(errors="replace")
@@ -740,7 +801,7 @@ class ProviderCLI:
                         "unsupported_cli",
                         f"Installed {self.LABEL.lower()} lacks required restriction/continuation flags",
                     )
-            probe = self.runtime / "probe-version"
+            probe = self._probes() / "probe-version"
             self.execute(
                 [self.binary, "--version"], self.home, probe, "", 15, cancelled
             )
@@ -757,6 +818,7 @@ class ProviderCLI:
             )
             self.checked = True
 
+    @private_diagnostics
     def list_models(self, cancelled):
         """Return the models the installed CLI offers now; reject unexpected formats."""
         self.ensure(cancelled)
@@ -773,11 +835,14 @@ class ProviderCLI:
                        "--disable-slash-commands"]
             stdin = json.dumps({"type": "control_request", "request_id": "agentrun-models",
                                 "request": {"subtype": "initialize"}}) + "\n"
-        scratch = self.runtime / "scratch" / "models"
+        scratch = self._scratch() / "models"
         scratch.mkdir(parents=True, exist_ok=True)
         if cancelled.is_set():
             raise InterruptedError("Model listing cancelled")
-        with subprocess.Popen(command, cwd=scratch, env=dict(self.env, CLAUDE_CODE_TMPDIR=str(scratch)),
+        env = dict(self.env, CLAUDE_CODE_TMPDIR=str(scratch))
+        if self.durable_exchange is not None:
+            env["TMPDIR"] = str(scratch)
+        with subprocess.Popen(command, cwd=scratch, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, start_new_session=True) as process:
             try:
@@ -824,6 +889,9 @@ class Reviewer(ProviderCLI):
         super().__init__(*args, **kwargs)
         self.snapshot_only = snapshot_only
         self.snapshot_root = None
+        self.input_grants = None
+        self.input_tools = ()
+        self._mcp_tools = ()
         atomic_json(
             self.home / ".claude/settings.json",
             {"disableAllHooks": True, "autoMemoryEnabled": False},
@@ -856,10 +924,17 @@ class Reviewer(ProviderCLI):
         except OSError as error:
             raise ProviderError("input_reader_unavailable", "Captured input directory unavailable") from error
 
+    @private_diagnostics
     def prepare_input_transport(self, directory, cancelled):
         self.snapshot_root = None
+        self.input_command = self.input_access = None
+        self._mcp_tools = ()
         snapshot = self._snapshot_identity(directory) if self.snapshot_only else None
-        if self.provider != "codex":
+        granted = self.input_grants is not None
+        if granted != bool(self.input_tools) or (granted and not snapshot):
+            raise ProviderError("input_reader_unavailable",
+                                "A tool grant requires a fresh captured turn and a tool list")
+        if self.provider != "codex" and not granted:
             self.snapshot_root = snapshot
             return
         script = str(Path(__file__).with_name("review_inputs.py"))
@@ -879,24 +954,45 @@ class Reviewer(ProviderCLI):
                 str(directory),
             ]
         )
-        check = self.runtime / "probe-inputs"
+        probes = self._probes()
+        check = probes / "probe-inputs"
         try:
+            if granted:
+                tools = CAPTURE_TOOLS + tuple(self.input_tools)
+                if (not all(isinstance(t, str) and IDENT.fullmatch(t) for t in tools)
+                        or len(set(tools)) != len(tools)):
+                    raise ValueError("Invalid input tools")
+                grant = Path(self.input_grants).absolute()
+                if grant.resolve().is_relative_to(snapshot[0]):
+                    raise ValueError("Input grants cannot be part of the snapshot")
+                raw = safe_files.read(grant, grant.anchor, 1024 * 1024, single_link=True)
+                self.input_command += ["--grants", str(grant), "--grant-digest", digest(raw)]
             self.execute(
                 [*self.input_command, "--check"], directory, check, "", 120, cancelled
             )
-            if (
-                "CAPSULE_REVIEW_INPUTS_READY"
-                not in (check / "stdout.jsonl").read_text()
-            ):
+            lines = (check / "stdout.jsonl").read_text().splitlines()
+            if not lines or lines[-1] != "CAPSULE_REVIEW_INPUTS_READY":
                 raise ValueError("Input reader did not confirm readiness")
-        except (ProviderError, ValueError) as error:
+            if granted:
+                expected = {"name": "capsule-input", "tools": sorted(tools)}
+                if len(lines) != 2 or json.loads(lines[0]) != expected:
+                    raise ValueError("MCP server does not match this turn's grant")
+                self._mcp_tools = tools
+        except (InterruptedError, TimeoutError):
+            raise
+        except (ProviderError, ValueError, OSError) as error:
             raise ProviderError(
                 "input_reader_unavailable",
                 f"Read-only input MCP failed its preflight; see {check}/stderr.log",
             ) from error
+        if self.provider != "codex":
+            self.input_access = {"transport": "capsule-input MCP", "read_only": True, "snapshot_only": True,
+                                 "shell_enabled": False, "additional_tools": list(self.input_tools)}
+            self.snapshot_root = snapshot
+            return
         # This diagnostic never weakens the CLI policy. MCP reads are confined
         # to the captured input even when the OS cannot create an inner sandbox.
-        probe = self.runtime / "probe-sandbox"
+        probe = probes / "probe-sandbox"
         self.execute(
             [self.binary, "sandbox", "--help"],
             self.home,
@@ -959,15 +1055,34 @@ class Reviewer(ProviderCLI):
             "transport": "capsule-input MCP",
             "read_only": True,
             "shell_sandbox_available": available,
-            "sandbox_diagnostic": str(probe),
         }
+        if self.durable_exchange is None:
+            self.input_access["sandbox_diagnostic"] = str(probe)
         if self.snapshot_only:
             # The probe describes the host. A working read-only shell could
             # still observe unrelated files changing in the live workspace.
             self.input_access.update(snapshot_only=True, shell_enabled=False)
+            if granted:
+                self.input_access["additional_tools"] = list(self.input_tools)
             self.snapshot_root = snapshot
 
-    def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled, model=None, effort=None, on_tick=None):
+    def _write_input_mcp(self):
+        """One server in this turn's private HOME. No project, user or parent servers."""
+        server = {"command": self.input_command[0], "args": self.input_command[1:],
+                  "env": {k: self.env[k] for k in ("UV_CACHE_DIR", "AGENTRUN_ROLE", "AGENTRUN_DELEGATION_ID")
+                          if k in self.env}}
+        if self.provider == "antigravity":
+            # Eager tools need no native file permission to consult cached schemas.
+            server.update(enabledTools=list(self._mcp_tools), tools={t: {"eager": True} for t in self._mcp_tools})
+            path = self.home / ".gemini/config/mcp_config.json"
+        else:
+            path = self.home / ".claude/agentrun-mcp.json"
+        atomic_json(path, {"mcpServers": {"capsule-input": server}})
+        return path
+
+    @private_diagnostics
+    def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled,
+             model=None, effort=None, on_tick=None):
         if self.snapshot_only and (session_id is not None or self.snapshot_root is None
                                    or self._snapshot_identity(directory) != self.snapshot_root):
             raise ProviderError("input_reader_unavailable", "A fresh turn requires its prepared snapshot")
@@ -1028,14 +1143,16 @@ class Reviewer(ProviderCLI):
                 # Codex filters the MCP environment. Preserve ownership so a
                 # surviving input reader can be swept after an interrupted CLI.
                 command += ["-c", 'mcp_servers.capsule-input.env_vars=["AGENTRUN_DELEGATION_ID","AGENTRUN_ROLE"]']
+                if self._mcp_tools:
+                    command += ["-c", "mcp_servers.capsule-input.enabled_tools=" + json.dumps(self._mcp_tools)]
             if model:
                 command += ["--model", model]
             if effort:
                 command += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
             command += ["-"]
         elif self.provider == "antigravity":
-            # Read only this round's input; commands, writes, URLs and MCP are denied,
-            # and the PreToolUse hook rejects anything else that slips through.
+            # Native file reads by default. A granted turn has only the named
+            # tools on its private server, with an independent PreToolUse check.
             settings = {
                 "toolPermission": "request-review",
                 "allowNonWorkspaceAccess": False,
@@ -1046,12 +1163,19 @@ class Reviewer(ProviderCLI):
                     "ask": [],
                 },
             }
+            if self._mcp_tools:
+                self._write_input_mcp()
+                settings["permissions"]["allow"] = ["mcp(capsule-input/" + t + ")" for t in self._mcp_tools]
+                settings["permissions"]["deny"].remove("mcp(*)")
+                settings["permissions"]["deny"].append("read_file(*)")
             settings_path = self.home / ".gemini/antigravity-cli/settings.json"
             atomic_json(settings_path, settings)
             hook = " ".join(shlex.quote(part) for part in
                             ("/usr/bin/python3", "-Es", str(REVIEW_HOOK), str(directory.resolve())))
             if self.snapshot_only:
                 hook += " --snapshot-only"
+            if self._mcp_tools:
+                hook += " --input-tools " + shlex.quote(",".join(self._mcp_tools))
             atomic_json(self.home / ".gemini/config/hooks.json", {"agentrun-review": {"PreToolUse": [
                 {"matcher": ".*", "hooks": [{"type": "command", "command": hook, "timeout": 30}]}]}})
             command = [self.binary, "--input-format", "stream-json", "--output-format", "stream-json",
@@ -1064,16 +1188,26 @@ class Reviewer(ProviderCLI):
             if effort:
                 command += ["--effort", effort]
         else:
+            config = self.runtime / "empty-mcp.json"
+            allowed = tools = "Read,Glob,Grep"
+            if self._mcp_tools:
+                # --safe-mode suppresses even explicitly configured MCP servers.
+                # --bare would also disable login credentials. Use restricted
+                # mode, no built-ins, one strict config and explicit approvals.
+                config = self._write_input_mcp()
+                tools = ""
+                allowed = ",".join("mcp__capsule-input__" + t for t in self._mcp_tools)
+                self.env["ENABLE_TOOL_SEARCH"] = "false"
             command = [
                 self.binary,
                 "--print",
                 "--restricted",
-                "--safe-mode",
+                *([] if self._mcp_tools else ["--safe-mode"]),
                 "--disable-slash-commands",
                 "--tools",
-                "Read,Glob,Grep",
+                tools,
                 "--allowedTools",
-                "Read,Glob,Grep",
+                allowed,
                 "--permission-mode",
                 "dontAsk",
                 "--permission-prompts",
@@ -1084,7 +1218,7 @@ class Reviewer(ProviderCLI):
                 str(self.home / ".claude/settings.json"),
                 "--strict-mcp-config",
                 "--mcp-config",
-                str(self.runtime / "empty-mcp.json"),
+                str(config),
                 "--output-format",
                 "stream-json" if on_tick else "json",
                 "--json-schema",
@@ -1191,9 +1325,7 @@ class Reviewer(ProviderCLI):
             or (session_id and ident != session_id)
         ):
             raise ValueError("Missing or mismatched reviewer session ID")
-        self.last_metadata = dict(
-            json.loads((self.runtime / "cli.json").read_text()), **metadata
-        )
+        self._remember_metadata(metadata)
         return result, ident, elapsed
 
 
@@ -1257,11 +1389,11 @@ class Delegate(ProviderCLI):
 
     def sandbox_roots(self, directory):
         """The folders a sandboxed Codex turn working in directory may write, made when missing: directory, the
-        runtime's scratch folder, the uv cache and the delegate HOME's .cache and .local (packages, interpreters,
+        scratch folder, the uv cache and the delegate HOME's .cache and .local (packages, interpreters,
         tool caches), and procwatch's records folder when the delegate has procwatch (procwatch_env). Codex's
         workspace-write adds /tmp and TMPDIR itself. The HOME's .codex, which holds the guard configuration, is not
         among them."""
-        roots = [Path(directory), self.runtime / "scratch", Path(self.env["UV_CACHE_DIR"]), self.home / ".cache",
+        roots = [Path(directory), self._scratch(), Path(self.env["UV_CACHE_DIR"]), self.home / ".cache",
                  self.home / ".local"]
         if "PROCWATCH_DIR" in self.env:
             roots.append(Path(self.env["PROCWATCH_DIR"]))
@@ -1281,6 +1413,7 @@ class Delegate(ProviderCLI):
         return (folder / "stdout.jsonl").read_text(errors="replace") + (folder / "stderr.log").read_text(
             errors="replace")
 
+    @private_diagnostics
     def probe_sandbox(self, cancelled):
         """Whether Codex's workspace-write sandbox works here: {"sandbox": "workspace-write", "reason": None}, or
         {"sandbox": "none", "reason": why not}; a step that timed out (a slow start on a loaded node) adds
@@ -1295,7 +1428,7 @@ class Delegate(ProviderCLI):
         to write outside them, which is also checked from here."""
         if self.provider != "codex":
             raise ValueError("Only a Codex delegate has a workspace-write sandbox")
-        probe = Path(tempfile.mkdtemp(prefix="probe-sandbox-", dir=str(self.runtime)))
+        probe = Path(tempfile.mkdtemp(prefix="probe-sandbox-", dir=str(self._probes())))
         try:
             return self._probe_sandbox(probe, cancelled)
         except TimeoutError as error:
@@ -1353,6 +1486,7 @@ class Delegate(ProviderCLI):
                     "writable roots; see " + str(record)}
         return {"sandbox": "workspace-write", "reason": None}
 
+    @private_diagnostics
     def turn(self, directory, prompt, schema, turn, session_id, timeout, cancelled, *, canary, delegation_id,
              model=None, effort=None, on_tick=None, repair=False, sandbox=False):
         """Run one turn in directory and return (its final answer, native session ID, elapsed seconds). The
@@ -1455,7 +1589,7 @@ class Delegate(ProviderCLI):
             try:
                 self._note_session(self._reported_session(self._records(turn)))
             except OSError as error:  # the turn's own failure is what the caller reports
-                print(self.LABEL_JA + "のセッション ID を読めませんでした: " + str(error), file=sys.stderr)
+                self._warning("のセッション ID を読めませんでした", error)
             raise
         records = self._records(turn)
         parse = {"codex": self._codex_result, "antigravity": self._antigravity_result,
@@ -1465,7 +1599,7 @@ class Delegate(ProviderCLI):
             raise ProviderError("invalid_output_or_input", "Missing or mismatched delegate session ID")
         if mark is not None and (not mark.is_file() or mark.is_symlink()):
             raise ProviderError("guards_inactive", "The guard hooks did not record this turn's canary")
-        self.last_metadata = dict(json.loads((self.runtime / "cli.json").read_text()), **metadata)
+        self._remember_metadata(metadata)
         return result, ident, elapsed
 
     def config_changes(self):

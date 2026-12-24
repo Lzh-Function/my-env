@@ -634,13 +634,16 @@ class ClusterTests(unittest.TestCase):
             with self.subTest(agent=agent):
                 repo = self.repo("orchestrator-" + agent)
                 self.options(repo, orchestrator=True)
+                dataset = Path(tempfile.mkdtemp(dir="/shared/work"))
+                (dataset / "measurements.tsv").write_text("value\nprivate-test-row\n")
                 # Leave the same five-minute shutdown margin as a production delegation.
-                session = self.assist(repo, agent, limit="00:10:00", extra=("--role", "orchestrator"), env=env)
+                session = self.assist(repo, agent, limit="00:10:00",
+                                      extra=("--role", "orchestrator", "--bind", f"{dataset}:/data:ro"), env=env)
                 run = session.until(("AGENT_READY:" + agent + ":").encode(), seconds=135)
                 self.assertEqual(session.finish(), 0, session.output)
                 self.ended(session)
                 events = (run / "orchestration/events.jsonl").read_text().splitlines()
-                count = 7
+                count = 9
                 self.assertEqual(sum(json.loads(line)["status"] == "completed" for line in events), count)
                 saved, markdown = self.archived(run)
                 metadata = json.loads(Path(saved["markdown"]).with_name("metadata.json").read_text())
@@ -649,6 +652,10 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual([t["status"] for t in metadata["orchestration"]], ["completed"] * count)
                 self.assertEqual({t["route"]["agent"] for t in metadata["orchestration"]}, set(AGENTS))
                 attempts = [a for t in metadata["orchestration"] for a in t["attempts"]]
+                observations = [a["research"] for a in attempts if "research" in a]
+                self.assertCountEqual(observations, [{"searches": 1}, {"data_files": 1},
+                                                     {"workspace_files": 1}, {"workspace_files": 1}])
+                self.assertNotIn("private-test-row", json.dumps(metadata))
                 self.assertEqual([a["extended_seconds"] for a in attempts if "extended_seconds" in a], [60])
                 self.assertEqual([a["parent_run_count"] for a in attempts if "parent_run_count" in a], [1])
                 self.assertTrue(any(n.get("parent_run_count") == 1 and "親への実行提案 1件" in n["receipt"]
@@ -686,6 +693,8 @@ class ClusterTests(unittest.TestCase):
                 self.cli(repo, "history", "export-md", vault, "--repo", str(repo))
                 note, = vault.glob("*.md")
                 text = note.read_text()
+                self.assertIn("公開検索 1 件", text)
+                self.assertIn("マウント内ファイル 1 件", text)
                 for expected in ("## Orchestration", "Coordinate three readers", "親の作業の監査", "cell64", "2/2 組目"):
                     self.assertIn(expected, text)
                 if agent == "codex":
